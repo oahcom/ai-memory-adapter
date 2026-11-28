@@ -69,6 +69,7 @@
 
 **关键约束：**
 - Owner 与 coordinator 可以共置，但共置不会产生 Owner 权限；必须有独立、可追溯的授权来源。
+- 同一授权主体/会话可以承担多个明确区分的 Owner 职责；这不自动扩张其授权范围，也不改变独立审查要求。
 - worker 不得自兼独立 Reviewer。Reviewer 必须使用不同 Session 和不同 prompt digest；GitHub 登录账号是否相同不是独立性的判据。
 - 所有审查与裁决绑定精确 Commit/PR head SHA；PR head 变化后，旧审查不自动适用。
 - GitHub Issue、Session Ops WorkItem、Session 和 Work Unit 是不同载体，不得互相冒充。
