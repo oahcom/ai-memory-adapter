@@ -76,6 +76,17 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
             }
         }
 
+        // B2-STAGE-1: nullable column only. No unique index, no write-path change.
+        let has_content_hash = columns
+            .iter()
+            .any(|row| row.get::<String, _>("name") == "content_hash");
+        if !has_content_hash {
+            sqlx::query("ALTER TABLE memories ADD COLUMN content_hash TEXT")
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+        }
+
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_memories_work_item_last_accessed_id
              ON memories(work_item_id, last_accessed DESC, id DESC)",
@@ -83,7 +94,6 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
-
         #[cfg(test)]
         {
             let indexes = sqlx::query("PRAGMA index_list(memories)")
