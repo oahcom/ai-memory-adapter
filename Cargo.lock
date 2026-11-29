@@ -16,6 +16,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "faiss",
+ "libc",
  "qdrant-client",
  "serde",
  "serde_json",
