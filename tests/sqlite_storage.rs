@@ -1140,3 +1140,123 @@ async fn query_and_context_skip_oversized_legacy_metadata_and_embedding_without_
     drop(storage);
     let _ = std::fs::remove_file(path);
 }
+
+
+/// B2-STAGE-3: the partial unique index and the writer's conflict handling must
+/// agree with the audit, item by item.
+#[tokio::test]
+async fn partial_unique_index_deduplicates_per_work_item() {
+    use ai_memory_adapter::storage::content_hash;
+
+    let (storage, path) = open_db("stage3-unique").await;
+    let pool = storage.pool();
+
+    // 1. same work item + same content -> one row, and the write returns it.
+    let mut first = entry("s", "同一个工作项的相同内容");
+    first.work_item_id = Some("wi_a".into());
+    let first_id = storage.store(first).await.unwrap();
+
+    let mut repeat = entry("s", "同一个工作项的相同内容");
+    repeat.work_item_id = Some("wi_a".into());
+    let repeat_id = storage.store(repeat).await.unwrap();
+    assert_eq!(
+        repeat_id, first_id,
+        "duplicate write returns the stored row"
+    );
+    let same_item_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE work_item_id = 'wi_a'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        same_item_rows, 1,
+        "same work item + same content stays one row"
+    );
+
+    // 2. different work item + same content -> separate rows.
+    let mut other_item = entry("s", "同一个工作项的相同内容");
+    other_item.work_item_id = Some("wi_b".into());
+    storage.store(other_item).await.unwrap();
+    let across_items: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memories WHERE content = '同一个工作项的相同内容'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        across_items, 2,
+        "the same content may live under two work items"
+    );
+
+    // 3. different content -> written normally.
+    let mut distinct = entry("s", "另一条不同内容");
+    distinct.work_item_id = Some("wi_a".into());
+    storage.store(distinct).await.unwrap();
+
+    // 4. every normal write carries the correct non-NULL hash.
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT content, content_hash FROM memories")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 3);
+    for (content, hash) in rows {
+        let hash = hash.expect("content_hash must not be NULL after a normal write");
+        assert_eq!(hash, content_hash::content_hash(&content));
+    }
+
+    // 5. the audit still passes.
+    let report = content_hash::audit(pool).await.unwrap();
+    assert!(report.is_clean(), "audit must stay clean: {report:?}");
+    assert_eq!(report.duplicate_groups, 0);
+    assert_eq!(report.missing_hash_rows, 0);
+
+    // 6. the index really exists and is the expected partial unique index.
+    let ddl: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'ux_memories_work_item_content_hash'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let normalized = ddl
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    assert!(
+        normalized
+            .starts_with("create unique index ux_memories_work_item_content_hash on memories"),
+        "unexpected index DDL: {ddl}"
+    );
+    assert!(normalized.contains("(work_item_id, content_hash)"), "{ddl}");
+    assert!(
+        normalized.ends_with("where content_hash is not null"),
+        "{ddl}"
+    );
+
+    // 7. re-running the migration recognises the index and changes nothing.
+    let schema_before: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, COALESCE(sql, '') FROM sqlite_master ORDER BY name")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    drop(storage);
+
+    let reopened = SqliteStorage::open(&path).await.unwrap();
+    let schema_after: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, COALESCE(sql, '') FROM sqlite_master ORDER BY name")
+            .fetch_all(reopened.pool())
+            .await
+            .unwrap();
+    assert_eq!(schema_before, schema_after, "re-migration must be a no-op");
+    let rows_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+        .fetch_one(reopened.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows_after, 3, "re-migration must not touch rows");
+
+    drop(reopened);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+    }
+}

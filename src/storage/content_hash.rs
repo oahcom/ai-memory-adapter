@@ -388,24 +388,44 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_groups_are_scoped_to_work_item_and_skip_null_hashes() {
+        // A pre-B2-STAGE-3 database: no partial unique index yet, so duplicates
+        // are still storable and the audit has to find them.
         let path = temp_db_path("scoped-duplicates");
-        let storage = crate::storage::SqliteStorage::open(&path).await.unwrap();
-        let pool = storage.pool();
+        let pool = SqlitePool::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE memories (
+                id TEXT PRIMARY KEY NOT NULL,
+                session_id TEXT NOT NULL,
+                work_item_id TEXT,
+                content TEXT NOT NULL,
+                content_hash TEXT,
+                embedding_json TEXT,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                access_count INTEGER NOT NULL,
+                last_accessed TEXT NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
 
         // 1. same work item + same hash -> one group
-        insert_scoped(pool, Some("wi-1"), "alpha", Some(&content_hash("alpha"))).await;
-        insert_scoped(pool, Some("wi-1"), "alpha", Some(&content_hash("alpha"))).await;
+        insert_scoped(&pool, Some("wi-1"), "alpha", Some(&content_hash("alpha"))).await;
+        insert_scoped(&pool, Some("wi-1"), "alpha", Some(&content_hash("alpha"))).await;
         // 2. same hash, different work items -> not a group
-        insert_scoped(pool, Some("wi-2"), "beta", Some(&content_hash("beta"))).await;
-        insert_scoped(pool, Some("wi-3"), "beta", Some(&content_hash("beta"))).await;
+        insert_scoped(&pool, Some("wi-2"), "beta", Some(&content_hash("beta"))).await;
+        insert_scoped(&pool, Some("wi-3"), "beta", Some(&content_hash("beta"))).await;
         // 3. same work item, different hashes -> not a group
-        insert_scoped(pool, Some("wi-4"), "gamma", Some(&content_hash("gamma"))).await;
-        insert_scoped(pool, Some("wi-4"), "delta", Some(&content_hash("delta"))).await;
+        insert_scoped(&pool, Some("wi-4"), "gamma", Some(&content_hash("gamma"))).await;
+        insert_scoped(&pool, Some("wi-4"), "delta", Some(&content_hash("delta"))).await;
         // 4. NULL hash never participates, even with a twin content
-        insert_scoped(pool, Some("wi-5"), "epsilon", None).await;
-        insert_scoped(pool, Some("wi-5"), "epsilon", None).await;
+        insert_scoped(&pool, Some("wi-5"), "epsilon", None).await;
+        insert_scoped(&pool, Some("wi-5"), "epsilon", None).await;
 
-        let report = audit(pool).await.unwrap();
+        let report = audit(&pool).await.unwrap();
         assert!(report.column_exists);
         assert!(report.content_hash_nullable);
         assert_eq!(report.rows_scanned, 8);
@@ -415,7 +435,7 @@ mod tests {
         assert_eq!(report.hash_mismatch_rows, 0);
         assert!(!report.is_clean());
 
-        drop(storage);
+        pool.close().await;
         remove_db_files(&path);
     }
 

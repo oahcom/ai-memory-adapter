@@ -88,6 +88,25 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
                 .map_err(storage_error)?;
         }
 
+        // B2-STAGE-3: the partial unique index is exactly the audit's grouping
+        // semantics -- (work_item_id, content_hash) with NULL hashes excluded.
+        // IF NOT EXISTS keeps re-running the migration free of side effects; a
+        // legacy database that already holds duplicate groups makes the index
+        // fail, and the error names the audit command that explains why.
+        sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_memories_work_item_content_hash
+             ON memories(work_item_id, content_hash)
+             WHERE content_hash IS NOT NULL",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| {
+            AdapterError::Storage(format!(
+                "cannot create ux_memories_work_item_content_hash (duplicate \
+                 (work_item_id, content_hash) rows? run `memory-stdio audit --db <path>`): {error}"
+            ))
+        })?;
+
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_memories_work_item_last_accessed_id
              ON memories(work_item_id, last_accessed DESC, id DESC)",
@@ -400,18 +419,25 @@ impl MemoryAdapter for SqliteStorage {
             .map(serde_json::to_string)
             .transpose()?;
         let metadata_json = serde_json::to_string(&entry.metadata)?;
+        // B2-STAGE-2: the hash covers exactly the UTF-8 bytes bound below, so a
+        // recomputation from the stored content always matches.
+        let content_hash = crate::storage::content_hash::content_hash(&entry.content);
 
-        sqlx::query(
+        // B2-STAGE-3: (work_item_id, content_hash) is unique where the hash is
+        // non-NULL. A repeat write is a no-op that returns the row already stored,
+        // so the caller keeps a usable id and the audit stays at
+        // duplicate_groups = 0.
+        let inserted = sqlx::query(
             "INSERT INTO memories (id, session_id, work_item_id, content, content_hash, embedding_json, metadata_json, created_at, access_count, last_accessed)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(work_item_id, content_hash) WHERE content_hash IS NOT NULL
+             DO NOTHING",
         )
         .bind(entry.id.to_string())
         .bind(&entry.session_id)
         .bind(&entry.work_item_id)
         .bind(&entry.content)
-        // B2-STAGE-2: the hash covers exactly the UTF-8 bytes bound above, so a
-        // recomputation from the stored content always matches.
-        .bind(crate::storage::content_hash::content_hash(&entry.content))
+        .bind(&content_hash)
         .bind(embedding_json)
         .bind(metadata_json)
         .bind(entry.created_at.to_rfc3339_opts(SecondsFormat::Nanos, true))
@@ -421,7 +447,27 @@ impl MemoryAdapter for SqliteStorage {
         .await
         .map_err(storage_error)?;
 
-        Ok(entry.id)
+        if inserted.rows_affected() > 0 {
+            return Ok(entry.id);
+        }
+
+        // Zero rows means the partial unique index rejected the duplicate.
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM memories WHERE work_item_id = ? AND content_hash = ?",
+        )
+        .bind(&entry.work_item_id)
+        .bind(&content_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_error)?;
+
+        existing
+            .and_then(|id| Uuid::parse_str(&id).ok())
+            .ok_or_else(|| {
+                AdapterError::Storage(
+                    "write was deduplicated but the existing row could not be read back".into(),
+                )
+            })
     }
 
     async fn query(&self, query: &Query) -> AdapterResult<Vec<MemoryEntry>> {
@@ -886,15 +932,29 @@ mod tests {
             crate::storage::content_hash::content_hash(&content)
         );
 
-        // Same content in the same work item: the writer must make the duplicate
-        // group visible to the audit, not hide it.
+        // B2-STAGE-3: the same content in the same work item is a no-op that
+        // returns the row already stored -- never a second row, never a
+        // duplicate group for the audit to trip over.
         let mut twin = test_entry("hash-session", &content);
         twin.work_item_id = Some("wi-hash".into());
-        storage.store(twin).await.unwrap();
+        let twin_id = storage.store(twin).await.unwrap();
+        assert_eq!(
+            twin_id.to_string(),
+            id,
+            "duplicate write returns the stored id"
+        );
+
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 1, "duplicate write must not add a row");
+
         let report = crate::storage::content_hash::audit(storage.pool())
             .await
             .unwrap();
-        assert_eq!(report.duplicate_groups, 1);
+        assert_eq!(report.duplicate_groups, 0);
+        assert!(report.is_clean());
 
         drop(storage);
         for suffix in ["", "-wal", "-shm"] {
