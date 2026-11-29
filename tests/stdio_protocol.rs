@@ -1213,42 +1213,43 @@ fn retrieve_limit_fifty_is_accepted() {
     assert_eq!(response["ok"], Value::Bool(true));
 }
 #[test]
-fn metadata_exact_byte_limit_is_accepted_and_one_byte_over_is_rejected() {
-    let db = database_path("metadata-byte-limit");
+fn metadata_over_8192_bytes_is_accepted_within_request_frame() {
+    let db = database_path("metadata-over-8192");
     let _cleanup = Removal(db.clone());
     let item = work_item();
     let mut request: Value = serde_json::from_str(&store_request(
-        "req_metadata_exact",
-        &item,
-        "session-001",
-        "needle metadata",
-    ))
-    .expect("store request is JSON");
-    let provenance = request["payload"]["provenance"].clone();
-    let base = serde_json::json!({"provenance": provenance, "metadata": {"owner": ""}});
-    let base_len = serde_json::to_vec(&base).unwrap().len();
-    let exact_value = "x".repeat(8_192 - base_len);
-    request["payload"]["metadata"]["owner"] = Value::String(exact_value.clone());
-    let envelope = serde_json::json!({
-        "provenance": request["payload"]["provenance"].clone(),
-        "metadata": request["payload"]["metadata"].clone(),
+        "req_metadata_large", &item, "session-001", "metadata above the former envelope cap",
+    )).expect("store request is JSON");
+    request["payload"]["metadata"] = serde_json::json!({
+        "large": "x".repeat(9_000),
+        "nested": {
+            "float": 1.25, "negative_zero": -0.0, "scientific": 1e-7,
+            "unicode": "雪とé", "escaped": r#"quote: " slash: \ newline: \n"#
+        }
     });
-    assert_eq!(serde_json::to_vec(&envelope).unwrap().len(), 8_192);
-    let accepted = response(&invoke(&db, &request.to_string()));
+    let encoded = request.to_string();
+    assert!(encoded.len() > 8_192);
+    assert!(encoded.len() < 65_536);
+    let accepted = response(&invoke(&db, &encoded));
     assert_eq!(accepted["ok"], Value::Bool(true));
+    assert_eq!(accepted["request_id"], "req_metadata_large");
+}
 
-    request["request_id"] = Value::String("req_metadata_over".into());
-    request["payload"]["metadata"]["owner"] = Value::String(format!("{exact_value}x"));
-    let rejected = response(&invoke(&db, &request.to_string()));
+#[test]
+fn oversized_metadata_request_frame_is_rejected_without_persisting() {
+    let db = database_path("metadata-frame-over");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let mut request: Value = serde_json::from_str(&store_request(
+        "req_metadata_frame_over", &item, "session-001", "must not persist",
+    )).expect("store request is JSON");
+    request["payload"]["metadata"] = serde_json::json!({"large": "x".repeat(65_536)});
+    let encoded = request.to_string();
+    assert!(encoded.len() > 65_536);
+    let rejected = response(&invoke(&db, &encoded));
     assert_eq!(error_code(&rejected), "INVALID_REQUEST");
-    let persisted = response(&invoke(
-        &db,
-        &retrieve_request("req_metadata_check", &item, None),
-    ));
-    assert_eq!(
-        persisted["result"]["entries"].as_array().map(Vec::len),
-        Some(1)
-    );
+    let persisted = response(&invoke(&db, &retrieve_request("req_metadata_frame_check", &item, None)));
+    assert_eq!(persisted["result"]["entries"].as_array().map(Vec::len), Some(0));
 }
 
 #[test]

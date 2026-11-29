@@ -36,7 +36,6 @@ const DEFAULT_THRESHOLD: f32 = 0.34;
 const MAX_REQUEST_BYTES: usize = 65_536;
 const MAX_CONTENT_BYTES: usize = 8_192;
 const MAX_QUERY_BYTES: usize = 8_192;
-const MAX_METADATA_BYTES: usize = 8_192;
 const MAX_METADATA_PROPERTIES: usize = 128;
 const MAX_RESULTS: usize = 50;
 const MAX_RESPONSE_BYTES: usize = 65_536;
@@ -309,21 +308,10 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
         );
     };
 
-    let metadata = payload
+    if payload
         .get("metadata")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let provenance = payload
-        .get("provenance")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let metadata_envelope = json!({"provenance": provenance, "metadata": metadata});
-    let metadata_bytes = serde_json::to_vec(&metadata_envelope).map_or(usize::MAX, |v| v.len());
-    if metadata_bytes > MAX_METADATA_BYTES
-        || payload
-            .get("metadata")
-            .and_then(Value::as_object)
-            .is_some_and(|m| m.len() > MAX_METADATA_PROPERTIES)
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.len() > MAX_METADATA_PROPERTIES)
     {
         return error_response(
             request_id,

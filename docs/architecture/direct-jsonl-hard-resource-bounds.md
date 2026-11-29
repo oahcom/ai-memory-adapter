@@ -9,13 +9,15 @@ client. Limits are UTF-8 byte limits, not Unicode character counts.
 | Response frame, including LF | 65,536 bytes |
 | Stored content | 8,192 UTF-8 bytes |
 | Retrieval query | 8,192 UTF-8 bytes |
-| Compact `{provenance, metadata}` envelope | 8,192 UTF-8 bytes |
 | Top-level metadata properties | 128 |
 | Retrieved entries | 50 |
 | Request ID | 128 UTF-8 bytes |
 
 The stdio reader consumes at most the frame limit plus one byte before rejecting
-an oversized frame. Response serialization writes into a fixed-capacity buffer;
+an oversized frame. Metadata is limited to 128 top-level properties; there is no
+separate serialized metadata-envelope byte cap. The complete request-frame limit
+bounds metadata together with all other request fields. Response serialization
+writes into a fixed-capacity buffer;
 an oversized response is replaced with a complete `SERIALIZATION_ERROR` envelope,
 never a truncated JSON document. Existing v0.1 error codes are reused:
 `INVALID_REQUEST`, `INVALID_CONTENT`, and `SERIALIZATION_ERROR`. No new error code
