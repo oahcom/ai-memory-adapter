@@ -1323,6 +1323,23 @@ fn metadata_over_8192_bytes_is_accepted_within_request_frame() {
 }
 
 #[test]
+fn caller_metadata_cannot_override_reserved_contract_provenance() {
+    let db = database_path("reserved-contract-metadata");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let mut request: Value = serde_json::from_str(&store_request(
+        "req_reserved_contract_metadata",
+        &item,
+        "session-001",
+        "reserved metadata key",
+    ))
+    .expect("store request is JSON");
+    request["payload"]["metadata"] = serde_json::json!({"_so_contract": {}});
+    let rejected = response(&invoke(&db, &request.to_string()));
+    assert_eq!(error_code(&rejected), "INVALID_PROVENANCE");
+}
+
+#[test]
 fn json_depth_64_is_accepted() {
     let db = database_path("json-depth-64");
     let _cleanup = Removal(db.clone());
