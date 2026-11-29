@@ -660,6 +660,39 @@ fn required_str(payload: &Map<String, Value>, field: &str) -> Result<String, Fai
     }
 }
 
+fn is_utc_rfc3339_timestamp(value: &str) -> bool {
+    let body = value
+        .strip_suffix('Z')
+        .or_else(|| value.strip_suffix("+00:00"));
+    let Some(body) = body else {
+        return false;
+    };
+    let bytes = body.as_bytes();
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return false;
+    }
+    for (start, end) in [(0, 4), (5, 7), (8, 10), (11, 13), (14, 16), (17, 19)] {
+        if !bytes[start..end].iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+    }
+    if bytes.len() == 19 {
+        return true;
+    }
+    if bytes[19] != b'.' {
+        return false;
+    }
+    let fractional_digits = &bytes[20..];
+    (1..=9).contains(&fractional_digits.len())
+        && fractional_digits.iter().all(u8::is_ascii_digit)
+}
+
 fn provenance(payload: &Map<String, Value>) -> Result<Value, Failure> {
     let Some(Value::Object(provenance)) = payload.get("provenance") else {
         return Err(Failure::new(
@@ -694,7 +727,8 @@ fn provenance(payload: &Map<String, Value>) -> Result<Value, Failure> {
     };
     let captured_at = match provenance.get("captured_at").and_then(Value::as_str) {
         Some(value)
-            if !value.ends_with("-00:00")
+            if is_utc_rfc3339_timestamp(value)
+                && !value.ends_with("-00:00")
                 && chrono::DateTime::parse_from_rfc3339(value)
                     .is_ok_and(|timestamp| timestamp.offset().local_minus_utc() == 0) =>
         {

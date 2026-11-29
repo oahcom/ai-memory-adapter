@@ -28,18 +28,24 @@ never a truncated JSON document. Existing v0.1 error codes are reused:
 `INVALID_REQUEST`, `INVALID_CONTENT`, and `SERIALIZATION_ERROR`. No new error code
 or protocol version is introduced.
 
+Provenance captured_at uses the same strict UTC RFC3339 lexical form as SO:
+uppercase T, uppercase Z or +00:00, and at most nine fractional-second digits.
+
 SQLite query and context-injection statements exclude historical rows whose
 `content` exceeds the UTF-8 byte budget in SQL, before row decoding materializes
 the content. Such legacy rows are not truncated or deleted.
 
 The Python client applies the same input limits, caps stdout/stderr while draining
-the child process, kills and reaps the process group on timeout or output overflow,
-and validates every returned content field. The 50-entry cap is enforced before
-the Rust adapter executes a retrieval.
+the child process, and validates every returned content field. On supported POSIX
+hosts it kills and reaps the private process group on timeout, output overflow,
+pipe failure, or one-shot completion. Windows subprocess execution fails closed
+until equivalent process-tree containment and cancellable overlapped I/O exist.
+The 50-entry cap is enforced before the Rust adapter executes a retrieval.
 
 The request ID ceiling keeps even the fallback serialization-error envelope
-correlated and bounded. The Python client's existing per-call timeout remains
-the wall-clock bound for request writing, child execution, and both output streams.
+correlated and bounded. The Python client's per-call deadline covers post-spawn
+request writing, child execution, and both output streams. Synchronous OS process
+creation itself cannot be preempted while Popen is blocked.
 
 These are transport/resource safety ceilings, not a replacement for the
 contract's `max_chars` behavior, which remains a separate content-selection budget.

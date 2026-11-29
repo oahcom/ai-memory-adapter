@@ -337,6 +337,11 @@ fn invalid_provenance_is_rejected() {
         serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:00-00:00"}),
         serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:00,123Z"}),
         serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:00+00:00:00"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21 10:00:00Z"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21t10:00:00Z"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:00z"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "２０２６-11-21T10:00:00Z"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:00.1234567890Z"}),
     ];
 
     for provenance in cases {
