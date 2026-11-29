@@ -6,8 +6,6 @@ on:
     branches: [ main, master ]
 env:
   CARGO_TERM_COLOR: always
-  # SQLite integration tests exercise the service-private directory invariant.
-  TMPDIR: ${{ runner.temp }}/ai-memory-adapter-private
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -15,8 +13,10 @@ jobs:
     - uses: actions/checkout@v4
     - name: Prepare private SQLite test directory
       run: |
-        mkdir -p "$TMPDIR"
-        chmod 700 "$TMPDIR"
+        private_tmp="$RUNNER_TEMP/ai-memory-adapter-private"
+        mkdir -p "$private_tmp"
+        chmod 700 "$private_tmp"
+        echo "TMPDIR=$private_tmp" >> "$GITHUB_ENV"
     - uses: actions-rust-lang/setup-rust-toolchain@v1
     - run: cargo build --verbose
     - run: cargo test --verbose
