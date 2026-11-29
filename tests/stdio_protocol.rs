@@ -330,6 +330,8 @@ fn invalid_provenance_is_rejected() {
 
     let cases = [
         serde_json::json!({}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "0000-01-01T00:00:00Z"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:60Z"}),
         serde_json::json!({"source_type": "guess", "source_id": "s", "captured_at": "2026-11-21T10:00:00Z"}),
         serde_json::json!({"source_type": "conversation", "source_id": "", "captured_at": "2026-11-21T10:00:00Z"}),
         serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "yesterday"}),
@@ -368,6 +370,7 @@ fn utc_rfc3339_zero_offset_and_nanosecond_fraction_are_accepted() {
     let item = work_item();
 
     for (index, captured_at) in [
+        "0001-01-01T00:00:00Z",
         "2026-11-21T10:00:00+00:00",
         "2026-11-21T10:00:00.123456789Z",
     ]

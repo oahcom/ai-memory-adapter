@@ -682,6 +682,11 @@ fn is_utc_rfc3339_timestamp(value: &str) -> bool {
             return false;
         }
     }
+    // Python datetime (the SO client representation) supports years 1..9999
+    // and seconds 00..59, but not year zero or leap-second 60.
+    if &bytes[0..4] == b"0000" || bytes[17] > b'5' {
+        return false;
+    }
     if bytes.len() == 19 {
         return true;
     }
@@ -689,8 +694,7 @@ fn is_utc_rfc3339_timestamp(value: &str) -> bool {
         return false;
     }
     let fractional_digits = &bytes[20..];
-    (1..=9).contains(&fractional_digits.len())
-        && fractional_digits.iter().all(u8::is_ascii_digit)
+    (1..=9).contains(&fractional_digits.len()) && fractional_digits.iter().all(u8::is_ascii_digit)
 }
 
 fn provenance(payload: &Map<String, Value>) -> Result<Value, Failure> {

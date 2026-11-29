@@ -29,7 +29,8 @@ never a truncated JSON document. Existing v0.1 error codes are reused:
 or protocol version is introduced.
 
 Provenance captured_at uses the same strict UTC RFC3339 lexical form as SO:
-uppercase T, uppercase Z or +00:00, and at most nine fractional-second digits.
+uppercase T, uppercase Z or +00:00, years 0001–9999, seconds 00–59, and at
+most nine fractional-second digits.
 
 SQLite query and context-injection statements exclude historical rows whose
 `content` exceeds the UTF-8 byte budget in SQL, before row decoding materializes
