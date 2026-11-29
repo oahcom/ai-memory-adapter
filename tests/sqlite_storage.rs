@@ -976,3 +976,167 @@ async fn sqlite_query_rejects_unscoped_query() {
     drop(storage);
     let _ = std::fs::remove_file(path);
 }
+#[tokio::test]
+async fn query_and_context_skip_oversized_legacy_content_before_materializing_it() {
+    let (storage, path) = open_db("oversized-legacy-content").await;
+    let oversized = format!("needle {}", "x".repeat(8_192));
+    storage
+        .store(entry("legacy-session", &oversized))
+        .await
+        .unwrap();
+
+    let results = storage
+        .query(&Query {
+            text: "needle".into(),
+            session_id: Some("legacy-session".into()),
+            work_item_id: None,
+            limit: 10,
+            threshold: 0.0,
+        })
+        .await
+        .unwrap();
+    assert!(
+        results.is_empty(),
+        "oversized historical content must be excluded by SQL"
+    );
+
+    let context = storage.inject_context("legacy-session").await.unwrap();
+    assert!(
+        context.is_empty(),
+        "oversized historical content must not enter context"
+    );
+    drop(storage);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn query_and_context_skip_oversized_legacy_metadata_and_embedding_without_mutating_them() {
+    let path = database_path("oversized-legacy-json");
+    let now = Utc::now().to_rfc3339();
+    let metadata_id = Uuid::new_v4().to_string();
+    let embedding_id = Uuid::new_v4().to_string();
+    let valid_id = Uuid::new_v4().to_string();
+    let oversized_metadata = vec![b'm'; 65_537];
+    let oversized_embedding = vec![b'e'; 65_537];
+
+    // Create the pre-work_item_id schema and insert rows directly, bypassing
+    // MemoryEntry validation to model historical/corrupt persisted values.
+    {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE memories (
+                id TEXT PRIMARY KEY NOT NULL,
+                session_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                embedding_json TEXT,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                access_count INTEGER NOT NULL CHECK (access_count >= 0),
+                last_accessed TEXT NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO memories
+             (id, session_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed)
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+        )
+        .bind(&metadata_id)
+        .bind("legacy-json-bounds")
+        .bind("needle normal content")
+        .bind(Option::<String>::None)
+        .bind(oversized_metadata.clone())
+        .bind(&now)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO memories
+             (id, session_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed)
+             VALUES (?, ?, ?, ?, '{}', ?, 0, ?)",
+        )
+        .bind(&embedding_id)
+        .bind("legacy-json-bounds")
+        .bind("needle normal content")
+        .bind(oversized_embedding.clone())
+        .bind(&now)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO memories
+             (id, session_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed)
+             VALUES (?, ?, ?, '[0.1,0.2]', '{}', ?, 0, ?)",
+        )
+        .bind(&valid_id)
+        .bind("legacy-json-bounds")
+        .bind("needle normal content")
+        .bind(&now)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+
+    let storage = SqliteStorage::open(&path).await.unwrap();
+    let query_results = storage
+        .query(&Query {
+            text: "needle".into(),
+            session_id: Some("legacy-json-bounds".into()),
+            work_item_id: None,
+            limit: 10,
+            threshold: 0.0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(query_results.len(), 1);
+    assert_eq!(query_results[0].id.to_string(), valid_id);
+
+    let context = storage.inject_context("legacy-json-bounds").await.unwrap();
+    assert!(context.contains("needle normal content"));
+    assert_eq!(context.lines().count(), 1);
+
+    let metadata_bytes: Vec<u8> =
+        sqlx::query_scalar("SELECT CAST(metadata_json AS BLOB) FROM memories WHERE id = ?")
+            .bind(&metadata_id)
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+    let embedding_bytes: Vec<u8> =
+        sqlx::query_scalar("SELECT CAST(embedding_json AS BLOB) FROM memories WHERE id = ?")
+            .bind(&embedding_id)
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+    assert_eq!(metadata_bytes, oversized_metadata);
+    assert_eq!(embedding_bytes, oversized_embedding);
+    assert_eq!(metadata_bytes.len(), 65_537);
+    assert_eq!(embedding_bytes.len(), 65_537);
+
+    let retained: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE id IN (?, ?)")
+        .bind(&metadata_id)
+        .bind(&embedding_id)
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    assert_eq!(retained, 2, "oversized historical rows must remain stored");
+
+    drop(storage);
+    let _ = std::fs::remove_file(path);
+}

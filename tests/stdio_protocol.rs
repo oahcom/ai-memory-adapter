@@ -1097,3 +1097,222 @@ fn empty_stdin_returns_one_invalid_request_response() {
     let parsed = response(&invoke(&db, ""));
     assert_eq!(error_code(&parsed), "INVALID_REQUEST");
 }
+#[test]
+fn store_rejects_content_over_utf8_byte_budget() {
+    let db = database_path("content-budget");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let request = store_request("req_large", &item, "session-001", &"中".repeat(2731));
+    let rejected = response(&invoke(&db, &request));
+    assert_eq!(error_code(&rejected), "INVALID_CONTENT");
+    let persisted = response(&invoke(
+        &db,
+        &retrieve_request("req_after_reject", &item, None),
+    ));
+    assert_eq!(
+        persisted["result"]["entries"].as_array().map(Vec::len),
+        Some(0)
+    );
+}
+
+#[test]
+fn retrieve_rejects_query_over_utf8_byte_budget() {
+    let db = database_path("query-budget");
+    let _cleanup = Removal(db.clone());
+    let mut request: Value =
+        serde_json::from_str(&retrieve_request("req_query", &work_item(), None))
+            .expect("retrieve request is JSON");
+    request["payload"]["query"] = Value::String("中".repeat(2731));
+    let response = response(&invoke(&db, &request.to_string()));
+    assert_eq!(error_code(&response), "INVALID_REQUEST");
+}
+
+#[test]
+fn retrieve_rejects_result_limit_over_fifty() {
+    let db = database_path("result-limit");
+    let _cleanup = Removal(db.clone());
+    let mut request: Value =
+        serde_json::from_str(&retrieve_request("req_limit", &work_item(), None))
+            .expect("retrieve request is JSON");
+    request["payload"]["limit"] = Value::from(51);
+    let response = response(&invoke(&db, &request.to_string()));
+    assert_eq!(error_code(&response), "INVALID_REQUEST");
+}
+
+#[test]
+fn oversized_request_frame_is_rejected_without_unbounded_read() {
+    let db = database_path("request-frame");
+    let _cleanup = Removal(db.clone());
+    let outcome = invoke(&db, &format!("{}\n", " ".repeat(65_536)));
+    let response = response(&outcome);
+    assert_eq!(error_code(&response), "INVALID_REQUEST");
+    assert!(outcome.stdout.len() <= 65_536);
+}
+#[test]
+fn oversized_retrieval_response_is_replaced_by_bounded_error_envelope() {
+    let db = database_path("response-frame");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let content = format!("needle {}", "x".repeat(8_185));
+    for index in 0..9 {
+        invoke(
+            &db,
+            &store_request(
+                &format!("req_store_{index}"),
+                &item,
+                "session-001",
+                &content,
+            ),
+        );
+    }
+    let outcome = invoke(&db, &retrieve_request("req_retrieve", &item, None));
+    let response = response(&outcome);
+    assert_eq!(error_code(&response), "SERIALIZATION_ERROR");
+    assert_eq!(response["request_id"], "req_retrieve");
+    assert!(outcome.stdout.len() <= 65_536);
+}
+#[test]
+fn request_frame_exact_limit_is_accepted() {
+    let db = database_path("request-frame-exact");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let prefix = format!(
+        "{{\"contract_version\":\"0.1\",\"request_id\":\"req_exact\",\"operation\":\"retrieve\",\"payload\":{{\"work_item_id\":\"{item}\",\"query\":\"q\"}},\"padding\":\""
+    );
+    let suffix = "\"}\n";
+    let padding = "x".repeat(65_536 - prefix.len() - suffix.len());
+    let request = format!("{prefix}{padding}{suffix}");
+    assert_eq!(request.len(), 65_536);
+    let response = response(&invoke(&db, &request));
+    assert_eq!(response["ok"], Value::Bool(true));
+}
+
+#[test]
+fn store_content_exact_utf8_byte_limit_is_accepted() {
+    let db = database_path("content-exact");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let content = format!("needle {}", "x".repeat(8_185));
+    assert_eq!(content.len(), 8_192);
+    let response = response(&invoke(
+        &db,
+        &store_request("req_content_exact", &item, "session-001", &content),
+    ));
+    assert_eq!(response["ok"], Value::Bool(true));
+}
+
+#[test]
+fn retrieve_limit_fifty_is_accepted() {
+    let db = database_path("result-limit-exact");
+    let _cleanup = Removal(db.clone());
+    let mut request: Value =
+        serde_json::from_str(&retrieve_request("req_limit_exact", &work_item(), None))
+            .expect("retrieve request is JSON");
+    request["payload"]["limit"] = Value::from(50);
+    let response = response(&invoke(&db, &request.to_string()));
+    assert_eq!(response["ok"], Value::Bool(true));
+}
+#[test]
+fn metadata_over_8192_bytes_is_accepted_within_request_frame() {
+    let db = database_path("metadata-over-8192");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let mut request: Value = serde_json::from_str(&store_request(
+        "req_metadata_large",
+        &item,
+        "session-001",
+        "metadata above the former envelope cap",
+    ))
+    .expect("store request is JSON");
+    request["payload"]["metadata"] = serde_json::json!({
+        "large": "x".repeat(9_000),
+        "nested": {
+            "float": 1.25,
+            "negative_zero": -0.0,
+            "scientific": 1e-7,
+            "unicode": "雪とé",
+            "escaped": r#"quote: " slash: \\ newline: \\n"#
+        }
+    });
+    let encoded = request.to_string();
+    assert!(encoded.len() > 8_192);
+    assert!(encoded.len() < 65_536);
+    let accepted = response(&invoke(&db, &encoded));
+    assert_eq!(accepted["ok"], Value::Bool(true));
+    assert_eq!(accepted["request_id"], "req_metadata_large");
+}
+
+#[test]
+fn oversized_metadata_request_frame_is_rejected_without_persisting() {
+    let db = database_path("metadata-frame-over");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let mut request: Value = serde_json::from_str(&store_request(
+        "req_metadata_frame_over",
+        &item,
+        "session-001",
+        "must not persist",
+    ))
+    .expect("store request is JSON");
+    request["payload"]["metadata"] = serde_json::json!({
+        "large": "x".repeat(65_536)
+    });
+    let encoded = request.to_string();
+    assert!(encoded.len() > 65_536);
+    let rejected = response(&invoke(&db, &encoded));
+    assert_eq!(error_code(&rejected), "INVALID_REQUEST");
+    let persisted = response(&invoke(
+        &db,
+        &retrieve_request("req_metadata_frame_check", &item, None),
+    ));
+    assert_eq!(
+        persisted["result"]["entries"].as_array().map(Vec::len),
+        Some(0)
+    );
+}
+
+#[test]
+fn metadata_property_count_128_is_accepted_and_129_is_rejected() {
+    let db = database_path("metadata-property-limit");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let mut request: Value = serde_json::from_str(&store_request(
+        "req_metadata_128",
+        &item,
+        "session-001",
+        "metadata property boundary",
+    ))
+    .expect("store request is JSON");
+    let mut metadata = serde_json::Map::new();
+    for index in 0..128 {
+        metadata.insert(format!("k{index}"), Value::String("v".into()));
+    }
+    request["payload"]["metadata"] = Value::Object(metadata.clone());
+    let accepted = response(&invoke(&db, &request.to_string()));
+    assert_eq!(accepted["ok"], Value::Bool(true));
+
+    metadata.insert("k128".into(), Value::String("v".into()));
+    request["request_id"] = Value::String("req_metadata_129".into());
+    request["payload"]["metadata"] = Value::Object(metadata);
+    let rejected = response(&invoke(&db, &request.to_string()));
+    assert_eq!(error_code(&rejected), "INVALID_REQUEST");
+    let persisted = response(&invoke(
+        &db,
+        &retrieve_request("req_metadata_count_check", &item, None),
+    ));
+    assert_eq!(
+        persisted["result"]["entries"].as_array().map(Vec::len),
+        Some(1)
+    );
+}
+#[test]
+fn retrieve_query_exact_utf8_byte_limit_is_accepted() {
+    let db = database_path("query-exact");
+    let _cleanup = Removal(db.clone());
+    let mut request: Value =
+        serde_json::from_str(&retrieve_request("req_query_exact", &work_item(), None))
+            .expect("retrieve request is JSON");
+    request["payload"]["query"] = Value::String("q".repeat(8_192));
+    let response = response(&invoke(&db, &request.to_string()));
+    assert_eq!(response["ok"], Value::Bool(true));
+}
