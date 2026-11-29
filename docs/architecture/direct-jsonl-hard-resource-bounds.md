@@ -39,8 +39,8 @@ the wall-clock bound for request writing, child execution, and both output strea
 These are transport/resource safety ceilings, not a replacement for the
 contract's `max_chars` behavior, which remains a separate content-selection budget.
 
-The numeric profile remains a candidate pending owner/reviewer ratification. The
-implementation deliberately reuses existing v0.1 error codes until the paired
-protocol decision explicitly authorizes `RESOURCE_EXHAUSTED` as an additive v0.1
-code or requires a protocol-version change. Do not merge/deploy on an assumption
-that this decision has already been made.
+The numeric profile remains a candidate pending owner/reviewer ratification.
+This implementation adds no MA v0.1 error code and makes no protocol-version
+change. It reuses only the existing `INVALID_REQUEST`, `INVALID_CONTENT`, and
+`SERIALIZATION_ERROR` codes. Owner/reviewer ratification of the candidate resource
+budgets remains required before merge/deploy.
