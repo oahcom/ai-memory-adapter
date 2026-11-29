@@ -213,6 +213,36 @@ fn valid_retrieve_returns_stored_entry_with_provenance() {
 }
 
 #[test]
+fn rust_trim_does_not_treat_c0_file_separators_as_whitespace() {
+    let db = database_path("unicode-trim-c0-parity");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let separator = "\u{001c}";
+    let mut store: Value = serde_json::from_str(&store_request(
+        "req_unicode_trim_store",
+        &item,
+        "session-001",
+        "content",
+    ))
+    .expect("store request is JSON");
+    store["payload"]["session_id"] = Value::String(separator.to_owned());
+    store["payload"]["content"] = Value::String(separator.to_owned());
+    store["payload"]["provenance"]["source_id"] = Value::String(separator.to_owned());
+    let stored = response(&invoke(&db, &store.to_string()));
+    assert_eq!(stored["ok"], Value::Bool(true));
+
+    let mut retrieve: Value = serde_json::from_str(&retrieve_request(
+        "req_unicode_trim_retrieve",
+        &item,
+        Some(separator),
+    ))
+    .expect("retrieve request is JSON");
+    retrieve["payload"]["query"] = Value::String(separator.to_owned());
+    let retrieved = response(&invoke(&db, &retrieve.to_string()));
+    assert_eq!(retrieved["ok"], Value::Bool(true));
+}
+
+#[test]
 fn unknown_contract_version_is_rejected() {
     let db = database_path("version");
     let _cleanup = Removal(db.clone());

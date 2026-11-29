@@ -54,7 +54,11 @@ contract's `max_chars` behavior, which remains a separate content-selection budg
 The paired resource profile was ratified by the delegated repository owner on
 2026-11-29 for the v0.1 direct JSONL implementation. Metadata has no separate
 8,192-byte envelope cap: its serialized bytes are bounded by the enclosing
-65,536-byte request frame, alongside the 128-property ceiling. This
+65,536-byte request frame, alongside the 128-property ceiling. Caller
+metadata may not contain the reserved top-level _so_contract provenance key.
+Nonblank text checks use Rust's Unicode White_Space property (U+001C–U+001F are
+not whitespace), matching the SO client.
+This
 implementation adds no MA v0.1 error code and makes no protocol-version change.
 It reuses only the existing `INVALID_REQUEST`, `INVALID_CONTENT`, and
 `SERIALIZATION_ERROR` codes. `max_chars` remains a separate character-count
