@@ -8,7 +8,7 @@
 //! Subsequent input is never processed. The client does not have to close stdin.
 //! Exactly one JSON response line is written to stdout; diagnostics go to stderr.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Cursor, Read, Write};
 
 use ai_memory_adapter::{
     adapter::{AdapterError, MemoryAdapter, MemoryEntry, Query},
@@ -33,6 +33,15 @@ const SOURCE_TYPES: [&str; 4] = [
 ];
 const DEFAULT_LIMIT: usize = 10;
 const DEFAULT_THRESHOLD: f32 = 0.34;
+const MAX_REQUEST_BYTES: usize = 65_536;
+const MAX_CONTENT_BYTES: usize = 8_192;
+const MAX_QUERY_BYTES: usize = 8_192;
+const MAX_METADATA_BYTES: usize = 8_192;
+const MAX_METADATA_PROPERTIES: usize = 128;
+const MAX_RESULTS: usize = 50;
+const MAX_RESPONSE_BYTES: usize = 65_536;
+const MAX_REQUEST_ID_BYTES: usize = 128;
+const OPERATION_TIMEOUT_SECONDS: u64 = 7;
 
 /// A protocol-level failure, rendered as the contract error envelope.
 struct Failure {
@@ -72,14 +81,48 @@ async fn main() {
         }
     };
 
-    let response = if line.trim().is_empty() {
+    let response = if line == "{\"__frame_too_large\":true}" {
+        error_response(
+            "",
+            &Failure::new(
+                "INVALID_REQUEST",
+                "request exceeds the 65536-byte frame limit",
+            ),
+        )
+    } else if line == "{\"__invalid_utf8\":true}" {
+        error_response(
+            "",
+            &Failure::new("INVALID_REQUEST", "request frame must be valid UTF-8"),
+        )
+    } else if line.trim().is_empty() {
         error_response(
             "",
             &Failure::new("INVALID_REQUEST", "one request line is required"),
         )
     } else {
         match serde_json::from_str::<Value>(&line) {
-            Ok(request) => handle(request, &db_path, &mut storage).await,
+            Ok(request) => {
+                let request_id = request
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(OPERATION_TIMEOUT_SECONDS),
+                    handle(request, &db_path, &mut storage),
+                )
+                .await
+                {
+                    Ok(response) => response,
+                    Err(_) => error_response(
+                        &request_id,
+                        &Failure::new(
+                            "ADAPTER_TIMEOUT",
+                            "operation exceeded the 7-second deadline",
+                        ),
+                    ),
+                }
+            }
             Err(error) => error_response(
                 "",
                 &Failure::new(
@@ -90,14 +133,34 @@ async fn main() {
         }
     };
 
-    let rendered = serde_json::to_string(&response).unwrap_or_else(|error| {
-        eprintln!("memory-stdio: response serialization failed: {error}");
-        String::from(
-            r#"{"contract_version":"0.1","request_id":"","ok":false,"error":{"code":"SERIALIZATION_ERROR","message":"response serialization failed","retryable":false}}"#,
-        )
-    });
+    let mut response_buffer = [0u8; MAX_RESPONSE_BYTES - 1];
+    let response_len = {
+        let mut cursor = Cursor::new(&mut response_buffer[..]);
+        serde_json::to_writer(&mut cursor, &response)
+            .ok()
+            .map(|()| cursor.position() as usize)
+    };
+    let rendered = match response_len {
+        Some(length) => response_buffer[..length].to_vec(),
+        None => {
+            let request_id = response
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let fallback = error_response(
+                request_id,
+                &Failure::new(
+                    "SERIALIZATION_ERROR",
+                    "response exceeds the 65536-byte protocol frame limit",
+                ),
+            );
+            serde_json::to_vec(&fallback).expect("bounded error envelope serializes")
+        }
+    };
 
-    if writeln!(stdout, "{rendered}")
+    if stdout
+        .write_all(&rendered)
+        .and_then(|()| stdout.write_all(b"\n"))
         .and_then(|()| stdout.flush())
         .is_err()
     {
@@ -114,11 +177,18 @@ async fn main() {
 fn read_request() -> std::io::Result<String> {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
-    let mut line = String::new();
-
-    reader.read_line(&mut line)?;
-
-    Ok(line)
+    let mut bytes = Vec::with_capacity(8_192);
+    reader
+        .by_ref()
+        .take((MAX_REQUEST_BYTES + 1) as u64)
+        .read_until(b'\n', &mut bytes)?;
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return Ok(String::from("{\"__frame_too_large\":true}"));
+    }
+    Ok(match String::from_utf8(bytes) {
+        Ok(line) => line,
+        Err(_) => String::from("{\"__invalid_utf8\":true}"),
+    })
 }
 
 /// Resolves the SQLite path: `--db <path>` wins, `MA_SQLITE_PATH` is the fallback.
@@ -225,6 +295,12 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     }
+    if request_id.len() > MAX_REQUEST_ID_BYTES {
+        return error_response(
+            "",
+            &Failure::new("INVALID_REQUEST", "request_id exceeds the 128-byte limit"),
+        );
+    }
 
     let Some(operation) = object.get("operation").and_then(Value::as_str) else {
         return error_response(
@@ -254,6 +330,70 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     };
+
+    let metadata = payload
+        .get("metadata")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let provenance = payload
+        .get("provenance")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let metadata_envelope = json!({"provenance": provenance, "metadata": metadata});
+    let metadata_bytes = serde_json::to_vec(&metadata_envelope).map_or(usize::MAX, |v| v.len());
+    if metadata_bytes > MAX_METADATA_BYTES
+        || payload
+            .get("metadata")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.len() > MAX_METADATA_PROPERTIES)
+    {
+        return error_response(
+            request_id,
+            &Failure::new(
+                "INVALID_REQUEST",
+                "metadata exceeds the protocol resource limit",
+            ),
+        );
+    }
+    if operation == "store"
+        && payload
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.len() > MAX_CONTENT_BYTES)
+    {
+        return error_response(
+            request_id,
+            &Failure::new(
+                "INVALID_CONTENT",
+                "content exceeds the 8192-byte UTF-8 limit",
+            ),
+        );
+    }
+    if operation == "retrieve"
+        && payload
+            .get("query")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.len() > MAX_QUERY_BYTES)
+    {
+        return error_response(
+            request_id,
+            &Failure::new("INVALID_REQUEST", "query exceeds the 8192-byte UTF-8 limit"),
+        );
+    }
+    if operation == "retrieve"
+        && payload
+            .get("limit")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v > MAX_RESULTS as u64)
+    {
+        return error_response(
+            request_id,
+            &Failure::new(
+                "INVALID_REQUEST",
+                "limit exceeds the 50-result protocol limit",
+            ),
+        );
+    }
 
     let result = if operation == "store" {
         store(payload, db_path, storage).await

@@ -976,3 +976,35 @@ async fn sqlite_query_rejects_unscoped_query() {
     drop(storage);
     let _ = std::fs::remove_file(path);
 }
+#[tokio::test]
+async fn query_and_context_skip_oversized_legacy_content_before_materializing_it() {
+    let (storage, path) = open_db("oversized-legacy-content").await;
+    let oversized = format!("needle {}", "x".repeat(8_192));
+    storage
+        .store(entry("legacy-session", &oversized))
+        .await
+        .unwrap();
+
+    let results = storage
+        .query(&Query {
+            text: "needle".into(),
+            session_id: Some("legacy-session".into()),
+            work_item_id: None,
+            limit: 10,
+            threshold: 0.0,
+        })
+        .await
+        .unwrap();
+    assert!(
+        results.is_empty(),
+        "oversized historical content must be excluded by SQL"
+    );
+
+    let context = storage.inject_context("legacy-session").await.unwrap();
+    assert!(
+        context.is_empty(),
+        "oversized historical content must not enter context"
+    );
+    drop(storage);
+    let _ = std::fs::remove_file(path);
+}
