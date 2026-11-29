@@ -25,9 +25,9 @@ pub(super) fn prepare_database_path(path: &Path) -> AdapterResult<PathBuf> {
             "SQLite database parent must be a real directory".into(),
         ));
     }
-    // A newly created database directory is private even when the caller's
-    // umask is permissive. Existing shared directories are rejected, not
-    // silently chmodded because they may contain unrelated application data.
+    // The parent must be provisioned privately by the service owner. Reject
+    // existing shared directories instead of chmodding them: they may contain
+    // unrelated application data, and silently changing their mode is unsafe.
     let parent_metadata = fs::metadata(&parent).map_err(storage_error)?;
     if parent_metadata.uid() != unsafe { libc::geteuid() } {
         return Err(AdapterError::Storage(
