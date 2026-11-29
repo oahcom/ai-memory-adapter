@@ -10,6 +10,7 @@ client. Limits are UTF-8 byte limits, not Unicode character counts.
 | Stored content | 8,192 UTF-8 bytes |
 | Retrieval query | 8,192 UTF-8 bytes |
 | Top-level metadata properties | 128 |
+| Metadata bytes | Bounded by the enclosing 65,536-byte request frame; no separate envelope cap |
 | Retrieved entries | 50 |
 | Request ID | 128 UTF-8 bytes |
 
@@ -39,8 +40,11 @@ the wall-clock bound for request writing, child execution, and both output strea
 These are transport/resource safety ceilings, not a replacement for the
 contract's `max_chars` behavior, which remains a separate content-selection budget.
 
-The numeric profile remains a candidate pending owner/reviewer ratification.
-This implementation adds no MA v0.1 error code and makes no protocol-version
-change. It reuses only the existing `INVALID_REQUEST`, `INVALID_CONTENT`, and
-`SERIALIZATION_ERROR` codes. Owner/reviewer ratification of the candidate resource
-budgets remains required before merge/deploy.
+The paired resource profile was ratified by the delegated repository owner on
+2026-11-29 for the v0.1 direct JSONL implementation. Metadata has no separate
+8,192-byte envelope cap: its serialized bytes are bounded by the enclosing
+65,536-byte request frame, alongside the 128-property ceiling. This
+implementation adds no MA v0.1 error code and makes no protocol-version change.
+It reuses only the existing `INVALID_REQUEST`, `INVALID_CONTENT`, and
+`SERIALIZATION_ERROR` codes. `max_chars` remains a separate character-count
+budget and is not a substitute for the byte limits.
