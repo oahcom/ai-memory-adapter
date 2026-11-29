@@ -13,7 +13,6 @@ client. Limits are UTF-8 byte limits, not Unicode character counts.
 | Top-level metadata properties | 128 |
 | Retrieved entries | 50 |
 | Request ID | 128 UTF-8 bytes |
-| Adapter operation deadline | 7 seconds |
 
 The stdio reader consumes at most the frame limit plus one byte before rejecting
 an oversized frame. Response serialization writes into a fixed-capacity buffer;
@@ -31,10 +30,9 @@ the child process, kills and reaps the process group on timeout or output overfl
 and validates every returned content field. The 50-entry cap is enforced before
 the Rust adapter executes a retrieval.
 
-The 7-second Adapter deadline leaves room for the paired SO MCP's 8-second
-Adapter call deadline and the Python client's 10-second default process deadline.
 The request ID ceiling keeps even the fallback serialization-error envelope
-correlated and bounded.
+correlated and bounded. The Python client's existing per-call timeout remains
+the wall-clock bound for request writing, child execution, and both output streams.
 
 These are transport/resource safety ceilings, not a replacement for the
 contract's `max_chars` behavior, which remains a separate content-selection budget.

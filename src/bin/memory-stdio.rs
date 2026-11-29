@@ -41,7 +41,6 @@ const MAX_METADATA_PROPERTIES: usize = 128;
 const MAX_RESULTS: usize = 50;
 const MAX_RESPONSE_BYTES: usize = 65_536;
 const MAX_REQUEST_ID_BYTES: usize = 128;
-const OPERATION_TIMEOUT_SECONDS: u64 = 7;
 
 /// A protocol-level failure, rendered as the contract error envelope.
 struct Failure {
@@ -101,28 +100,7 @@ async fn main() {
         )
     } else {
         match serde_json::from_str::<Value>(&line) {
-            Ok(request) => {
-                let request_id = request
-                    .get("request_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(OPERATION_TIMEOUT_SECONDS),
-                    handle(request, &db_path, &mut storage),
-                )
-                .await
-                {
-                    Ok(response) => response,
-                    Err(_) => error_response(
-                        &request_id,
-                        &Failure::new(
-                            "ADAPTER_TIMEOUT",
-                            "operation exceeded the 7-second deadline",
-                        ),
-                    ),
-                }
-            }
+            Ok(request) => handle(request, &db_path, &mut storage).await,
             Err(error) => error_response(
                 "",
                 &Failure::new(
