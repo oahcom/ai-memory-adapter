@@ -1217,14 +1217,22 @@ fn metadata_over_8192_bytes_is_accepted_within_request_frame() {
     let db = database_path("metadata-over-8192");
     let _cleanup = Removal(db.clone());
     let item = work_item();
-    let mut request: Value = serde_json::from_str(&store_request(
-        "req_metadata_large", &item, "session-001", "metadata above the former envelope cap",
-    )).expect("store request is JSON");
+    let mut request: Value =
+        serde_json::from_str(&store_request(
+            "req_metadata_large",
+            &item,
+            "session-001",
+            "metadata above the former envelope cap",
+        ))
+        .expect("store request is JSON");
     request["payload"]["metadata"] = serde_json::json!({
         "large": "x".repeat(9_000),
         "nested": {
-            "float": 1.25, "negative_zero": -0.0, "scientific": 1e-7,
-            "unicode": "雪とé", "escaped": r#"quote: " slash: \ newline: \n"#
+            "float": 1.25,
+            "negative_zero": -0.0,
+            "scientific": 1e-7,
+            "unicode": "雪とé",
+            "escaped": r#"quote: " slash: \\ newline: \\n"#
         }
     });
     let encoded = request.to_string();
@@ -1240,15 +1248,25 @@ fn oversized_metadata_request_frame_is_rejected_without_persisting() {
     let db = database_path("metadata-frame-over");
     let _cleanup = Removal(db.clone());
     let item = work_item();
-    let mut request: Value = serde_json::from_str(&store_request(
-        "req_metadata_frame_over", &item, "session-001", "must not persist",
-    )).expect("store request is JSON");
-    request["payload"]["metadata"] = serde_json::json!({"large": "x".repeat(65_536)});
+    let mut request: Value =
+        serde_json::from_str(&store_request(
+            "req_metadata_frame_over",
+            &item,
+            "session-001",
+            "must not persist",
+        ))
+        .expect("store request is JSON");
+    request["payload"]["metadata"] = serde_json::json!({
+        "large": "x".repeat(65_536)
+    });
     let encoded = request.to_string();
     assert!(encoded.len() > 65_536);
     let rejected = response(&invoke(&db, &encoded));
     assert_eq!(error_code(&rejected), "INVALID_REQUEST");
-    let persisted = response(&invoke(&db, &retrieve_request("req_metadata_frame_check", &item, None)));
+    let persisted = response(&invoke(
+        &db,
+        &retrieve_request("req_metadata_frame_check", &item, None),
+    ));
     assert_eq!(persisted["result"]["entries"].as_array().map(Vec::len), Some(0));
 }
 
