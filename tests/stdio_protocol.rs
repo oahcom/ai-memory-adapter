@@ -88,6 +88,18 @@ fn work_item() -> String {
     format!("wi_{}", Uuid::new_v4())
 }
 
+fn nested_json_value(depth: usize) -> Value {
+    let mut value = Value::String("leaf".to_owned());
+    for index in 0..depth {
+        value = if index % 2 == 0 {
+            serde_json::json!([value])
+        } else {
+            serde_json::json!({"next": value})
+        };
+    }
+    value
+}
+
 fn store_request(request_id: &str, work_item: &str, session: &str, content: &str) -> String {
     serde_json::json!({
         "contract_version": "0.1",
@@ -1240,6 +1252,46 @@ fn metadata_over_8192_bytes_is_accepted_within_request_frame() {
     let accepted = response(&invoke(&db, &encoded));
     assert_eq!(accepted["ok"], Value::Bool(true));
     assert_eq!(accepted["request_id"], "req_metadata_large");
+}
+
+#[test]
+fn json_depth_64_is_accepted() {
+    let db = database_path("json-depth-64");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let mut request: Value = serde_json::from_str(&store_request(
+        "req_depth_64",
+        &item,
+        "session-001",
+        "depth boundary accepted",
+    ))
+    .expect("store request is JSON");
+    // request root (1) -> payload (2) -> metadata (3) -> nested value
+    // (4); 60 wrappers place the leaf exactly at depth 64.
+    request["payload"]["metadata"] = serde_json::json!({
+        "deep": nested_json_value(60)
+    });
+    let accepted = response(&invoke(&db, &request.to_string()));
+    assert_eq!(accepted["ok"], Value::Bool(true));
+}
+
+#[test]
+fn json_depth_65_is_rejected() {
+    let db = database_path("json-depth-65");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let mut request: Value = serde_json::from_str(&store_request(
+        "req_depth_65",
+        &item,
+        "session-001",
+        "depth boundary rejected",
+    ))
+    .expect("store request is JSON");
+    request["payload"]["metadata"] = serde_json::json!({
+        "deep": nested_json_value(61)
+    });
+    let rejected = response(&invoke(&db, &request.to_string()));
+    assert_eq!(error_code(&rejected), "INVALID_REQUEST");
 }
 
 #[test]

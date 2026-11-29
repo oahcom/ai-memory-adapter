@@ -13,9 +13,13 @@ client. Limits are UTF-8 byte limits, not Unicode character counts.
 | Metadata bytes | Bounded by the enclosing 65,536-byte request frame; no separate envelope cap |
 | Retrieved entries | 50 |
 | Request ID | 128 UTF-8 bytes |
+| JSON nesting depth | 64 levels, for request and response values |
 
 The stdio reader consumes at most the frame limit plus one byte before rejecting
-an oversized frame. Metadata is limited to 128 top-level properties; there is no
+an oversized frame. Parsed request and serialized response JSON are each limited
+to 64 structural nesting levels, counting the root object/array as level 1
+(64 accepted, 65 rejected), matching the SO client. Metadata is limited to
+128 top-level properties; there is no
 separate serialized metadata-envelope byte cap. The complete request-frame limit
 bounds metadata together with all other request fields. Response serialization
 writes into a fixed-capacity buffer;

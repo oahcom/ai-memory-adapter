@@ -40,6 +40,7 @@ const MAX_METADATA_PROPERTIES: usize = 128;
 const MAX_RESULTS: usize = 50;
 const MAX_RESPONSE_BYTES: usize = 65_536;
 const MAX_REQUEST_ID_BYTES: usize = 128;
+const MAX_JSON_DEPTH: usize = 64;
 
 /// A protocol-level failure, rendered as the contract error envelope.
 struct Failure {
@@ -99,6 +100,13 @@ async fn main() {
         )
     } else {
         match serde_json::from_str::<Value>(&line) {
+            Ok(request) if !json_depth_within(&request, 1) => error_response(
+                "",
+                &Failure::new(
+                    "INVALID_REQUEST",
+                    format!("JSON nesting exceeds {MAX_JSON_DEPTH} levels"),
+                ),
+            ),
             Ok(request) => handle(request, &db_path, &mut storage).await,
             Err(error) => error_response(
                 "",
@@ -108,6 +116,22 @@ async fn main() {
                 ),
             ),
         }
+    };
+
+    let response = if json_depth_within(&response, 1) {
+        response
+    } else {
+        let request_id = response
+            .get("request_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        error_response(
+            request_id,
+            &Failure::new(
+                "SERIALIZATION_ERROR",
+                format!("response JSON nesting exceeds {MAX_JSON_DEPTH} levels"),
+            ),
+        )
     };
 
     let mut response_buffer = [0u8; MAX_RESPONSE_BYTES - 1];
@@ -143,6 +167,21 @@ async fn main() {
     {
         eprintln!("memory-stdio: stdout write failed");
         std::process::exit(2);
+    }
+}
+
+/// Enforce the shared SO/MA JSON structural depth ceiling before handling or
+/// serializing a Value. The root container is depth one, matching the SO client.
+fn json_depth_within(value: &Value, depth: usize) -> bool {
+    if depth > MAX_JSON_DEPTH {
+        return false;
+    }
+    match value {
+        Value::Array(items) => items.iter().all(|item| json_depth_within(item, depth + 1)),
+        Value::Object(object) => object
+            .values()
+            .all(|item| json_depth_within(item, depth + 1)),
+        _ => true,
     }
 }
 
@@ -714,5 +753,47 @@ mod tests {
         assert_eq!(transient["error"]["retryable"], Value::Bool(true));
         let permanent = error_response("r1", &Failure::new("STORAGE_ERROR", "disk"));
         assert_eq!(permanent["error"]["retryable"], Value::Bool(false));
+    }
+}
+
+#[cfg(test)]
+mod json_depth_tests {
+    use super::{json_depth_within, MAX_JSON_DEPTH};
+    use serde_json::{json, Value};
+
+    fn nested_value(depth: usize) -> Value {
+        let mut value = Value::String("leaf".to_owned());
+        for index in 0..depth {
+            value = if index % 2 == 0 {
+                json!([value])
+            } else {
+                json!({"next": value})
+            };
+        }
+        value
+    }
+
+    #[test]
+    fn response_json_depth_boundary_is_enforced() {
+        assert!(json_depth_within(&nested_value(MAX_JSON_DEPTH - 1), 1));
+        assert!(!json_depth_within(&nested_value(MAX_JSON_DEPTH), 1));
+    }
+
+    #[test]
+    fn nested_legacy_provenance_cannot_exceed_response_depth() {
+        let at_limit = json!({
+            "ok": true,
+            "result": {
+                "entries": [{"provenance": nested_value(MAX_JSON_DEPTH - 5)}]
+            }
+        });
+        let over_limit = json!({
+            "ok": true,
+            "result": {
+                "entries": [{"provenance": nested_value(MAX_JSON_DEPTH - 4)}]
+            }
+        });
+        assert!(json_depth_within(&at_limit, 1));
+        assert!(!json_depth_within(&over_limit, 1));
     }
 }
