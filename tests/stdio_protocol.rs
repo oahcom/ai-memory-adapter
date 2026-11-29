@@ -1265,7 +1265,10 @@ fn oversized_metadata_request_frame_is_rejected_without_persisting() {
         &db,
         &retrieve_request("req_metadata_frame_check", &item, None),
     ));
-    assert_eq!(persisted["result"]["entries"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        persisted["result"]["entries"].as_array().map(Vec::len),
+        Some(0)
+    );
 }
 
 #[test]
