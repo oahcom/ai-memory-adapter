@@ -286,9 +286,9 @@ impl MemoryAdapter for SqliteStorage {
         };
 
         let bounded_filter_clause = if filter_clause.is_empty() {
-            " WHERE length(CAST(content AS BLOB)) <= 8192".to_owned()
+            " WHERE length(CAST(content AS BLOB)) <= 8192 AND length(CAST(metadata_json AS BLOB)) <= 65536 AND (embedding_json IS NULL OR length(CAST(embedding_json AS BLOB)) <= 65536)".to_owned()
         } else {
-            format!("{filter_clause} AND length(CAST(content AS BLOB)) <= 8192")
+            format!("{filter_clause} AND length(CAST(content AS BLOB)) <= 8192 AND length(CAST(metadata_json AS BLOB)) <= 65536 AND (embedding_json IS NULL OR length(CAST(embedding_json AS BLOB)) <= 65536)")
         };
         let recent_sql = format!(
             "SELECT id, session_id, work_item_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed FROM memories{} ORDER BY last_accessed DESC, id DESC LIMIT ?",
@@ -400,7 +400,7 @@ impl MemoryAdapter for SqliteStorage {
 
         let mut tx = self.pool.begin().await.map_err(storage_error)?;
 
-        let rows = sqlx::query("SELECT id, session_id, work_item_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed FROM memories WHERE session_id = ? AND length(CAST(content AS BLOB)) <= 8192 ORDER BY last_accessed DESC, created_at DESC LIMIT 10")
+        let rows = sqlx::query("SELECT id, session_id, work_item_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed FROM memories WHERE session_id = ? AND length(CAST(content AS BLOB)) <= 8192 AND length(CAST(metadata_json AS BLOB)) <= 65536 AND (embedding_json IS NULL OR length(CAST(embedding_json AS BLOB)) <= 65536) ORDER BY last_accessed DESC, created_at DESC LIMIT 10")
             .bind(session_id)
             .fetch_all(&mut *tx)
             .await
