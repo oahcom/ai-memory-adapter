@@ -1217,14 +1217,13 @@ fn metadata_over_8192_bytes_is_accepted_within_request_frame() {
     let db = database_path("metadata-over-8192");
     let _cleanup = Removal(db.clone());
     let item = work_item();
-    let mut request: Value =
-        serde_json::from_str(&store_request(
-            "req_metadata_large",
-            &item,
-            "session-001",
-            "metadata above the former envelope cap",
-        ))
-        .expect("store request is JSON");
+    let mut request: Value = serde_json::from_str(&store_request(
+        "req_metadata_large",
+        &item,
+        "session-001",
+        "metadata above the former envelope cap",
+    ))
+    .expect("store request is JSON");
     request["payload"]["metadata"] = serde_json::json!({
         "large": "x".repeat(9_000),
         "nested": {
@@ -1248,14 +1247,13 @@ fn oversized_metadata_request_frame_is_rejected_without_persisting() {
     let db = database_path("metadata-frame-over");
     let _cleanup = Removal(db.clone());
     let item = work_item();
-    let mut request: Value =
-        serde_json::from_str(&store_request(
-            "req_metadata_frame_over",
-            &item,
-            "session-001",
-            "must not persist",
-        ))
-        .expect("store request is JSON");
+    let mut request: Value = serde_json::from_str(&store_request(
+        "req_metadata_frame_over",
+        &item,
+        "session-001",
+        "must not persist",
+    ))
+    .expect("store request is JSON");
     request["payload"]["metadata"] = serde_json::json!({
         "large": "x".repeat(65_536)
     });
