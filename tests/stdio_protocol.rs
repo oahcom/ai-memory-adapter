@@ -88,6 +88,18 @@ fn work_item() -> String {
     format!("wi_{}", Uuid::new_v4())
 }
 
+fn nested_json_value(depth: usize) -> Value {
+    let mut value = Value::String("leaf".to_owned());
+    for index in 0..depth {
+        value = if index % 2 == 0 {
+            serde_json::json!([value])
+        } else {
+            serde_json::json!({"next": value})
+        };
+    }
+    value
+}
+
 fn store_request(request_id: &str, work_item: &str, session: &str, content: &str) -> String {
     serde_json::json!({
         "contract_version": "0.1",
@@ -198,6 +210,36 @@ fn valid_retrieve_returns_stored_entry_with_provenance() {
     assert!(entry["score"].as_f64().is_some_and(|score| score > 0.0));
     assert_eq!(response["result"]["entries_included"], 1);
     assert_eq!(response["result"]["entries_omitted"], 0);
+}
+
+#[test]
+fn rust_trim_does_not_treat_c0_file_separators_as_whitespace() {
+    let db = database_path("unicode-trim-c0-parity");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let separator = "\u{001c}";
+    let mut store: Value = serde_json::from_str(&store_request(
+        "req_unicode_trim_store",
+        &item,
+        "session-001",
+        "content",
+    ))
+    .expect("store request is JSON");
+    store["payload"]["session_id"] = Value::String(separator.to_owned());
+    store["payload"]["content"] = Value::String(separator.to_owned());
+    store["payload"]["provenance"]["source_id"] = Value::String(separator.to_owned());
+    let stored = response(&invoke(&db, &store.to_string()));
+    assert_eq!(stored["ok"], Value::Bool(true));
+
+    let mut retrieve: Value = serde_json::from_str(&retrieve_request(
+        "req_unicode_trim_retrieve",
+        &item,
+        Some(separator),
+    ))
+    .expect("retrieve request is JSON");
+    retrieve["payload"]["query"] = Value::String(separator.to_owned());
+    let retrieved = response(&invoke(&db, &retrieve.to_string()));
+    assert_eq!(retrieved["ok"], Value::Bool(true));
 }
 
 #[test]
@@ -318,9 +360,20 @@ fn invalid_provenance_is_rejected() {
 
     let cases = [
         serde_json::json!({}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "0000-01-01T00:00:00Z"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:60Z"}),
         serde_json::json!({"source_type": "guess", "source_id": "s", "captured_at": "2026-11-21T10:00:00Z"}),
         serde_json::json!({"source_type": "conversation", "source_id": "", "captured_at": "2026-11-21T10:00:00Z"}),
         serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "yesterday"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:00+01:00"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:00-00:00"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:00,123Z"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:00+00:00:00"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21 10:00:00Z"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21t10:00:00Z"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:00z"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "２０２６-11-21T10:00:00Z"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:00.1234567890Z"}),
     ];
 
     for provenance in cases {
@@ -337,6 +390,33 @@ fn invalid_provenance_is_rejected() {
         });
         let response = response(&invoke(&db, &request.to_string()));
         assert_eq!(error_code(&response), "INVALID_PROVENANCE", "{provenance}");
+    }
+}
+
+#[test]
+fn utc_rfc3339_zero_offset_and_nanosecond_fraction_are_accepted() {
+    let db = database_path("provenance-utc-rfc3339");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    for (index, captured_at) in [
+        "0001-01-01T00:00:00Z",
+        "2026-11-21T10:00:00+00:00",
+        "2026-11-21T10:00:00.123456789Z",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut request: Value = serde_json::from_str(&store_request(
+            &format!("req_utc_{index}"),
+            &item,
+            "session-001",
+            "valid UTC provenance",
+        ))
+        .expect("store request is JSON");
+        request["payload"]["provenance"]["captured_at"] = Value::String(captured_at.to_owned());
+        let stored = response(&invoke(&db, &request.to_string()));
+        assert_eq!(stored["ok"], Value::Bool(true));
     }
 }
 
@@ -1240,6 +1320,63 @@ fn metadata_over_8192_bytes_is_accepted_within_request_frame() {
     let accepted = response(&invoke(&db, &encoded));
     assert_eq!(accepted["ok"], Value::Bool(true));
     assert_eq!(accepted["request_id"], "req_metadata_large");
+}
+
+#[test]
+fn caller_metadata_cannot_override_reserved_contract_provenance() {
+    let db = database_path("reserved-contract-metadata");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let mut request: Value = serde_json::from_str(&store_request(
+        "req_reserved_contract_metadata",
+        &item,
+        "session-001",
+        "reserved metadata key",
+    ))
+    .expect("store request is JSON");
+    request["payload"]["metadata"] = serde_json::json!({"_so_contract": {}});
+    let rejected = response(&invoke(&db, &request.to_string()));
+    assert_eq!(error_code(&rejected), "INVALID_PROVENANCE");
+}
+
+#[test]
+fn json_depth_64_is_accepted() {
+    let db = database_path("json-depth-64");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let mut request: Value = serde_json::from_str(&store_request(
+        "req_depth_64",
+        &item,
+        "session-001",
+        "depth boundary accepted",
+    ))
+    .expect("store request is JSON");
+    // request root (1) -> payload (2) -> metadata (3) -> nested value
+    // (4); 60 wrappers place the leaf exactly at depth 64.
+    request["payload"]["metadata"] = serde_json::json!({
+        "deep": nested_json_value(60)
+    });
+    let accepted = response(&invoke(&db, &request.to_string()));
+    assert_eq!(accepted["ok"], Value::Bool(true));
+}
+
+#[test]
+fn json_depth_65_is_rejected() {
+    let db = database_path("json-depth-65");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let mut request: Value = serde_json::from_str(&store_request(
+        "req_depth_65",
+        &item,
+        "session-001",
+        "depth boundary rejected",
+    ))
+    .expect("store request is JSON");
+    request["payload"]["metadata"] = serde_json::json!({
+        "deep": nested_json_value(61)
+    });
+    let rejected = response(&invoke(&db, &request.to_string()));
+    assert_eq!(error_code(&rejected), "INVALID_REQUEST");
 }
 
 #[test]
