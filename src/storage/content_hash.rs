@@ -20,11 +20,43 @@ use crate::adapter::{AdapterError, AdapterResult};
 /// Length of a lowercase hex-encoded SHA-256 digest.
 pub const HASH_HEX_LEN: usize = 64;
 
+/// The partial unique index created by B2-STAGE-3.
+pub const WORK_ITEM_CONTENT_HASH_INDEX: &str = "ux_memories_work_item_content_hash";
+
+/// What the partial unique index does and does not cover.
+///
+/// The index is `UNIQUE(work_item_id, content_hash) WHERE content_hash IS NOT
+/// NULL`. SQLite compares `NULL`s as distinct in unique indexes, so rows with
+/// `work_item_id IS NULL` can repeat `content_hash` freely: those rows are
+/// reported but not protected by [`WORK_ITEM_CONTENT_HASH_INDEX`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct IndexProtection {
+    pub index_name: &'static str,
+    pub index_exists: bool,
+    /// Always `false`: a `NULL` work item is outside the index predicate.
+    pub covers_null_work_item_rows: bool,
+}
+
+impl Default for IndexProtection {
+    fn default() -> Self {
+        Self {
+            index_name: WORK_ITEM_CONTENT_HASH_INDEX,
+            index_exists: false,
+            covers_null_work_item_rows: false,
+        }
+    }
+}
+
 /// Counters for one audit or backfill pass.
 ///
 /// `duplicate_groups` counts `GROUP BY (work_item_id, content_hash)` groups with
 /// more than one row, restricted to `content_hash IS NOT NULL`. Rows that share
 /// a hash across different work items are different groups by definition.
+///
+/// `duplicate_groups` is the sum of two disjoint scopes:
+/// `duplicate_groups_work_item_scoped` (`work_item_id IS NOT NULL`, the range the
+/// unique index enforces) and `duplicate_groups_null_work_item`
+/// (`work_item_id IS NULL`, reported but not index-protected).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct HashAudit {
     pub column_exists: bool,
@@ -35,6 +67,13 @@ pub struct HashAudit {
     pub duplicate_groups: i64,
     pub rows_scanned: i64,
     pub rows_backfilled: i64,
+    /// Rows with `work_item_id IS NULL`; none of them are index-protected.
+    pub null_work_item_rows: i64,
+    /// Duplicate groups the unique index would reject.
+    pub duplicate_groups_work_item_scoped: i64,
+    /// Duplicate groups the unique index cannot see.
+    pub duplicate_groups_null_work_item: i64,
+    pub index_protection: IndexProtection,
 }
 
 impl HashAudit {
@@ -106,13 +145,28 @@ pub async fn audit(pool: &SqlitePool) -> AdapterResult<HashAudit> {
     report.column_exists = true;
     report.content_hash_nullable = column.get::<i64, _>("notnull") == 0;
 
-    let rows = sqlx::query("SELECT content, content_hash FROM memories")
+    let index_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?")
+            .bind(WORK_ITEM_CONTENT_HASH_INDEX)
+            .fetch_one(pool)
+            .await
+            .map_err(storage_error)?;
+    report.index_protection.index_exists = index_rows > 0;
+
+    let rows = sqlx::query("SELECT content, content_hash, work_item_id FROM memories")
         .fetch_all(pool)
         .await
         .map_err(storage_error)?;
 
     for row in rows {
         report.rows_scanned += 1;
+        if row
+            .try_get::<Option<String>, _>("work_item_id")
+            .map_err(storage_error)?
+            .is_none()
+        {
+            report.null_work_item_rows += 1;
+        }
         let content: String = row.try_get("content").map_err(storage_error)?;
         let stored: Option<String> = row.try_get("content_hash").map_err(storage_error)?;
         let expected = content_hash(&content);
@@ -126,13 +180,14 @@ pub async fn audit(pool: &SqlitePool) -> AdapterResult<HashAudit> {
 
     // Duplicate groups are scoped per work item, exactly as specified:
     // GROUP BY (work_item_id, content_hash) HAVING COUNT(*) > 1, NULL hashes
-    // excluded. A hash repeated across two work items is not a group. SQLite
-    // treats NULL work_item_id values as one group, which keeps the literal
-    // definition intact for legacy rows that never had a work item.
-    report.duplicate_groups = sqlx::query_scalar(
+    // excluded. A hash repeated across two work items is not a group. The two
+    // counts below are disjoint and add up to the literal definition; only the
+    // first one is a range the partial unique index enforces, because SQLite
+    // treats NULL work items as distinct and lets them repeat a hash.
+    report.duplicate_groups_work_item_scoped = sqlx::query_scalar(
         "SELECT COUNT(*) FROM (
              SELECT 1 FROM memories
-             WHERE content_hash IS NOT NULL
+             WHERE content_hash IS NOT NULL AND work_item_id IS NOT NULL
              GROUP BY work_item_id, content_hash
              HAVING COUNT(*) > 1
          )",
@@ -140,6 +195,21 @@ pub async fn audit(pool: &SqlitePool) -> AdapterResult<HashAudit> {
     .fetch_one(pool)
     .await
     .map_err(storage_error)?;
+
+    report.duplicate_groups_null_work_item = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM (
+             SELECT 1 FROM memories
+             WHERE content_hash IS NOT NULL AND work_item_id IS NULL
+             GROUP BY content_hash
+             HAVING COUNT(*) > 1
+         )",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(storage_error)?;
+
+    report.duplicate_groups =
+        report.duplicate_groups_work_item_scoped + report.duplicate_groups_null_work_item;
 
     Ok(report)
 }
@@ -201,7 +271,9 @@ mod tests {
     use uuid::Uuid;
 
     fn temp_db_path(tag: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("content-hash-{}-{}.sqlite3", tag, Uuid::new_v4()))
+        let dir = std::env::temp_dir().join("opencode");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join(format!("content-hash-{}-{}.sqlite3", tag, Uuid::new_v4()))
     }
 
     fn remove_db_files(path: &std::path::Path) {
@@ -261,6 +333,38 @@ mod tests {
         ] {
             assert!(!is_canonical_hash(bad), "{bad:?} must be rejected");
         }
+    }
+
+    #[test]
+    fn audit_json_keeps_existing_fields_and_adds_the_split() {
+        let json = serde_json::to_value(HashAudit::default()).unwrap();
+        let object = json.as_object().unwrap();
+        for key in [
+            "column_exists",
+            "content_hash_nullable",
+            "missing_hash_rows",
+            "invalid_hash_format_rows",
+            "hash_mismatch_rows",
+            "duplicate_groups",
+            "rows_scanned",
+            "rows_backfilled",
+            "null_work_item_rows",
+            "duplicate_groups_work_item_scoped",
+            "duplicate_groups_null_work_item",
+            "index_protection",
+        ] {
+            assert!(object.contains_key(key), "missing field {key}");
+        }
+        assert_eq!(
+            object.len(),
+            12,
+            "no existing field may be renamed or dropped"
+        );
+
+        let index = object["index_protection"].as_object().unwrap();
+        assert_eq!(index["index_name"], WORK_ITEM_CONTENT_HASH_INDEX);
+        assert_eq!(index["covers_null_work_item_rows"], false);
+        assert_eq!(index.len(), 3);
     }
 
     #[tokio::test]
@@ -386,11 +490,10 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
-    async fn duplicate_groups_are_scoped_to_work_item_and_skip_null_hashes() {
-        // A pre-B2-STAGE-3 database: no partial unique index yet, so duplicates
-        // are still storable and the audit has to find them.
-        let path = temp_db_path("scoped-duplicates");
+    /// A pre-B2-STAGE-3 database: no partial unique index, so duplicates are
+    /// still storable and the audit's grouping can be exercised directly.
+    async fn open_legacy_schema(tag: &str) -> (SqlitePool, std::path::PathBuf) {
+        let path = temp_db_path(tag);
         let pool = SqlitePool::connect(&format!("sqlite://{}?mode=rwc", path.display()))
             .await
             .unwrap();
@@ -411,6 +514,12 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        (pool, path)
+    }
+
+    #[tokio::test]
+    async fn duplicate_groups_are_scoped_to_work_item_and_skip_null_hashes() {
+        let (pool, path) = open_legacy_schema("scoped-duplicates").await;
 
         // 1. same work item + same hash -> one group
         insert_scoped(&pool, Some("wi-1"), "alpha", Some(&content_hash("alpha"))).await;
@@ -430,10 +539,108 @@ mod tests {
         assert!(report.content_hash_nullable);
         assert_eq!(report.rows_scanned, 8);
         assert_eq!(report.duplicate_groups, 1, "only case 1 is a group");
+        assert_eq!(
+            report.duplicate_groups_work_item_scoped, 1,
+            "case 1 is inside the index-enforced range"
+        );
+        assert_eq!(
+            report.duplicate_groups_null_work_item, 0,
+            "no NULL work item rows here"
+        );
+        assert_eq!(report.null_work_item_rows, 0);
         assert_eq!(report.missing_hash_rows, 2, "only case 4 is NULL");
         assert_eq!(report.invalid_hash_format_rows, 0);
         assert_eq!(report.hash_mismatch_rows, 0);
         assert!(!report.is_clean());
+
+        pool.close().await;
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn all_null_work_item_rows_are_reported_as_unprotected() {
+        let (pool, path) = open_legacy_schema("null-work-item-only").await;
+
+        // Duplicate content under a NULL work item: storable even after
+        // B2-STAGE-3, because a unique index treats NULL work items as distinct.
+        insert_scoped(&pool, None, "same", Some(&content_hash("same"))).await;
+        insert_scoped(&pool, None, "same", Some(&content_hash("same"))).await;
+        insert_scoped(&pool, None, "other", Some(&content_hash("other"))).await;
+
+        let report = audit(&pool).await.unwrap();
+        assert_eq!(report.rows_scanned, 3);
+        assert_eq!(report.null_work_item_rows, 3, "every row lacks a work item");
+        assert_eq!(
+            report.duplicate_groups_null_work_item, 1,
+            "the NULL work item duplicate is reported"
+        );
+        assert_eq!(
+            report.duplicate_groups_work_item_scoped, 0,
+            "nothing is inside the index-enforced range"
+        );
+        assert_eq!(report.duplicate_groups, 1, "total semantics unchanged");
+        assert!(!report.index_protection.covers_null_work_item_rows);
+        assert_eq!(
+            report.index_protection.index_name,
+            WORK_ITEM_CONTENT_HASH_INDEX
+        );
+        assert!(
+            !report.index_protection.index_exists,
+            "legacy schema has no index"
+        );
+        assert!(!report.is_clean());
+
+        // The NULL-work-item duplicate does not block the B2-STAGE-3 index: the
+        // index is created successfully and the duplicate stays unprotected.
+        sqlx::query(&format!(
+            "CREATE UNIQUE INDEX {WORK_ITEM_CONTENT_HASH_INDEX}
+             ON memories(work_item_id, content_hash)
+             WHERE content_hash IS NOT NULL"
+        ))
+        .execute(&pool)
+        .await
+        .expect("NULL work item duplicates must not block the unique index");
+
+        let indexed = audit(&pool).await.unwrap();
+        assert!(indexed.index_protection.index_exists);
+        assert!(!indexed.index_protection.covers_null_work_item_rows);
+        assert_eq!(indexed.null_work_item_rows, 3);
+        assert_eq!(indexed.duplicate_groups_null_work_item, 1);
+        assert_eq!(indexed.duplicate_groups_work_item_scoped, 0);
+        assert_eq!(indexed.duplicate_groups, 1);
+
+        pool.close().await;
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn duplicate_groups_split_protected_and_unprotected_scopes() {
+        let (pool, path) = open_legacy_schema("null-work-item-mixed").await;
+
+        // Protected range: same work item, same hash.
+        insert_scoped(&pool, Some("wi-1"), "alpha", Some(&content_hash("alpha"))).await;
+        insert_scoped(&pool, Some("wi-1"), "alpha", Some(&content_hash("alpha"))).await;
+        // Unprotected range: NULL work item, same hash.
+        insert_scoped(&pool, None, "beta", Some(&content_hash("beta"))).await;
+        insert_scoped(&pool, None, "beta", Some(&content_hash("beta"))).await;
+        insert_scoped(&pool, None, "gamma", Some(&content_hash("gamma"))).await;
+        // Same hash across a NULL and a real work item: different groups.
+        insert_scoped(&pool, Some("wi-2"), "beta", Some(&content_hash("beta"))).await;
+
+        let report = audit(&pool).await.unwrap();
+        assert_eq!(report.rows_scanned, 6);
+        assert_eq!(report.null_work_item_rows, 3);
+        assert_eq!(
+            report.duplicate_groups_work_item_scoped, 1,
+            "alpha under wi-1"
+        );
+        assert_eq!(report.duplicate_groups_null_work_item, 1, "beta under NULL");
+        assert_eq!(
+            report.duplicate_groups,
+            report.duplicate_groups_work_item_scoped + report.duplicate_groups_null_work_item,
+            "total must stay the sum of both scopes"
+        );
+        assert_eq!(report.duplicate_groups, 2);
 
         pool.close().await;
         remove_db_files(&path);
@@ -538,6 +745,10 @@ mod tests {
             HashAudit {
                 column_exists: true,
                 content_hash_nullable: true,
+                index_protection: IndexProtection {
+                    index_exists: true,
+                    ..IndexProtection::default()
+                },
                 ..HashAudit::default()
             }
         );

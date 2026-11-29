@@ -13,7 +13,9 @@ use std::{path::PathBuf, time::Duration};
 use uuid::Uuid;
 
 fn database_path(label: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    let dir = std::env::temp_dir().join("opencode");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!(
         "ai-memory-adapter-{label}-{}.sqlite3",
         Uuid::new_v4()
     ))
@@ -1256,6 +1258,76 @@ async fn partial_unique_index_deduplicates_per_work_item() {
     assert_eq!(rows_after, 3, "re-migration must not touch rows");
 
     drop(reopened);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+    }
+}
+
+/// B2-FOLLOWUP: SQLite treats NULL work items as distinct in a unique index, so
+/// duplicate content under a NULL work item is still storable. The audit has to
+/// count those rows, report their duplicate groups separately, and say the
+/// index does not cover them -- without changing the total.
+#[tokio::test]
+async fn null_work_item_duplicates_are_reported_as_unprotected() {
+    use ai_memory_adapter::storage::content_hash;
+
+    let (storage, path) = open_db("followup-null-work-item").await;
+    let pool = storage.pool();
+
+    // 1. duplicate content under a NULL work item is stored twice, not deduped.
+    let first = entry("s", "没有工作项的重复内容");
+    assert_eq!(first.work_item_id, None);
+    let first_id = storage.store(first).await.unwrap();
+    let second_id = storage
+        .store(entry("s", "没有工作项的重复内容"))
+        .await
+        .unwrap();
+    assert_ne!(
+        second_id, first_id,
+        "a NULL work item is outside the unique index"
+    );
+    let null_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE work_item_id IS NULL")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(null_rows, 2);
+
+    // 2. a scoped row joins the same table, so both ranges are populated.
+    let mut scoped = entry("s", "受保护的内容");
+    scoped.work_item_id = Some("wi_x".into());
+    storage.store(scoped).await.unwrap();
+
+    let report = content_hash::audit(pool).await.unwrap();
+    assert!(report.index_protection.index_exists);
+    assert_eq!(
+        report.index_protection.index_name,
+        "ux_memories_work_item_content_hash"
+    );
+    assert!(
+        !report.index_protection.covers_null_work_item_rows,
+        "NULL work items are outside the index predicate"
+    );
+    assert_eq!(report.rows_scanned, 3);
+    assert_eq!(report.null_work_item_rows, 2);
+    assert_eq!(report.duplicate_groups_null_work_item, 1);
+    assert_eq!(report.duplicate_groups_work_item_scoped, 0);
+    assert_eq!(report.duplicate_groups, 1, "total semantics unchanged");
+    assert_eq!(report.missing_hash_rows, 0);
+    assert!(
+        !report.is_clean(),
+        "an unprotected duplicate still fails the total check"
+    );
+
+    // 3. the audit wrote nothing: still two NULL rows, one duplicate group.
+    let null_rows_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE work_item_id IS NULL")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(null_rows_after, 2, "audit must not clean or rewrite rows");
+
+    drop(storage);
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
     }
