@@ -58,6 +58,20 @@ a complete request line. Any subsequent input is never processed. The client
 does not have to close stdin. Each invocation writes exactly one JSON response
 line to stdout; diagnostics are written to stderr only.
 
+## Read-only integrity audit
+
+```bash
+./target/release/memory-stdio audit --db /absolute/path/memory.sqlite3
+```
+
+The `audit` subcommand opens the database read-only: it never migrates, never
+backfills and never writes. It prints one JSON line and exits `0` when the
+database is clean, `1` when integrity problems are found, and `2` when the audit
+itself could not run. `audit` reports `content_hash` presence and nullability,
+rows with a missing hash, a non-canonical hash format, a hash that does not match
+`SHA256(UTF-8 content)`, and duplicate groups scoped to
+`(work_item_id, content_hash)`; rows with a `NULL` hash never form a group.
+
 ## Work Item scoped retrieval
 
 A memory may optionally carry a stable `work_item_id` in addition to its

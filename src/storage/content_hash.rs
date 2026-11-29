@@ -1,12 +1,19 @@
 //! `memories.content_hash`: nullable-column migration, backfill, and detection.
 //!
-//! B2-STAGE-1 scope: add the column, fill `NULL` values with
-//! `SHA256(UTF-8 bytes of content)` and report inconsistencies. Nothing here
-//! writes `content` or `work_item_id`, creates a unique index, or deduplicates
-//! rows.
+//! B2-STAGE-1 added the column and filled `NULL` values with
+//! `SHA256(UTF-8 bytes of content)`. B2-STAGE-2 makes every write path fill the
+//! hash and reports duplicate groups scoped to `(work_item_id, content_hash)`.
+//! Nothing here writes `content` or `work_item_id`, creates a unique index, or
+//! deduplicates rows.
+
+use std::path::Path;
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    Row, SqlitePool,
+};
 
 use crate::adapter::{AdapterError, AdapterResult};
 
@@ -14,6 +21,10 @@ use crate::adapter::{AdapterError, AdapterResult};
 pub const HASH_HEX_LEN: usize = 64;
 
 /// Counters for one audit or backfill pass.
+///
+/// `duplicate_groups` counts `GROUP BY (work_item_id, content_hash)` groups with
+/// more than one row, restricted to `content_hash IS NOT NULL`. Rows that share
+/// a hash across different work items are different groups by definition.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct HashAudit {
     pub column_exists: bool,
@@ -24,6 +35,18 @@ pub struct HashAudit {
     pub duplicate_groups: i64,
     pub rows_scanned: i64,
     pub rows_backfilled: i64,
+}
+
+impl HashAudit {
+    /// Whether the column and every row pass all checks.
+    pub fn is_clean(&self) -> bool {
+        self.column_exists
+            && self.content_hash_nullable
+            && self.missing_hash_rows == 0
+            && self.invalid_hash_format_rows == 0
+            && self.hash_mismatch_rows == 0
+            && self.duplicate_groups == 0
+    }
 }
 
 /// SHA-256 of the raw UTF-8 bytes of `content`.
@@ -48,6 +71,24 @@ pub fn is_canonical_hash(hash: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Opens `path` read-only, without creating, migrating or writing anything.
+///
+/// No `create_if_missing`, no `initialize_schema`: an audit of a missing or
+/// legacy database must fail or report, never mutate. `read_only(true)` makes
+/// SQLite itself reject every write on the connection.
+pub async fn open_read_only(path: impl AsRef<Path>) -> AdapterResult<SqlitePool> {
+    let options = SqliteConnectOptions::new()
+        .filename(path.as_ref())
+        .read_only(true)
+        .busy_timeout(Duration::from_secs(5));
+
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .map_err(storage_error)
+}
+
 /// Inspects the column and every row without changing anything.
 pub async fn audit(pool: &SqlitePool) -> AdapterResult<HashAudit> {
     let mut report = HashAudit::default();
@@ -70,7 +111,6 @@ pub async fn audit(pool: &SqlitePool) -> AdapterResult<HashAudit> {
         .await
         .map_err(storage_error)?;
 
-    let mut groups = std::collections::HashMap::<String, i64>::new();
     for row in rows {
         report.rows_scanned += 1;
         let content: String = row.try_get("content").map_err(storage_error)?;
@@ -82,11 +122,24 @@ pub async fn audit(pool: &SqlitePool) -> AdapterResult<HashAudit> {
             Some(hash) if hash != expected => report.hash_mismatch_rows += 1,
             Some(_) => {}
         }
-        // Grouping uses the hash the content actually has, so a wrong stored
-        // value can neither hide nor invent a duplicate group.
-        *groups.entry(expected).or_insert(0) += 1;
     }
-    report.duplicate_groups = groups.values().filter(|count| **count > 1).count() as i64;
+
+    // Duplicate groups are scoped per work item, exactly as specified:
+    // GROUP BY (work_item_id, content_hash) HAVING COUNT(*) > 1, NULL hashes
+    // excluded. A hash repeated across two work items is not a group. SQLite
+    // treats NULL work_item_id values as one group, which keeps the literal
+    // definition intact for legacy rows that never had a work item.
+    report.duplicate_groups = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM (
+             SELECT 1 FROM memories
+             WHERE content_hash IS NOT NULL
+             GROUP BY work_item_id, content_hash
+             HAVING COUNT(*) > 1
+         )",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(storage_error)?;
 
     Ok(report)
 }
@@ -309,6 +362,148 @@ mod tests {
         assert_eq!(report.rows_backfilled, 3);
 
         drop(storage);
+        remove_db_files(&path);
+    }
+
+    /// Inserts a row with an explicit `work_item_id` and `content_hash`.
+    async fn insert_scoped(
+        pool: &SqlitePool,
+        work_item_id: Option<&str>,
+        content: &str,
+        hash: Option<&str>,
+    ) {
+        sqlx::query(
+            "INSERT INTO memories (id, session_id, work_item_id, content, content_hash,
+                 embedding_json, metadata_json, created_at, access_count, last_accessed)
+             VALUES (?, 's', ?, ?, ?, NULL, '{}', '2026-01-01T00:00:00Z', 0, '2026-01-01T00:00:00Z')",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(work_item_id)
+        .bind(content)
+        .bind(hash)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_groups_are_scoped_to_work_item_and_skip_null_hashes() {
+        let path = temp_db_path("scoped-duplicates");
+        let storage = crate::storage::SqliteStorage::open(&path).await.unwrap();
+        let pool = storage.pool();
+
+        // 1. same work item + same hash -> one group
+        insert_scoped(pool, Some("wi-1"), "alpha", Some(&content_hash("alpha"))).await;
+        insert_scoped(pool, Some("wi-1"), "alpha", Some(&content_hash("alpha"))).await;
+        // 2. same hash, different work items -> not a group
+        insert_scoped(pool, Some("wi-2"), "beta", Some(&content_hash("beta"))).await;
+        insert_scoped(pool, Some("wi-3"), "beta", Some(&content_hash("beta"))).await;
+        // 3. same work item, different hashes -> not a group
+        insert_scoped(pool, Some("wi-4"), "gamma", Some(&content_hash("gamma"))).await;
+        insert_scoped(pool, Some("wi-4"), "delta", Some(&content_hash("delta"))).await;
+        // 4. NULL hash never participates, even with a twin content
+        insert_scoped(pool, Some("wi-5"), "epsilon", None).await;
+        insert_scoped(pool, Some("wi-5"), "epsilon", None).await;
+
+        let report = audit(pool).await.unwrap();
+        assert!(report.column_exists);
+        assert!(report.content_hash_nullable);
+        assert_eq!(report.rows_scanned, 8);
+        assert_eq!(report.duplicate_groups, 1, "only case 1 is a group");
+        assert_eq!(report.missing_hash_rows, 2, "only case 4 is NULL");
+        assert_eq!(report.invalid_hash_format_rows, 0);
+        assert_eq!(report.hash_mismatch_rows, 0);
+        assert!(!report.is_clean());
+
+        drop(storage);
+        remove_db_files(&path);
+    }
+
+    /// Schema + data digest. File bytes are not the unit of proof: SQLite updates
+    /// the database header when it opens a WAL file, so only a logical digest can
+    /// show that an audit changed no schema and no row.
+    async fn db_digest(pool: &SqlitePool) -> String {
+        let schema: Vec<String> =
+            sqlx::query_scalar("SELECT COALESCE(sql, name) FROM sqlite_master ORDER BY type, name")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT id || '|' || COALESCE(work_item_id, '') || '|' || COALESCE(content_hash, '')
+                    || '|' || content || '|' || metadata_json
+             FROM memories ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        content_hash(&format!("{schema:?}|{rows:?}"))
+    }
+
+    #[tokio::test]
+    async fn read_only_pool_rejects_writes_and_leaves_schema_and_data_unchanged() {
+        let path = temp_db_path("read-only");
+        let storage = crate::storage::SqliteStorage::open(&path).await.unwrap();
+        insert_legacy(storage.pool(), "content").await;
+        insert_legacy(storage.pool(), "other content").await;
+        storage.pool().close().await;
+
+        let pool = open_read_only(&path).await.unwrap();
+        let before = db_digest(&pool).await;
+
+        let first = audit(&pool).await.unwrap();
+        let second = audit(&pool).await.unwrap();
+        assert_eq!(first, second, "audit must be deterministic");
+
+        let write = sqlx::query("INSERT INTO memories (id, session_id, content, metadata_json, created_at, access_count, last_accessed)
+             VALUES ('x', 's', 'c', '{}', '2026-01-01T00:00:00Z', 0, '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await;
+        assert!(write.is_err(), "read-only audit pool must reject writes");
+        assert_eq!(
+            before,
+            db_digest(&pool).await,
+            "audit must not change schema or data"
+        );
+        pool.close().await;
+
+        // A fresh read-only connection sees the same digest: nothing was persisted.
+        let pool = open_read_only(&path).await.unwrap();
+        assert_eq!(before, db_digest(&pool).await);
+        pool.close().await;
+
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn audit_reports_missing_column_without_writing() {
+        let path = temp_db_path("legacy-no-column");
+        let pool = SqlitePool::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE memories (
+                id TEXT PRIMARY KEY NOT NULL,
+                session_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                access_count INTEGER NOT NULL,
+                last_accessed TEXT NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let pool = open_read_only(&path).await.unwrap();
+        let report = audit(&pool).await.unwrap();
+        pool.close().await;
+
+        assert!(!report.column_exists);
+        assert!(!report.is_clean());
+        assert_eq!(report.rows_scanned, 0);
+
         remove_db_files(&path);
     }
 

@@ -76,7 +76,8 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
             }
         }
 
-        // B2-STAGE-1: nullable column only. No unique index, no write-path change.
+        // B2-STAGE-1 added the nullable column; B2-STAGE-2 fills it on write.
+        // Still no unique index and no NOT NULL: duplicates remain storable.
         let has_content_hash = columns
             .iter()
             .any(|row| row.get::<String, _>("name") == "content_hash");
@@ -401,13 +402,16 @@ impl MemoryAdapter for SqliteStorage {
         let metadata_json = serde_json::to_string(&entry.metadata)?;
 
         sqlx::query(
-            "INSERT INTO memories (id, session_id, work_item_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO memories (id, session_id, work_item_id, content, content_hash, embedding_json, metadata_json, created_at, access_count, last_accessed)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(entry.id.to_string())
         .bind(&entry.session_id)
         .bind(&entry.work_item_id)
         .bind(&entry.content)
+        // B2-STAGE-2: the hash covers exactly the UTF-8 bytes bound above, so a
+        // recomputation from the stored content always matches.
+        .bind(crate::storage::content_hash::content_hash(&entry.content))
         .bind(embedding_json)
         .bind(metadata_json)
         .bind(entry.created_at.to_rfc3339_opts(SecondsFormat::Nanos, true))
@@ -858,6 +862,44 @@ mod tests {
         let path = std::env::temp_dir().join(format!("unit-test-{}-{}.db", name, Uuid::new_v4()));
         let storage = SqliteStorage::open(&path).await.unwrap();
         (storage, path)
+    }
+
+    /// B2-STAGE-2: every adapter write persists the hash of the stored bytes.
+    #[tokio::test]
+    async fn store_fills_content_hash_from_persisted_content() {
+        let (storage, path) = open_test_db("store-hash").await;
+        let mut entry = test_entry("hash-session", "  中文 content \n second line  ");
+        entry.work_item_id = Some("wi-hash".into());
+        let id = entry.id.to_string();
+        let content = entry.content.clone();
+        storage.store(entry).await.unwrap();
+
+        let stored: (String, String) =
+            sqlx::query_as("SELECT content, content_hash FROM memories WHERE id = ?")
+                .bind(&id)
+                .fetch_one(storage.pool())
+                .await
+                .unwrap();
+        assert_eq!(stored.0, content, "content must be persisted verbatim");
+        assert_eq!(
+            stored.1,
+            crate::storage::content_hash::content_hash(&content)
+        );
+
+        // Same content in the same work item: the writer must make the duplicate
+        // group visible to the audit, not hide it.
+        let mut twin = test_entry("hash-session", &content);
+        twin.work_item_id = Some("wi-hash".into());
+        storage.store(twin).await.unwrap();
+        let report = crate::storage::content_hash::audit(storage.pool())
+            .await
+            .unwrap();
+        assert_eq!(report.duplicate_groups, 1);
+
+        drop(storage);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
     }
 
     /// Verify MAX_QUERY_CANDIDATES=1000 hard cap at the SQL fetch boundary.
