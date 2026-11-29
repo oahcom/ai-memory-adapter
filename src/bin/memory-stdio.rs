@@ -693,11 +693,17 @@ fn provenance(payload: &Map<String, Value>) -> Result<Value, Failure> {
         }
     };
     let captured_at = match provenance.get("captured_at").and_then(Value::as_str) {
-        Some(value) if chrono::DateTime::parse_from_rfc3339(value).is_ok() => value,
+        Some(value)
+            if !value.ends_with("-00:00")
+                && chrono::DateTime::parse_from_rfc3339(value)
+                    .is_ok_and(|timestamp| timestamp.offset().local_minus_utc() == 0) =>
+        {
+            value
+        }
         _ => {
             return Err(Failure::new(
                 "INVALID_PROVENANCE",
-                "provenance.captured_at must be an RFC3339 timestamp",
+                "provenance.captured_at must be a UTC RFC3339 timestamp",
             ))
         }
     };

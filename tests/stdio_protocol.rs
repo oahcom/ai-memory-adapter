@@ -333,6 +333,10 @@ fn invalid_provenance_is_rejected() {
         serde_json::json!({"source_type": "guess", "source_id": "s", "captured_at": "2026-11-21T10:00:00Z"}),
         serde_json::json!({"source_type": "conversation", "source_id": "", "captured_at": "2026-11-21T10:00:00Z"}),
         serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "yesterday"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:00+01:00"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:00-00:00"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:00,123Z"}),
+        serde_json::json!({"source_type": "conversation", "source_id": "s", "captured_at": "2026-11-21T10:00:00+00:00:00"}),
     ];
 
     for provenance in cases {
@@ -349,6 +353,32 @@ fn invalid_provenance_is_rejected() {
         });
         let response = response(&invoke(&db, &request.to_string()));
         assert_eq!(error_code(&response), "INVALID_PROVENANCE", "{provenance}");
+    }
+}
+
+#[test]
+fn utc_rfc3339_zero_offset_and_nanosecond_fraction_are_accepted() {
+    let db = database_path("provenance-utc-rfc3339");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    for (index, captured_at) in [
+        "2026-11-21T10:00:00+00:00",
+        "2026-11-21T10:00:00.123456789Z",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut request: Value = serde_json::from_str(&store_request(
+            &format!("req_utc_{index}"),
+            &item,
+            "session-001",
+            "valid UTC provenance",
+        ))
+        .expect("store request is JSON");
+        request["payload"]["provenance"]["captured_at"] = Value::String(captured_at.to_owned());
+        let stored = response(&invoke(&db, &request.to_string()));
+        assert_eq!(stored["ok"], Value::Bool(true));
     }
 }
 
