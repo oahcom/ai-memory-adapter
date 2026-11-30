@@ -1,5 +1,6 @@
 //! Storage backends.
 
+pub mod content_hash;
 pub mod convergence;
 pub mod sqlite;
 mod sqlite_permissions;

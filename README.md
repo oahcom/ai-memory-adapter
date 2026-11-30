@@ -84,6 +84,24 @@ is not globally required. A v0.2 request is checked against the WorkItem scope
 and creator session in its nested typed-memory envelope; role labels supplied
 as ordinary request data are not authorization credentials.
 
+## Read-only integrity audit
+
+```bash
+./target/release/memory-stdio audit --db /absolute/path/memory.sqlite3
+```
+
+The `audit` subcommand opens the database read-only: it never migrates, never
+backfills and never writes. It prints one JSON line and exits `0` when the
+database is clean, `1` when integrity problems are found, and `2` when the audit
+itself could not run. `audit` reports `content_hash` presence and nullability,
+rows with a missing hash, a non-canonical hash format, a hash that does not match
+`SHA256(UTF-8 content)`, and duplicate groups scoped to
+`(work_item_id, content_hash)`; rows with a `NULL` hash never form a group.
+
+Duplicate hash groups are reported for observability only: they are not an
+integrity failure, and the adapter never merges, rewrites or rejects a record
+because another record shares its `(work_item_id, content_hash)`.
+
 ## Work Item scoped retrieval
 
 A memory may optionally carry a stable `work_item_id` in addition to its
