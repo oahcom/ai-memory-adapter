@@ -1,0 +1,156 @@
+{
+  "contract": "ai-memory-adapter/convergence-capture",
+  "version": 1,
+  "network_owner": "scripts/convergence_capture.py",
+  "runtime": {
+    "python": "3.12",
+    "dependencies": "Python standard library only",
+    "intake_network": false
+  },
+  "snapshot_files": {
+    "pull-request.json": {
+      "top_level": "object",
+      "required": [
+        "repository_id",
+        "number",
+        "state",
+        "draft",
+        "merged",
+        "head_sha",
+        "base_sha"
+      ],
+      "empty_representation": "not permitted"
+    },
+    "check-runs.json": {
+      "top_level": "object",
+      "required": ["check_runs"],
+      "check_runs": "array",
+      "record_required": [
+        "id",
+        "name",
+        "status",
+        "conclusion",
+        "started_at",
+        "completed_at",
+        "details_url",
+        "head_sha",
+        "output"
+      ],
+      "output_required": [
+        "annotations_count",
+        "summary"
+      ],
+      "annotations_count": "exact GitHub API output.annotations_count; never synthesized"
+    },
+    "annotations.json": {
+      "top_level": "object",
+      "required": ["annotations"],
+      "annotations": "array",
+      "record_required": [
+        "check_run_id",
+        "available",
+        "items"
+      ],
+      "complete": "available=true and original API item count equals annotations_count",
+      "incomplete": "available=false and items=[]",
+      "missing_record": "INCOMPLETE"
+    },
+    "review-comments.json": {
+      "top_level": "object",
+      "required": ["comments"],
+      "comments": "array",
+      "record_required": [
+        "id",
+        "body",
+        "path",
+        "created_at",
+        "commit_id"
+      ]
+    },
+    "reviews.json": {
+      "top_level": "object",
+      "required": ["reviews"],
+      "reviews": "array",
+      "record_required": [
+        "id",
+        "state",
+        "submitted_at",
+        "commit_id",
+        "body"
+      ]
+    },
+    "findings.json": {
+      "top_level": "object",
+      "required": ["findings"],
+      "findings": "array",
+      "record_required": ["severity", "code", "path"]
+    },
+    "changed-paths.json": {
+      "top_level": "object",
+      "required": ["changed_paths"],
+      "changed_paths": "array",
+      "item_type": "string"
+    },
+    "transitions.json": {
+      "top_level": "object",
+      "required": ["transitions"],
+      "transitions": "array",
+      "record_required": [
+        "from",
+        "to",
+        "round",
+        "at",
+        "head_sha"
+      ],
+      "authority": "explicit transition journal; never inferred from PR state"
+    }
+  },
+  "missing_semantics": {
+    "missing_file": "INVALID/SNAPSHOT_MISSING",
+    "missing_required_key": "INVALID",
+    "wrong_type": "INVALID",
+    "valid_empty_array": "complete empty collection",
+    "annotation_count_mismatch": "INCOMPLETE",
+    "annotation_capture_unavailable": "INCOMPLETE",
+    "missing_transition_history": "INCOMPLETE"
+  },
+  "annotation_filter": {
+    "failure_annotations": "never filtered",
+    "ignored": [
+      {
+        "path": ".github",
+        "level": "warning",
+        "message_prefix": "Node.js 20 actions are deprecated"
+      }
+    ],
+    "unknown": "preserved"
+  },
+  "check_run_selection": {
+    "key": ["name", "head_sha"],
+    "latest_order": ["completed_at", "id"],
+    "head": "pull-request.json.head_sha",
+    "merge_ref": "never required"
+  },
+  "pagination": {
+    "per_page": 100,
+    "maximum_pages": 100,
+    "stop": "first page with fewer than 100 records"
+  },
+  "rate_limit": {
+    "status": 403,
+    "required_headers": [
+      "x-ratelimit-remaining",
+      "x-ratelimit-reset"
+    ],
+    "retry": "only when remaining=0; sleep until reset plus one second",
+    "maximum_retries": 3,
+    "unknown_403": "fail immediately"
+  },
+  "capture_fact_identity": {
+    "key": "github:{repository_id}:{delivery_id}",
+    "duplicate": "reject",
+    "scope": "repository",
+    "workflow_run_identity": "workflow-run-{workflow_run.id}",
+    "dispatch_identity": "operator-supplied unique delivery ID"
+  }
+}

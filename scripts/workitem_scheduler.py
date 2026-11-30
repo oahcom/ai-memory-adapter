@@ -27,7 +27,6 @@ EVENT_TYPES = {"WORK_ITEM_MERGED"}
 TTL_SECONDS = 1800
 RENEW_INTERVAL_SECONDS = 600
 LOCK_STALE_SECONDS = 1800
-CAS_RETRIES = 3
 
 EXIT_CONFIG = 2
 EXIT_BLOCKED = 3
@@ -457,23 +456,20 @@ class Scheduler:
             else expected_revision
         )
 
-        for _ in range(CAS_RETRIES):
-            actual = self._disk_revision()
-            if actual != expected:
-                raise SchedulerError(
-                    f"state revision conflict: expected={expected} actual={actual}",
-                    EXIT_CONFLICT,
-                )
+        actual = self._disk_revision()
+        if actual != expected:
+            raise SchedulerError(
+                f"state revision conflict: expected={expected} actual={actual}",
+                EXIT_CONFLICT,
+            )
 
-            candidate = json.loads(canonical_json(state))
-            candidate["schema_version"] = 2
-            candidate["revision"] = expected + 1
-            atomic_write(self.state, candidate)
-            state.clear()
-            state.update(candidate)
-            return candidate
-
-        raise SchedulerError("state CAS retries exhausted", EXIT_CONFLICT)
+        candidate = json.loads(canonical_json(state))
+        candidate["schema_version"] = 2
+        candidate["revision"] = expected + 1
+        atomic_write(self.state, candidate)
+        state.clear()
+        state.update(candidate)
+        return candidate
 
     def _cleanup_temporary_files(self) -> None:
         for name in ("state.json.*.tmp", "work-items.json.*.tmp"):

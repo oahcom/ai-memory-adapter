@@ -1,4 +1,4 @@
-//! JSON-over-stdio entrypoint for the MA contract v0.1 (T154-18).
+//! JSON-over-stdio entrypoint for the MA contract v0.1 and v0.2.
 //!
 //! Invocation: `memory-stdio --db <path>`; `MA_SQLITE_PATH` is the fallback.
 //!
@@ -11,9 +11,10 @@
 use std::io::{BufRead, Cursor, Read, Write};
 
 use ai_memory_adapter::{
-    adapter::{AdapterError, MemoryAdapter, MemoryEntry, Query},
+    adapter::{typed, AdapterError, MemoryAdapter, MemoryEntry, Query},
     context::CharBudget,
     storage::{
+        receipts::ReceiptWrite,
         sqlite::{lexical_score, tokenize},
         SqliteStorage,
     },
@@ -22,10 +23,8 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-#[path = "memory-stdio/v02_store.rs"]
-mod v02_store;
-
 const CONTRACT_VERSION: &str = "0.1";
+const CONTRACT_VERSION_V2: &str = "0.2";
 /// Reserved metadata key that carries SO provenance (contract §7).
 const PROVENANCE_KEY: &str = "_so_contract";
 const SOURCE_TYPES: [&str; 4] = [
@@ -82,8 +81,7 @@ async fn main() {
     let mut stdout = std::io::stdout().lock();
     let mut storage = None;
 
-    // Contract v0.1 is deliberately one request per process invocation: only the
-    // first request frame is read, and a second request is never executed.
+    // Only the first request frame is read; a second request is never executed.
     let line = match read_request() {
         Ok(line) => line,
         Err(error) => {
@@ -142,11 +140,13 @@ async fn main() {
     let response = if json_depth_within(&response, 1) {
         response
     } else {
-        let request_id = response
-            .get("request_id")
+        let version = response
+            .get("contract_version")
             .and_then(Value::as_str)
-            .unwrap_or_default();
-        error_response(
+            .unwrap_or(CONTRACT_VERSION);
+        let request_id = response.get("request_id").cloned().unwrap_or(Value::Null);
+        error_response_with_envelope(
+            version,
             request_id,
             &Failure::new(
                 "SERIALIZATION_ERROR",
@@ -165,11 +165,13 @@ async fn main() {
     let rendered = match response_len {
         Some(length) => response_buffer[..length].to_vec(),
         None => {
-            let request_id = response
-                .get("request_id")
+            let version = response
+                .get("contract_version")
                 .and_then(Value::as_str)
-                .unwrap_or_default();
-            let fallback = error_response(
+                .unwrap_or(CONTRACT_VERSION);
+            let request_id = response.get("request_id").cloned().unwrap_or(Value::Null);
+            let fallback = error_response_with_envelope(
+                version,
                 request_id,
                 &Failure::new(
                     "SERIALIZATION_ERROR",
@@ -312,18 +314,26 @@ fn database_path() -> Result<String, String> {
     Ok(path)
 }
 
-fn ok_response(request_id: &str, result: Value) -> Value {
+fn error_response(request_id: &str, failure: &Failure) -> Value {
+    error_response_with_envelope(
+        CONTRACT_VERSION,
+        Value::String(request_id.to_owned()),
+        failure,
+    )
+}
+
+fn ok_response_with_envelope(version: &str, request_id: Value, result: Value) -> Value {
     json!({
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": version,
         "request_id": request_id,
         "ok": true,
         "result": result,
     })
 }
 
-fn error_response(request_id: &str, failure: &Failure) -> Value {
+fn error_response_with_envelope(version: &str, request_id: Value, failure: &Failure) -> Value {
     json!({
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": version,
         "request_id": request_id,
         "ok": false,
         "error": {
@@ -354,14 +364,19 @@ async fn handle(
             &Failure::new("INVALID_REQUEST", "request must be a JSON object"),
         );
     };
-    let request_id = object
-        .get("request_id")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
 
-    let Some(version) = object.get("contract_version").and_then(Value::as_str) else {
-        return error_response(
-            request_id,
+    let version_value = object.get("contract_version");
+    let request_id_value = object
+        .get("request_id")
+        .filter(|value| value.is_string())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let request_id = request_id_value.as_str().unwrap_or_default();
+
+    let Some(version) = version_value.and_then(Value::as_str) else {
+        return error_response_with_envelope(
+            CONTRACT_VERSION,
+            request_id_value,
             &Failure::new(
                 "INVALID_REQUEST",
                 "contract_version is required and must be a string",
@@ -369,10 +384,10 @@ async fn handle(
         );
     };
 
-    // Contract support is independent of capability-key configuration.
-    if version != CONTRACT_VERSION && version != "0.2" {
-        return error_response(
-            request_id,
+    if version != CONTRACT_VERSION && version != CONTRACT_VERSION_V2 {
+        return error_response_with_envelope(
+            version,
+            request_id_value,
             &Failure::new(
                 "UNSUPPORTED_VERSION",
                 format!("unsupported contract_version: {version}"),
@@ -380,22 +395,10 @@ async fn handle(
         );
     }
 
-    // v0.2 has its own envelope, so its request_id errors must come back as
-    // v0.2 responses. This branch sits before every v0.1 validation step.
-    if version == "0.2" {
-        return v02_store::handle(
-            request,
-            db_path,
-            storage,
-            capability_key_path,
-            require_capability,
-        )
-        .await;
-    }
-
     if request_id.trim().is_empty() {
-        return error_response(
-            "",
+        return error_response_with_envelope(
+            version,
+            request_id_value,
             &Failure::new(
                 "INVALID_REQUEST",
                 "request_id is required and must be a non-empty string",
@@ -403,17 +406,32 @@ async fn handle(
         );
     }
     if request_id.len() > MAX_REQUEST_ID_BYTES {
-        return error_response(
-            "",
+        return error_response_with_envelope(
+            version,
+            request_id_value,
             &Failure::new("INVALID_REQUEST", "request_id exceeds the 128-byte limit"),
+        );
+    }
+
+    // V2-OPS-03: reject v0.2-only typed fields before capability checks and
+    // operation dispatch. The legacy path must never silently downgrade them.
+    if version == CONTRACT_VERSION && has_v2_only_fields(object) {
+        return error_response_with_envelope(
+            version,
+            request_id_value,
+            &Failure::new(
+                "INVALID_REQUEST",
+                "v0.1 request contains v0.2-only fields or typed-record semantics",
+            ),
         );
     }
 
     let has_capability = object.contains_key("capability");
 
     if require_capability && !has_capability {
-        return error_response(
-            request_id,
+        return error_response_with_envelope(
+            version,
+            request_id_value,
             &Failure::new(
                 "CAPABILITY_MISSING",
                 "this deployment requires a capability for every request",
@@ -426,8 +444,9 @@ async fn handle(
     // capability and require_capability=false takes the original v0.1 path.
     if has_capability {
         let Some(key_path) = capability_key_path else {
-            return error_response(
-                request_id,
+            return error_response_with_envelope(
+                version,
+                request_id_value,
                 &Failure::new(
                     "CAPABILITY_KEY_UNAVAILABLE",
                     "capability verification key is unavailable",
@@ -436,8 +455,9 @@ async fn handle(
         };
 
         if !std::path::Path::new(key_path).is_absolute() {
-            return error_response(
-                request_id,
+            return error_response_with_envelope(
+                version,
+                request_id_value,
                 &Failure::new(
                     "CAPABILITY_KEY_UNAVAILABLE",
                     "capability verification key is unavailable",
@@ -448,8 +468,9 @@ async fn handle(
         let key = match std::fs::read(key_path) {
             Ok(key) => key,
             Err(_) => {
-                return error_response(
-                    request_id,
+                return error_response_with_envelope(
+                    version,
+                    request_id_value,
                     &Failure::new(
                         "CAPABILITY_KEY_UNAVAILABLE",
                         "capability verification key is unavailable",
@@ -458,14 +479,55 @@ async fn handle(
             }
         };
 
-        if let Err(failure) = ai_memory_adapter::capability::authorize_request(&request, &key) {
-            return error_response(request_id, &Failure::new(failure.code, failure.message));
+        if version == CONTRACT_VERSION_V2 {
+            // v0.2 authorizes the typed request: the session identity comes only
+            // from memory.created_by.session_id, never from the payload.
+            let kind_value = object
+                .get("memory")
+                .and_then(Value::as_object)
+                .and_then(|memory| memory.get("kind"))
+                .cloned();
+            let Some(kind_value) = kind_value else {
+                return error_response_with_envelope(
+                    version,
+                    request_id_value,
+                    &Failure::new("INVALID_MEMORY", "memory.kind is required"),
+                );
+            };
+            let Ok(kind) = serde_json::from_value::<typed::MemoryKind>(kind_value) else {
+                return error_response_with_envelope(
+                    version,
+                    request_id_value,
+                    &Failure::new(
+                        "INVALID_MEMORY",
+                        "memory.kind must be one of the eight v0.2 kinds",
+                    ),
+                );
+            };
+            if let Err(failure) =
+                ai_memory_adapter::capability::authorize_typed_request(&request, &key, kind)
+            {
+                return error_response_with_envelope(
+                    version,
+                    request_id_value,
+                    &Failure::new(failure.code, failure.message),
+                );
+            }
+        } else if let Err(failure) =
+            ai_memory_adapter::capability::authorize_request(&request, &key)
+        {
+            return error_response_with_envelope(
+                version,
+                request_id_value,
+                &Failure::new(failure.code, failure.message),
+            );
         }
     }
 
     let Some(operation) = object.get("operation").and_then(Value::as_str) else {
-        return error_response(
-            request_id,
+        return error_response_with_envelope(
+            version,
+            request_id_value,
             &Failure::new(
                 "INVALID_REQUEST",
                 "operation is required and must be a string",
@@ -473,8 +535,9 @@ async fn handle(
         );
     };
     if operation != "store" && operation != "retrieve" {
-        return error_response(
-            request_id,
+        return error_response_with_envelope(
+            version,
+            request_id_value,
             &Failure::new(
                 "INVALID_OPERATION",
                 format!("unsupported operation: {operation}"),
@@ -482,9 +545,39 @@ async fn handle(
         );
     }
 
+    if version == CONTRACT_VERSION_V2 {
+        if operation == "retrieve" {
+            return error_response_with_envelope(
+                version,
+                request_id_value,
+                &Failure::new(
+                    "INVALID_OPERATION",
+                    "v0.2 retrieve is not implemented in the M1 Store milestone",
+                ),
+            );
+        }
+
+        if object.contains_key("payload") {
+            return error_response_with_envelope(
+                version,
+                request_id_value,
+                &Failure::new(
+                    "INVALID_REQUEST",
+                    "v0.2 store uses top-level scope and memory; payload is not allowed",
+                ),
+            );
+        }
+
+        return match store_typed_v2(object, request_id, db_path, storage).await {
+            Ok(result) => ok_response_with_envelope(version, request_id_value, result),
+            Err(failure) => error_response_with_envelope(version, request_id_value, &failure),
+        };
+    }
+
     let Some(payload) = object.get("payload").and_then(Value::as_object) else {
-        return error_response(
-            request_id,
+        return error_response_with_envelope(
+            version,
+            request_id_value,
             &Failure::new(
                 "INVALID_REQUEST",
                 "payload is required and must be a JSON object",
@@ -497,8 +590,9 @@ async fn handle(
         .and_then(Value::as_object)
         .is_some_and(|m| m.len() > MAX_METADATA_PROPERTIES)
     {
-        return error_response(
-            request_id,
+        return error_response_with_envelope(
+            version,
+            request_id_value,
             &Failure::new(
                 "INVALID_REQUEST",
                 "metadata exceeds the protocol resource limit",
@@ -511,8 +605,9 @@ async fn handle(
             .and_then(Value::as_str)
             .is_some_and(|v| v.len() > MAX_CONTENT_BYTES)
     {
-        return error_response(
-            request_id,
+        return error_response_with_envelope(
+            version,
+            request_id_value,
             &Failure::new(
                 "INVALID_CONTENT",
                 "content exceeds the 8192-byte UTF-8 limit",
@@ -525,8 +620,9 @@ async fn handle(
             .and_then(Value::as_str)
             .is_some_and(|v| v.len() > MAX_QUERY_BYTES)
     {
-        return error_response(
-            request_id,
+        return error_response_with_envelope(
+            version,
+            request_id_value,
             &Failure::new("INVALID_REQUEST", "query exceeds the 8192-byte UTF-8 limit"),
         );
     }
@@ -536,8 +632,9 @@ async fn handle(
             .and_then(Value::as_u64)
             .is_some_and(|v| v > MAX_RESULTS as u64)
     {
-        return error_response(
-            request_id,
+        return error_response_with_envelope(
+            version,
+            request_id_value,
             &Failure::new(
                 "INVALID_REQUEST",
                 "limit exceeds the 50-result protocol limit",
@@ -552,9 +649,75 @@ async fn handle(
     };
 
     match result {
-        Ok(result) => ok_response(request_id, result),
-        Err(failure) => error_response(request_id, &failure),
+        Ok(result) => ok_response_with_envelope(version, request_id_value, result),
+        Err(failure) => error_response_with_envelope(version, request_id_value, &failure),
     }
+}
+
+fn has_v2_only_fields(request: &Map<String, Value>) -> bool {
+    request.contains_key("scope") || request.contains_key("memory")
+}
+
+async fn store_typed_v2(
+    request: &Map<String, Value>,
+    request_id: &str,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+) -> Result<Value, Failure> {
+    let scope_value = request
+        .get("scope")
+        .ok_or_else(|| Failure::new("INVALID_SCOPE", "scope is required"))?;
+
+    let scope = typed::validate_scope(scope_value)
+        .map_err(|message| Failure::new("INVALID_SCOPE", message))?;
+
+    let memory_value = request
+        .get("memory")
+        .ok_or_else(|| Failure::new("INVALID_MEMORY", "memory is required"))?;
+
+    let memory = typed::validate_memory(memory_value)
+        .map_err(|message| Failure::new("INVALID_MEMORY", message))?;
+
+    let envelope = typed::build_envelope(&scope, memory)
+        .map_err(|message| Failure::new("INVALID_MEMORY", message))?;
+
+    let scope_key =
+        typed::scope_key(&scope).map_err(|message| Failure::new("INVALID_SCOPE", message))?;
+
+    let request_digest =
+        typed::request_digest(request_id, scope_value, memory_value).map_err(|message| {
+            Failure::new(
+                "INVALID_REQUEST",
+                format!("v0.2 canonical request encoding failed: {message}"),
+            )
+        })?;
+
+    let write = ReceiptWrite {
+        envelope,
+        repository: scope.repository,
+        request_id: request_id.to_owned(),
+        request_digest,
+        scope_key,
+    };
+
+    let storage = open_storage(db_path, slot).await?;
+
+    let result = storage.store_with_receipt(write).await.map_err(|error| {
+        let message = error.to_string();
+        if message.contains("IDEMPOTENCY_CONFLICT:") {
+            Failure::new("IDEMPOTENCY_CONFLICT", message)
+        } else {
+            Failure::new("STORAGE_ERROR", message)
+        }
+    })?;
+
+    Ok(json!({
+        "memory_id": result.memory_id,
+        "request_id": result.request_id,
+        "request_digest": result.request_digest,
+        "scope_key": result.scope_key,
+        "content_hash": result.content_hash,
+    }))
 }
 
 async fn store(
@@ -942,6 +1105,73 @@ mod tests {
         assert_eq!(transient["error"]["retryable"], Value::Bool(true));
         let permanent = error_response("r1", &Failure::new("STORAGE_ERROR", "disk"));
         assert_eq!(permanent["error"]["retryable"], Value::Bool(false));
+    }
+
+    #[test]
+    fn v01_rejects_v02_only_top_level_fields() {
+        let request = json!({
+            "scope": {"work_item_id": "wi_00000000-0000-4000-8000-000000000000"},
+            "memory": {}
+        });
+        let object = request.as_object().expect("object");
+        assert!(has_v2_only_fields(object));
+
+        let legacy =
+            json!({"payload": {"work_item_id": "wi_00000000-0000-4000-8000-000000000000"}});
+        assert!(!has_v2_only_fields(legacy.as_object().expect("object")));
+    }
+
+    #[test]
+    fn typed_memory_hash_requires_lowercase_sha256_hex_shape() {
+        let mut memory = json!({
+            "kind": "invariant",
+            "schema_version": 1,
+            "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "created_by": {"session_id": "session", "role": "implementer"},
+            "provenance": {"source_id": "source"},
+            "verification_status": "unverified",
+            "payload": {}
+        });
+
+        memory["content_hash"] = json!("A");
+        assert_eq!(
+            typed::validate_memory(&memory).expect_err("invalid hash"),
+            "content_hash must be 64 lowercase hexadecimal characters"
+        );
+    }
+
+    #[test]
+    fn typed_memory_rejects_unknown_kind() {
+        let memory = json!({
+            "kind": "unknown",
+            "schema_version": 1,
+            "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "created_by": {"session_id": "session", "role": "implementer"},
+            "provenance": {"source_id": "source"},
+            "verification_status": "unverified",
+            "payload": {}
+        });
+
+        assert_eq!(
+            typed::validate_memory(&memory).expect_err("unknown kind"),
+            "memory fields have invalid types or values"
+        );
+    }
+
+    #[test]
+    fn v02_retrieve_is_rejected_as_an_operation_error() {
+        let retrieve = error_response_with_envelope(
+            CONTRACT_VERSION_V2,
+            json!("retrieve-1"),
+            &Failure::new(
+                "INVALID_OPERATION",
+                "v0.2 retrieve is not implemented in the M1 Store milestone",
+            ),
+        );
+
+        assert_eq!(retrieve["contract_version"], CONTRACT_VERSION_V2);
+        assert_eq!(retrieve["error"]["code"], "INVALID_OPERATION");
+        assert_eq!(retrieve["error"]["retryable"], Value::Bool(false));
     }
 }
 

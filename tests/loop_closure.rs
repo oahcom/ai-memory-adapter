@@ -1,6 +1,6 @@
 use ai_memory_adapter::loop_closure::{
-    map_broker_rejection, run_dry_run, ArtifactKind, FakeRemote, HeadAuthority, LoopError,
-    LoopInput, LoopState, ReviewEvidence,
+    map_broker_rejection, observe_merge_receipt, run_dry_run, ArtifactKind, FakeRemote,
+    HeadAuthority, LoopError, LoopInput, LoopState, MergeReceipt, ReviewEvidence,
 };
 use ai_memory_adapter::loop_driver::Role;
 use ai_memory_adapter::sandbox_broker::BrokerErrorCode;
@@ -42,6 +42,27 @@ fn authority() -> HeadAuthority {
     HeadAuthority {
         head_sha: "head-def".to_owned(),
     }
+}
+
+fn valid_merge_receipt() -> MergeReceipt {
+    MergeReceipt {
+        merge_commit_sha: Some("merge-123".to_owned()),
+        merge_commit_exists: true,
+        merge_commit_tree_sha: Some("tree-head-def".to_owned()),
+        expected_head_tree_sha: "tree-head-def".to_owned(),
+        merged_at_utc_unix_seconds: Some(1_800_000_100),
+        previous_merged_at_utc_unix_seconds: Some(1_800_000_000),
+        base_ref: "main".to_owned(),
+        expected_target_branch: "main".to_owned(),
+        observed_head_sha: "head-def".to_owned(),
+        target_branch_contains_merge: true,
+        ci_completed: true,
+        ci_success: true,
+    }
+}
+
+fn merge_gated_run() -> ai_memory_adapter::loop_closure::LoopRun {
+    execute(&valid_input())
 }
 
 fn execute(input: &LoopInput) -> ai_memory_adapter::loop_closure::LoopRun {
@@ -321,6 +342,164 @@ fn loop_lifecycle_does_not_claim_that_merge_occurred() {
     let result = execute(&valid_input());
 
     assert_eq!(result.terminal_state, LoopState::MergeGated);
-    assert_ne!(result.terminal_state, LoopState::Merged);
+    assert!(!result.merge_observed());
+    assert!(result.merge_receipt.is_none());
     assert!(!result.autonomous_publication);
+}
+
+#[test]
+fn dry_run_still_stops_at_merge_gated_without_receipt() {
+    let result = merge_gated_run();
+
+    assert_eq!(result.terminal_state, LoopState::MergeGated);
+    assert!(result.merge_receipt.is_none());
+    assert!(!result.merge_observed());
+}
+
+#[test]
+fn missing_merge_receipt_cannot_reach_merged() {
+    let result = merge_gated_run();
+
+    assert_eq!(result.terminal_state, LoopState::MergeGated);
+    assert!(result.merge_receipt.is_none());
+}
+
+#[test]
+fn valid_merge_receipt_reaches_merged() {
+    let result = observe_merge_receipt(&merge_gated_run(), &valid_merge_receipt());
+
+    assert_eq!(result.terminal_state, LoopState::Merged);
+    assert!(result.failure.is_none());
+    assert!(result.merge_observed());
+    assert!(result.merge_gate_authorized());
+    assert_eq!(
+        result.merge_receipt.unwrap().merge_commit_sha.as_deref(),
+        Some("merge-123")
+    );
+    assert_eq!(
+        result.artifacts.last().unwrap().kind,
+        ArtifactKind::MergeReceiptObserved
+    );
+}
+
+#[test]
+fn missing_merge_sha_fails_closed() {
+    let mut receipt = valid_merge_receipt();
+    receipt.merge_commit_sha = None;
+
+    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.unwrap().code,
+        LoopError::MergeCommitShaMissing
+    );
+}
+
+#[test]
+fn nonexistent_merge_commit_fails_closed() {
+    let mut receipt = valid_merge_receipt();
+    receipt.merge_commit_exists = false;
+
+    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(result.failure.unwrap().code, LoopError::MergeCommitMissing);
+}
+
+#[test]
+fn merge_tree_drift_fails_closed() {
+    let mut receipt = valid_merge_receipt();
+    receipt.merge_commit_tree_sha = Some("different-tree".to_owned());
+
+    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(result.failure.unwrap().code, LoopError::MergeTreeMismatch);
+}
+
+#[test]
+fn missing_merge_timestamp_fails_closed() {
+    let mut receipt = valid_merge_receipt();
+    receipt.merged_at_utc_unix_seconds = None;
+
+    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.unwrap().code,
+        LoopError::MergeTimestampInvalid
+    );
+}
+
+#[test]
+fn non_monotonic_merge_timestamp_fails_closed() {
+    let mut receipt = valid_merge_receipt();
+    receipt.merged_at_utc_unix_seconds = Some(1_800_000_000);
+
+    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.unwrap().code,
+        LoopError::MergeTimestampInvalid
+    );
+}
+
+#[test]
+fn inconsistent_target_branch_fails_closed() {
+    let mut receipt = valid_merge_receipt();
+    receipt.base_ref = "develop".to_owned();
+
+    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.unwrap().code,
+        LoopError::MergeTargetBranchMismatch
+    );
+}
+
+#[test]
+fn head_drift_fails_closed() {
+    let mut receipt = valid_merge_receipt();
+    receipt.observed_head_sha = "different-head".to_owned();
+
+    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(result.failure.unwrap().code, LoopError::MergeHeadDrift);
+}
+
+#[test]
+fn target_branch_not_containing_merge_remains_merge_gated() {
+    let mut receipt = valid_merge_receipt();
+    receipt.target_branch_contains_merge = false;
+
+    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+
+    assert_eq!(result.terminal_state, LoopState::MergeGated);
+    assert!(result.merge_receipt.is_none());
+}
+
+#[test]
+fn incomplete_ci_remains_merge_gated() {
+    let mut receipt = valid_merge_receipt();
+    receipt.ci_completed = false;
+
+    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+
+    assert_eq!(result.terminal_state, LoopState::MergeGated);
+    assert!(result.merge_receipt.is_none());
+}
+
+#[test]
+fn failed_ci_blocks_merge() {
+    let mut receipt = valid_merge_receipt();
+    receipt.ci_success = false;
+
+    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(result.failure.unwrap().code, LoopError::MergeCiFailed);
 }

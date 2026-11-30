@@ -1140,3 +1140,447 @@ async fn query_and_context_skip_oversized_legacy_metadata_and_embedding_without_
     drop(storage);
     let _ = std::fs::remove_file(path);
 }
+
+#[cfg(test)]
+mod request_id_receipt_tests {
+    use super::*;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    async fn store_scoped(
+        storage: &SqliteStorage,
+        request_id: &str,
+        digest: &str,
+        work_item_id: &str,
+        session_id: &str,
+        content: &str,
+    ) -> Result<Uuid, AdapterError> {
+        let mut memory = entry(session_id, content);
+        memory.work_item_id = Some(work_item_id.to_string());
+
+        storage.store_idempotent(memory, request_id, digest).await
+    }
+
+    async fn counts(path: &PathBuf) -> (i64, i64) {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(path)
+                    .create_if_missing(false),
+            )
+            .await
+            .unwrap();
+
+        let memories: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_idempotency")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        pool.close().await;
+
+        (memories, receipts)
+    }
+
+    #[tokio::test]
+    async fn same_request_id_replays_original_id_without_new_rows() {
+        let (storage, path) = open_db("receipt-replay").await;
+
+        let first = store_scoped(
+            &storage,
+            "request-001",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "identical content",
+        )
+        .await
+        .unwrap();
+
+        let second = store_scoped(
+            &storage,
+            "request-001",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "identical content",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(counts(&path).await, (1, 1));
+
+        drop(storage);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn different_digest_conflicts_before_persistent_writes() {
+        let (storage, path) = open_db("receipt-conflict").await;
+
+        let first = store_scoped(
+            &storage,
+            "request-002",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "original content",
+        )
+        .await
+        .unwrap();
+
+        let result = store_scoped(
+            &storage,
+            "request-002",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "WI-001",
+            "SESSION-001",
+            "different content",
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(AdapterError::Validation(message))
+                if message == "IDEMPOTENCY_CONFLICT"
+        ));
+
+        assert_eq!(counts(&path).await, (1, 1));
+
+        let original: String = sqlx::query_scalar(
+            "SELECT memory_id FROM memory_idempotency
+             WHERE request_id = ?",
+        )
+        .bind("request-002")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(Uuid::parse_str(&original).unwrap(), first);
+
+        drop(storage);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn different_scopes_conflict_globally_by_request_id() {
+        let (storage, path) = open_db("receipt-global-scope").await;
+
+        store_scoped(
+            &storage,
+            "request-003",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "original",
+        )
+        .await
+        .unwrap();
+
+        let result = store_scoped(
+            &storage,
+            "request-003",
+            DIGEST_A,
+            "WI-002",
+            "SESSION-001",
+            "different scope",
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(AdapterError::Validation(message))
+                if message == "IDEMPOTENCY_CONFLICT"
+        ));
+
+        assert_eq!(counts(&path).await, (1, 1));
+
+        drop(storage);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn receipt_insert_failure_rolls_back_memory_row() {
+        let (storage, path) = open_db("receipt-atomic").await;
+
+        sqlx::query(
+            "CREATE TRIGGER reject_receipt_insert
+             BEFORE INSERT ON memory_idempotency
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected failure');
+             END",
+        )
+        .execute(storage.pool())
+        .await
+        .unwrap();
+
+        let result = store_scoped(
+            &storage,
+            "request-004",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "atomicity probe",
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(counts(&path).await, (0, 0));
+
+        drop(storage);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn historical_noncanonical_receipt_is_not_replayed() {
+        let (storage, path) = open_db("receipt-legacy").await;
+
+        let original = store_scoped(
+            &storage,
+            "request-005",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "legacy memory",
+        )
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "UPDATE memory_idempotency
+             SET payload_digest = ''
+             WHERE request_id = ?",
+        )
+        .bind("request-005")
+        .execute(storage.pool())
+        .await
+        .unwrap();
+
+        let result = store_scoped(
+            &storage,
+            "request-005",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "legacy memory",
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(AdapterError::Validation(message))
+                if message == "IDEMPOTENCY_CONFLICT"
+        ));
+
+        assert_eq!(counts(&path).await, (1, 1));
+
+        let persisted: String = sqlx::query_scalar(
+            "SELECT memory_id FROM memory_idempotency
+             WHERE request_id = ?",
+        )
+        .bind("request-005")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(Uuid::parse_str(&persisted).unwrap(), original);
+
+        drop(storage);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn concurrent_identical_requests_return_one_original_id() {
+        let (storage, path) = open_db("receipt-concurrent").await;
+
+        let first = store_scoped(
+            &storage,
+            "request-006",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "concurrent content",
+        );
+
+        let second = store_scoped(
+            &storage,
+            "request-006",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "concurrent content",
+        );
+
+        let (first, second) = tokio::join!(first, second);
+
+        let first = first.unwrap();
+        let second = second.unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(counts(&path).await, (1, 1));
+
+        drop(storage);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn distinct_request_ids_allow_identical_content() {
+        let (storage, path) = open_db("receipt-distinct-ids").await;
+
+        let first = store_scoped(
+            &storage,
+            "request-007",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "same content",
+        )
+        .await
+        .unwrap();
+
+        let second = store_scoped(
+            &storage,
+            "request-008",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "same content",
+        )
+        .await
+        .unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(counts(&path).await, (2, 2));
+
+        drop(storage);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn legacy_idempotency_key_migration_preserves_noncanonical_digest() {
+        let (storage, path) = open_db("receipt-legacy-migration").await;
+        drop(storage);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(false),
+            )
+            .await
+            .unwrap();
+
+        sqlx::query("DROP TABLE memory_idempotency")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "CREATE TABLE memory_idempotency (
+                idempotency_key TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                payload_digest TEXT NOT NULL,
+                memory_id TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(memory_id) REFERENCES memories(id) ON DELETE CASCADE
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let memory_id = Uuid::new_v4();
+        let now = Utc::now();
+
+        sqlx::query(
+            "INSERT INTO memories
+                (id, session_id, work_item_id, content, embedding_json,
+                 metadata_json, created_at, access_count, last_accessed)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(memory_id.to_string())
+        .bind("SESSION-001")
+        .bind("WI-001")
+        .bind("legacy memory")
+        .bind(Option::<String>::None)
+        .bind(json!({}).to_string())
+        .bind(now.to_rfc3339())
+        .bind(0_i64)
+        .bind(now.to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO memory_idempotency
+                (idempotency_key, work_item_id, session_id,
+                 payload_digest, memory_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind("legacy-request")
+        .bind("WI-001")
+        .bind("SESSION-001")
+        .bind("sha256:legacy")
+        .bind(memory_id.to_string())
+        .bind(now.to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        pool.close().await;
+
+        let migrated = SqliteStorage::open(&path).await.unwrap();
+
+        let result = store_scoped(
+            &migrated,
+            "legacy-request",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "legacy memory",
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(AdapterError::Validation(message))
+                if message == "IDEMPOTENCY_CONFLICT"
+        ));
+
+        assert_eq!(counts(&path).await, (1, 1));
+
+        let preserved: String = sqlx::query_scalar(
+            "SELECT payload_digest FROM memory_idempotency
+             WHERE request_id = ?",
+        )
+        .bind("legacy-request")
+        .fetch_one(migrated.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(preserved, "sha256:legacy");
+
+        let preserved_id: String = sqlx::query_scalar(
+            "SELECT memory_id FROM memory_idempotency
+             WHERE request_id = ?",
+        )
+        .bind("legacy-request")
+        .fetch_one(migrated.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(Uuid::parse_str(&preserved_id).unwrap(), memory_id);
+
+        drop(migrated);
+        std::fs::remove_file(&path).ok();
+    }
+}
