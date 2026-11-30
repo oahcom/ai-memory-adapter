@@ -53,8 +53,6 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .await
         .map_err(storage_error)?;
 
-        // This check intentionally happens after BEGIN IMMEDIATE. Another process
-        // may have migrated while this connection was waiting for the write lock.
         let columns = sqlx::query("PRAGMA table_info(memories)")
             .fetch_all(&mut *connection)
             .await
@@ -70,32 +68,37 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
             #[cfg(test)]
             {
                 if let Some(hook) = crate::test_support::schema_migration_hook() {
-                    hook("after_alter_work_item_id").map_err(|e| {
-                        AdapterError::Storage(format!("test schema hook injected failure: {e}"))
+                    hook("after_alter_work_item_id").map_err(|error| {
+                        AdapterError::Storage(format!("test schema hook injected failure: {error}"))
                     })?;
                 }
             }
         }
 
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_memories_work_item_last_accessed_id ON memories(work_item_id, last_accessed DESC, id DESC)")
-            .execute(&mut *connection)
-            .await
-            .map_err(storage_error)?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_memories_work_item_last_accessed_id
+             ON memories(work_item_id, last_accessed DESC, id DESC)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
         #[cfg(test)]
         {
             let indexes = sqlx::query("PRAGMA index_list(memories)")
                 .fetch_all(&mut *connection)
                 .await
                 .map_err(storage_error)?;
-            let first_index_exists = indexes
-                .iter()
-                .any(|row| row.get::<String, _>("name") == "idx_memories_work_item_last_accessed_id");
+            let first_index_exists = indexes.iter().any(|row| {
+                row.get::<String, _>("name") == "idx_memories_work_item_last_accessed_id"
+            });
             if let Some(hook) = crate::test_support::schema_migration_index_hook() {
-                hook("after_first_index_created", first_index_exists).map_err(|e| {
-                    AdapterError::Storage(format!("test schema hook injected failure: {e}"))
+                hook("after_first_index_created", first_index_exists).map_err(|error| {
+                    AdapterError::Storage(format!("test schema hook injected failure: {error}"))
                 })?;
             }
         }
+
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_memories_session_created
              ON memories(session_id, created_at DESC)",
@@ -103,10 +106,12 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at)")
             .execute(&mut *connection)
             .await
             .map_err(storage_error)?;
+
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_memories_session_last_accessed_id
              ON memories(session_id, last_accessed DESC, id DESC)",
@@ -114,6 +119,7 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_memories_last_accessed_id
              ON memories(last_accessed DESC, id DESC)",
@@ -252,6 +258,12 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+
+        // Broker DDL deliberately follows both existing test hooks. It remains
+        // inside this transaction so either hook can roll back all schema work.
+        crate::broker_store::BrokerStore::initialize_schema_in_transaction(&mut connection)
+            .await
+            .map_err(|error| AdapterError::Storage(error.to_string()))?;
 
         Ok::<(), AdapterError>(())
     }
