@@ -72,28 +72,25 @@ fn execute(input: &LoopInput) -> ai_memory_adapter::loop_closure::LoopRun {
 }
 
 #[test]
-fn complete_loop_binds_every_artifact_to_one_head_and_work_item() {
+fn allowed_continue_and_local_precheck_do_not_authorize_publication() {
     let result = execute(&valid_input());
 
     assert_eq!(result.terminal_state, LoopState::MergeGated);
     assert!(result.failure.is_none());
-    assert!(result.merge_gate_authorized());
-    assert_eq!(result.artifacts.len(), 7);
-
-    for artifact in &result.artifacts {
-        assert_eq!(artifact.work_item_id, "wi-001");
-        assert_eq!(artifact.target_revision, "issue-42");
-        assert_eq!(artifact.approved_prompt_digest, "prompt-v1");
-        assert_eq!(artifact.base_sha, "base-abc");
-        assert_eq!(artifact.head_sha, "head-def");
-    }
-
-    assert_eq!(result.artifacts[0].kind, ArtifactKind::IntakeAccepted);
-    assert_eq!(result.artifacts[6].kind, ArtifactKind::BrokerPlanApproved);
-
-    let plan = result.broker_plan.as_ref().unwrap();
-    assert_eq!(plan.expected_head_sha, "head-def");
-    assert_eq!(plan.expected_base_sha, "base-abc");
+    assert!(!result.merge_gate_authorized());
+    assert!(result.broker_plan.is_none());
+    assert!(!result.autonomous_publication);
+    assert!(result.artifacts.iter().all(|artifact| {
+        artifact.work_item_id == "wi-001"
+            && artifact.target_revision == "issue-42"
+            && artifact.approved_prompt_digest == "prompt-v1"
+            && artifact.base_sha == "base-abc"
+            && artifact.head_sha == "head-def"
+    }));
+    assert!(!result
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.kind == ArtifactKind::BrokerPlanApproved));
 }
 
 #[test]
@@ -223,6 +220,7 @@ fn dry_run_never_invokes_remote_publication_operations() {
     let result = run_dry_run(&input, &authority(), &remote).unwrap();
 
     assert_eq!(result.terminal_state, LoopState::MergeGated);
+    assert!(result.failure.is_none());
     assert_eq!(remote.push_calls, 0);
     assert_eq!(remote.pull_request_calls, 0);
     assert_eq!(remote.merge_calls, 0);
@@ -344,7 +342,7 @@ fn loop_lifecycle_does_not_claim_that_merge_occurred() {
     let result = execute(&valid_input());
 
     assert_eq!(result.terminal_state, LoopState::MergeGated);
-    assert!(!result.merge_observed());
+    assert!(result.failure.is_none());
     assert!(result.merge_receipt.is_none());
     assert!(!result.autonomous_publication);
 }
