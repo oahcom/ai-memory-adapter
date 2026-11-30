@@ -357,6 +357,41 @@ class SchedulerTests(unittest.TestCase):
         self.assertIn("writer_one", final_state["reports"])
         self.assertNotIn("writer_two", final_state["reports"])
 
+    def test_save_state_conflict_is_single_attempt_and_docs_match(self):
+        scheduler = Scheduler.__new__(Scheduler)
+        revision_checks = []
+
+        def disk_revision():
+            revision_checks.append(1)
+            return 1
+
+        scheduler._disk_revision = disk_revision
+
+        with self.assertRaises(SchedulerError) as raised:
+            scheduler.save_state(
+                {"revision": 0},
+                expected_revision=0,
+            )
+
+        self.assertEqual(len(revision_checks), 1)
+        self.assertEqual(raised.exception.code, EXIT_CONFLICT)
+
+        events_path = (
+            Path(__file__).resolve().parents[1]
+            / "scheduler"
+            / "EVENTS.md"
+        )
+        events_text = events_path.read_text(encoding="utf-8")
+
+        self.assertIn(
+            "`save_state()` performs exactly one disk-revision check",
+            events_text,
+        )
+        self.assertNotIn(
+            "The scheduler retries a CAS operation at most three times.",
+            events_text,
+        )
+
     def test_crash_recovery_after_partial_commit(self):
         self.configure([
             self.item("AID-2026-801", ["src/core"]),

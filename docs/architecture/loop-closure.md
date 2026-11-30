@@ -1,7 +1,7 @@
-# Loop Closure FSM and Dry-Run Contract
+# Loop Closure FSM, Dry-Run and Merge Receipt Contract
 
-**Version:** 0.1  
-**Status:** Implemented skeleton; production integration pending  
+**Version:** 0.2
+**Status:** Deterministic merge receipt validation implemented; external adapter pending
 **Publication authority:** Sandbox Broker  
 **Autonomous publication:** DISABLED
 
@@ -19,7 +19,7 @@
 | INDEPENDENT_REVIEW | Independent SHA-bound approval accepted | No automatic mapping |
 | BOUNDED_FIX | Bounded-fix evidence accepted | No automatic mapping |
 | MERGE_GATED | Broker approved an inert Merge plan | Broker request uses Eligible |
-| MERGED | External merge has been independently observed | Not implemented |
+| MERGED | External merge receipt passed deterministic validation | Requires external authoritative observations |
 | BLOCKED | Fail-closed terminal state | No automatic mapping |
 
 `ProcessingState::Eligible` is used only as the broker's eligibility
@@ -35,8 +35,9 @@ input. It does not imply that the loop has reached MERGE_GATED.
 | CI_VERIFYING | INDEPENDENT_REVIEW | CI evidence accepted | CI passed | CiVerificationRecorded | BLOCKED |
 | INDEPENDENT_REVIEW | BOUNDED_FIX | Review accepted | Independent reviewer; exact reviewed HEAD; approval | IndependentReviewRecorded | BLOCKED |
 | BOUNDED_FIX | MERGE_GATED | Broker plan approved | Bounded-fix evidence; unchanged HEAD; valid fencing plan | BoundedFixRecorded; BrokerPlanApproved | BLOCKED |
-| MERGE_GATED | MERGED | External merge observed | Future authoritative merge receipt | Not implemented | Not implemented |
-| Any active state | BLOCKED | Validation failure or HEAD drift | Any failed precondition | No success artifact for failed step | Terminal |
+| MERGE_GATED | MERGED | Merge receipt validated | Existing merge commit; matching tree; monotonic UTC timestamp; correct target; unchanged HEAD; target contains merge; successful completed CI | MergeReceiptObserved | BLOCKED |
+| MERGE_GATED | MERGE_GATED | External facts not yet complete | Target branch has not incorporated merge, or CI is incomplete | None | Remains gated |
+| MERGE_GATED | BLOCKED | Receipt contradiction or failed CI | Missing SHA, nonexistent commit, tree mismatch, invalid timestamp, target mismatch, HEAD drift or completed failed CI | None | Terminal |
 
 The executor returns `LoopState::Blocked` with a stable `LoopError`
 and the state at which execution stopped.
@@ -207,7 +208,84 @@ Broker port failures map to `BrokerPortFailure`.
 The mapping preserves the original broker error code. Adding a new
 broker error requires updating the exhaustive mapping tests.
 
-## 8. MCP integration points
+## 8. Merge receipt validation
+
+`run_dry_run` remains strictly network-free and always stops at
+`MERGE_GATED` after broker authorization.
+
+`observe_merge_receipt` is a pure function. It accepts an existing
+`LoopRun` and a `MergeReceipt` containing facts retrieved by an
+external adapter. It does not retrieve GitHub state or execute Git.
+
+The receipt contains:
+
+| Field | Required evidence |
+|---|---|
+| merge_commit_sha | Nonempty merge commit SHA |
+| merge_commit_exists | Commit exists in the repository |
+| merge_commit_tree_sha | Observed merge commit tree |
+| expected_head_tree_sha | Expected implementation HEAD tree |
+| merged_at_utc_unix_seconds | Parsed UTC merge timestamp |
+| previous_merged_at_utc_unix_seconds | Previous accepted UTC timestamp, when available |
+| base_ref | PR target branch |
+| expected_target_branch | Configured target branch |
+| observed_head_sha | Current observed PR implementation HEAD |
+| target_branch_contains_merge | Target branch ancestry observation |
+| ci_completed | Required checks completed on merge commit |
+| ci_success | Required checks succeeded |
+
+Validation order:
+
+1. Require an existing MERGE_GATED run and broker plan.
+2. Require merge SHA and commit existence.
+3. Require merge commit tree to match the expected implementation tree.
+4. Require a parsed UTC timestamp and monotonicity against the previous
+   accepted timestamp when one is supplied.
+5. Require `base_ref == expected_target_branch`.
+6. Require observed implementation HEAD to match both the run and plan.
+7. If target branch ancestry is not yet confirmed, remain MERGE_GATED.
+8. If CI is incomplete, remain MERGE_GATED.
+9. If completed CI failed, enter BLOCKED.
+10. Otherwise append MergeReceiptObserved and enter MERGED.
+
+The timestamp fields are integer UTC Unix seconds. The external adapter
+must parse RFC3339 timestamps into UTC before constructing the receipt.
+The FSM does not compare timestamp strings.
+
+Missing or contradictory authoritative facts never produce MERGED.
+`merge_gate_authorized()` indicates authorization only. `merge_observed()`
+indicates a validated receipt and a MERGED terminal state.
+
+`deterministic_bytes()` now includes the optional receipt. Consequently,
+a pre-merge run and a receipt-validated run intentionally have different
+serialized bytes.
+
+## 9. Execution boundary
+
+The local CLI is responsible for:
+
+- Fetching the pull request and its target branch.
+- Fetching the merge commit and its tree.
+- Reading `merged_at` and parsing it into UTC Unix seconds.
+- Checking target branch ancestry.
+- Reading required check-runs for the merge commit.
+- Constructing `MergeReceipt` from those observations.
+
+The deterministic gate is responsible for:
+
+- Validating the receipt.
+- Rejecting contradictory facts.
+- Preserving MERGE_GATED while facts are pending.
+- Producing MERGED only after all required facts agree.
+
+Explicit prohibitions:
+
+- `LoopDriver` must never invoke an LLM.
+- `Broker` must never depend on a GitHub SDK.
+- `run_dry_run` must never perform network access.
+- `observe_merge_receipt` must never perform network access.
+
+## 10. MCP integration points
 
 The following table describes future wiring, not implemented
 network integration.
@@ -249,7 +327,7 @@ No `chatgpt.job.*` or `chatgpt.session.*` API is assumed.
 
 No MCP call is made by this implementation.
 
-## 9. Dry-run contract
+## 11. Dry-run contract
 
 Dry-run execution stops at the publication boundary.
 
@@ -277,7 +355,7 @@ Reproduction:
 
 The expected remote invocation count is zero.
 
-## 10. Determinism
+## 12. Determinism
 
 The executor does not call:
 
@@ -297,7 +375,7 @@ serialized result bytes.
 The deterministic digest vocabulary is not a cryptographic security
 mechanism.
 
-## 11. Explicit non-goals
+## 13. Explicit non-goals
 
 | Capability | This release |
 |---|---|
@@ -317,7 +395,7 @@ mechanism.
 | MERGED transition | Not implemented |
 | Autonomous publication | DISABLED |
 
-## 12. Implementation boundaries
+## 14. Implementation boundaries
 
 This module adds one independent FSM and one deterministic executor.
 
@@ -333,6 +411,6 @@ It does not change:
 The in-memory ports are test/dry-run substitutes. They are not
 durable storage, distributed locks or production authority.
 
-The first delivery proves deterministic local orchestration and
-broker-gated authorization. It does not claim an operational,
-autonomous repository-maintenance system.
+This delivery proves deterministic local orchestration, broker-gated
+authorization and pure validation of externally retrieved merge facts.
+It does not claim autonomous publication or an integrated GitHub client.

@@ -1,8 +1,8 @@
 //! Fenced sandbox publication planning.
 //!
-//! This module never performs publication. Approved plans are inert data.
-//! A production implementation must replace the in-memory snapshot with
-//! an authoritative, transactional compare-and-set operation.
+//! The synchronous ports below remain in-memory compatibility adapters.
+//! Durable authorization is implemented independently by BrokerStore.
+//! No function in this module performs publication.
 
 use crate::loop_driver::ProcessingState;
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,7 @@ pub struct PublishRequest {
     pub work_item_id: String,
     pub worker_id: String,
     pub fencing_token: u64,
+    pub expected_state_version: u64,
     pub action: PublishAction,
     pub base_sha: String,
     pub head_sha: String,
@@ -44,6 +45,7 @@ pub struct PublishRequest {
 pub struct AuthoritySnapshot {
     pub storage_available: bool,
     pub work_item_id: String,
+    pub state_version: u64,
     pub current_worker_id: String,
     pub current_fencing_token: u64,
     pub lease_expires_at: i64,
@@ -63,6 +65,7 @@ pub struct PublishPlan {
     pub work_item_id: String,
     pub action: PublishAction,
     pub fencing_token: u64,
+    pub expected_state_version: u64,
     pub expected_base_sha: String,
     pub expected_head_sha: String,
     pub changed_paths: Vec<String>,
@@ -87,6 +90,7 @@ pub enum BrokerErrorCode {
     WorkItemNotEligible,
     OwnerApprovalMissing,
     PromptDigestMismatch,
+    StateVersionMismatch,
     BaseShaMismatch,
     HeadShaMismatch,
     PathNotAllowed,
@@ -100,6 +104,8 @@ pub enum BrokerPortError {
     StorageUnavailable,
     #[error("requested record not found")]
     NotFound,
+    #[error("fencing token counter exhausted")]
+    FencingTokenExhausted,
 }
 
 pub fn validate_relative_path(path: &str) -> Result<(), BrokerErrorCode> {
@@ -114,7 +120,6 @@ pub fn validate_relative_path(path: &str) -> Result<(), BrokerErrorCode> {
     }
 
     let components: Vec<&str> = path.split('/').collect();
-
     if components
         .iter()
         .any(|part| part.is_empty() || *part == "." || *part == "..")
@@ -134,9 +139,7 @@ fn path_allowed(path: &str, allowed_paths: &[String]) -> bool {
     })
 }
 
-/// Pure deterministic fencing evaluator.
-///
-/// Validation order is intentional. No state is mutated by this function.
+/// Pure deterministic fencing evaluator. Validation order is contractual.
 pub fn evaluate_publish(
     request: &PublishRequest,
     snapshot: &AuthoritySnapshot,
@@ -147,55 +150,46 @@ pub fn evaluate_publish(
     if !snapshot.storage_available {
         return reject(BrokerErrorCode::StorageUnavailable);
     }
-
     if now < snapshot.last_seen_time {
         return reject(BrokerErrorCode::ClockRollback);
     }
-
     if request.idempotency_key.trim().is_empty() {
         return reject(BrokerErrorCode::PathInvalid);
     }
-
     if request.work_item_id != snapshot.work_item_id {
         return reject(BrokerErrorCode::WorkItemMismatch);
     }
-
     if snapshot.current_worker_id.is_empty() || snapshot.current_fencing_token == 0 {
         return reject(BrokerErrorCode::LeaseMissing);
     }
-
     if request.fencing_token != snapshot.current_fencing_token
         || request.worker_id != snapshot.current_worker_id
     {
         return reject(BrokerErrorCode::FencingSuperseded);
     }
-
     if now >= snapshot.lease_expires_at {
         return reject(BrokerErrorCode::LeaseExpired);
     }
-
     if request.work_item_state != ProcessingState::Eligible
         || snapshot.work_item_state != ProcessingState::Eligible
     {
         return reject(BrokerErrorCode::WorkItemNotEligible);
     }
-
     if !request.owner_approved || !snapshot.owner_approved {
         return reject(BrokerErrorCode::OwnerApprovalMissing);
     }
-
     if request.prompt_digest != snapshot.prompt_digest {
         return reject(BrokerErrorCode::PromptDigestMismatch);
     }
-
+    if request.expected_state_version != snapshot.state_version {
+        return reject(BrokerErrorCode::StateVersionMismatch);
+    }
     if request.base_sha != snapshot.base_sha {
         return reject(BrokerErrorCode::BaseShaMismatch);
     }
-
     if request.head_sha != snapshot.head_sha {
         return reject(BrokerErrorCode::HeadShaMismatch);
     }
-
     if request.changed_paths.is_empty() {
         return reject(BrokerErrorCode::PathNotAllowed);
     }
@@ -204,7 +198,6 @@ pub fn evaluate_publish(
         if validate_relative_path(path).is_err() {
             return reject(BrokerErrorCode::PathInvalid);
         }
-
         if !path_allowed(path, &snapshot.allowed_paths) {
             return reject(BrokerErrorCode::PathNotAllowed);
         }
@@ -219,15 +212,17 @@ pub fn evaluate_publish(
         work_item_id: request.work_item_id.clone(),
         action: request.action,
         fencing_token: request.fencing_token,
+        expected_state_version: request.expected_state_version,
         expected_base_sha: request.base_sha.clone(),
         expected_head_sha: request.head_sha.clone(),
         changed_paths: request.changed_paths.clone(),
     })
 }
 
-/// WorkItem authority port.
+/// WorkItem authority port. Preserved as a synchronous compatibility API.
 pub trait WorkItemPort {
     fn snapshot(&self, work_item_id: &str) -> Result<AuthoritySnapshot, BrokerPortError>;
+
     fn issue_token(
         &mut self,
         work_item_id: &str,
@@ -236,7 +231,7 @@ pub trait WorkItemPort {
     ) -> Result<FencingToken, BrokerPortError>;
 }
 
-/// GitHub publication port. This is only an in-memory record port.
+/// In-memory plan port. It is not a GitHub fact source.
 pub trait GitHubPort {
     fn contains_idempotency_key(&self, key: &str) -> Result<bool, BrokerPortError>;
     fn record_plan(&mut self, plan: PublishPlan) -> Result<(), BrokerPortError>;
@@ -276,20 +271,23 @@ impl WorkItemPort for MemoryWorkItemPort {
         worker_id: &str,
         expires_at: i64,
     ) -> Result<FencingToken, BrokerPortError> {
+        let counter = self.counters.entry(work_item_id.to_owned()).or_insert(0);
+        *counter = counter
+            .checked_add(1)
+            .ok_or(BrokerPortError::FencingTokenExhausted)?;
+
         let snapshot = self
             .snapshots
             .get_mut(work_item_id)
             .ok_or(BrokerPortError::NotFound)?;
 
-        let counter = self.counters.entry(work_item_id.to_owned()).or_insert(0);
-
-        *counter = counter
-            .checked_add(1)
-            .ok_or(BrokerPortError::StorageUnavailable)?;
-
         snapshot.current_worker_id = worker_id.to_owned();
         snapshot.current_fencing_token = *counter;
         snapshot.lease_expires_at = expires_at;
+        snapshot.state_version = snapshot
+            .state_version
+            .checked_add(1)
+            .ok_or(BrokerPortError::FencingTokenExhausted)?;
 
         Ok(FencingToken {
             work_item_id: work_item_id.to_owned(),
@@ -321,37 +319,30 @@ impl GitHubPort for MemoryGitHubPort {
         if self.seen_keys.contains(&plan.idempotency_key) {
             return Err(BrokerPortError::StorageUnavailable);
         }
-
         self.seen_keys.insert(plan.idempotency_key.clone());
         self.plans.push(plan);
-
         Ok(())
     }
 }
 
-/// Port-aware planning facade. It checks durable duplicate state before
-/// calling the pure evaluator. Recording a plan is not publication.
+/// Legacy synchronous facade. Its semantics remain unchanged.
 pub fn plan_with_ports<W: WorkItemPort, G: GitHubPort>(
     request: &PublishRequest,
     work_items: &W,
     github: &G,
     now: i64,
 ) -> Result<PublishDecision, BrokerPortError> {
-    let duplicate = github.contains_idempotency_key(&request.idempotency_key)?;
-
-    if duplicate {
+    if github.contains_idempotency_key(&request.idempotency_key)? {
         return Ok(PublishDecision::Rejected(
             BrokerErrorCode::IdempotencyDuplicate,
         ));
     }
 
     let snapshot = work_items.snapshot(&request.work_item_id)?;
-
     Ok(evaluate_publish(request, &snapshot, now))
 }
 
-/// Records an approved plan in the sandbox port. It does not push, update,
-/// or merge anything.
+/// Legacy synchronous facade. It records an inert plan only.
 pub fn record_approved_plan<G: GitHubPort>(
     decision: &PublishDecision,
     github: &mut G,

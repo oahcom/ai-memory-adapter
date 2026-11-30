@@ -9,6 +9,7 @@ use sqlx::{
 };
 use uuid::Uuid;
 
+use super::sqlite_permissions::{prepare_database_path, secure_database_artifacts};
 use crate::adapter::{AdapterError, AdapterResult, MemoryAdapter, MemoryEntry, Query};
 use crate::context::injector::escape_context_content;
 
@@ -53,6 +54,119 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .await
         .map_err(storage_error)?;
 
+        // This table is exclusively the v0.1 store-path request receipt.
+        // Its memory_id references memories(id), not typed_memories(memory_id).
+        // The contract §11.2 typed store_receipts table is owned by WI-02;
+        // the two receipt mechanisms MUST NOT be merged.
+        //
+        // v0.1 scope binding consists of work_item_id + session_id. These are
+        // deliberately retained as separate columns rather than pretending
+        // they are the v0.2 canonical {work_item_id, repository} scope_key.
+        // No content-hash-based uniqueness constraint is introduced here.
+        let receipt_table_exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name = 'memory_idempotency'",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        if receipt_table_exists == 0 {
+            sqlx::query(
+                "CREATE TABLE memory_idempotency (
+                    request_id TEXT PRIMARY KEY NOT NULL,
+                    work_item_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    payload_digest TEXT NOT NULL,
+                    memory_id TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(memory_id) REFERENCES memories(id) ON DELETE CASCADE
+                )",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+        } else {
+            let receipt_columns = sqlx::query("PRAGMA table_info(memory_idempotency)")
+                .fetch_all(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+            let has_request_id = receipt_columns
+                .iter()
+                .any(|row| row.get::<String, _>("name") == "request_id");
+
+            let has_legacy_key = receipt_columns
+                .iter()
+                .any(|row| row.get::<String, _>("name") == "idempotency_key");
+
+            if !has_request_id && has_legacy_key {
+                // Preserve every historical receipt, including receipts whose
+                // digest is not canonical. Such receipts remain present but
+                // are fail-closed by store_idempotent during replay.
+                sqlx::query(
+                    "ALTER TABLE memory_idempotency
+                     RENAME TO memory_idempotency_legacy",
+                )
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+                sqlx::query(
+                    "CREATE TABLE memory_idempotency (
+                        request_id TEXT PRIMARY KEY NOT NULL,
+                        work_item_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        payload_digest TEXT NOT NULL,
+                        memory_id TEXT NOT NULL UNIQUE,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY(memory_id) REFERENCES memories(id) ON DELETE CASCADE
+                    )",
+                )
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+                sqlx::query(
+                    "INSERT INTO memory_idempotency
+                        (request_id, work_item_id, session_id,
+                         payload_digest, memory_id, created_at)
+                     SELECT idempotency_key, work_item_id, session_id,
+                            payload_digest, memory_id, created_at
+                     FROM memory_idempotency_legacy",
+                )
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+                let old_count: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM memory_idempotency_legacy")
+                        .fetch_one(&mut *connection)
+                        .await
+                        .map_err(storage_error)?;
+
+                let new_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_idempotency")
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+
+                if old_count != new_count {
+                    return Err(AdapterError::Storage(format!(
+                        "receipt migration row count mismatch: old={old_count}, new={new_count}"
+                    )));
+                }
+
+                sqlx::query("DROP TABLE memory_idempotency_legacy")
+                    .execute(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+            } else if !has_request_id {
+                return Err(AdapterError::Storage(
+                    "memory_idempotency has neither request_id nor idempotency_key".into(),
+                ));
+            }
+        }
+
         // This check intentionally happens after BEGIN IMMEDIATE. Another process
         // may have migrated while this connection was waiting for the write lock.
         let columns = sqlx::query("PRAGMA table_info(memories)")
@@ -70,32 +184,37 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
             #[cfg(test)]
             {
                 if let Some(hook) = crate::test_support::schema_migration_hook() {
-                    hook("after_alter_work_item_id").map_err(|e| {
-                        AdapterError::Storage(format!("test schema hook injected failure: {e}"))
+                    hook("after_alter_work_item_id").map_err(|error| {
+                        AdapterError::Storage(format!("test schema hook injected failure: {error}"))
                     })?;
                 }
             }
         }
 
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_memories_work_item_last_accessed_id ON memories(work_item_id, last_accessed DESC, id DESC)")
-            .execute(&mut *connection)
-            .await
-            .map_err(storage_error)?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_memories_work_item_last_accessed_id
+             ON memories(work_item_id, last_accessed DESC, id DESC)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
         #[cfg(test)]
         {
             let indexes = sqlx::query("PRAGMA index_list(memories)")
                 .fetch_all(&mut *connection)
                 .await
                 .map_err(storage_error)?;
-            let first_index_exists = indexes
-                .iter()
-                .any(|row| row.get::<String, _>("name") == "idx_memories_work_item_last_accessed_id");
+            let first_index_exists = indexes.iter().any(|row| {
+                row.get::<String, _>("name") == "idx_memories_work_item_last_accessed_id"
+            });
             if let Some(hook) = crate::test_support::schema_migration_index_hook() {
-                hook("after_first_index_created", first_index_exists).map_err(|e| {
-                    AdapterError::Storage(format!("test schema hook injected failure: {e}"))
+                hook("after_first_index_created", first_index_exists).map_err(|error| {
+                    AdapterError::Storage(format!("test schema hook injected failure: {error}"))
                 })?;
             }
         }
+
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_memories_session_created
              ON memories(session_id, created_at DESC)",
@@ -103,10 +222,12 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at)")
             .execute(&mut *connection)
             .await
             .map_err(storage_error)?;
+
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_memories_session_last_accessed_id
              ON memories(session_id, last_accessed DESC, id DESC)",
@@ -114,6 +235,7 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_memories_last_accessed_id
              ON memories(last_accessed DESC, id DESC)",
@@ -205,6 +327,60 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .await
         .map_err(storage_error)?;
 
+        // Rotation state is authoritative and independent of memories.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS rotation_state_packs (
+                state_pack_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                head_sha TEXT NOT NULL,
+                open_findings_hash TEXT NOT NULL,
+                attempt_round INTEGER NOT NULL CHECK(attempt_round >= 0),
+                content_hash TEXT NOT NULL,
+                total_parts INTEGER NOT NULL CHECK(total_parts > 0),
+                completed_parts INTEGER NOT NULL DEFAULT 0
+                    CHECK(completed_parts >= 0),
+                status TEXT NOT NULL
+                    CHECK(status IN ('pending', 'complete')),
+                created_at TEXT NOT NULL,
+                UNIQUE(work_item_id, idempotency_key)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS rotation_state_pack_parts (
+                state_pack_id TEXT NOT NULL,
+                part INTEGER NOT NULL CHECK(part > 0),
+                total INTEGER NOT NULL CHECK(total > 0),
+                content_hash TEXT NOT NULL,
+                content TEXT NOT NULL,
+                PRIMARY KEY(state_pack_id, part),
+                FOREIGN KEY(state_pack_id)
+                    REFERENCES rotation_state_packs(state_pack_id)
+                    ON DELETE CASCADE
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_rotation_packs_work_item_status
+             ON rotation_state_packs(work_item_id, status, created_at)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        // Broker DDL deliberately follows both existing test hooks. It remains
+        // inside this transaction so either hook can roll back all schema work.
+        crate::broker_store::BrokerStore::initialize_schema_in_transaction(&mut connection)
+            .await
+            .map_err(|error| AdapterError::Storage(error.to_string()))?;
+
         Ok::<(), AdapterError>(())
     }
     .await;
@@ -257,8 +433,9 @@ impl SqliteStorage {
     /// Explicit settings prevent future third-party default changes from
     /// silently restoring that performance behavior.
     pub async fn open(path: impl AsRef<Path>) -> AdapterResult<Self> {
+        let database_path = prepare_database_path(path.as_ref())?;
         let options = SqliteConnectOptions::new()
-            .filename(path.as_ref())
+            .filename(&database_path)
             .create_if_missing(true)
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5))
@@ -302,7 +479,11 @@ impl SqliteStorage {
             }
         };
 
+        secure_database_artifacts(&database_path)?;
         initialize_schema(&pool).await?;
+        // Schema creation is the first write and may create WAL/SHM after the
+        // initial connection; tighten all live SQLite artifacts again.
+        secure_database_artifacts(&database_path)?;
 
         Ok(Self { pool })
     }
@@ -310,6 +491,165 @@ impl SqliteStorage {
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
+
+    /// Persist a v0.1 memory and its request receipt atomically.
+    ///
+    /// The v0.1 binding is:
+    ///   request_id + work_item_id + session_id + payload_digest
+    ///
+    /// work_item_id and session_id are the complete scope available to this
+    /// v0.1 request path. This is not the v0.2 canonical scope_key algorithm.
+    ///
+    /// payload_digest must be exactly 64 lowercase hexadecimal characters.
+    /// Historical receipts without canonical digest bytes are never replayed.
+    ///
+    /// BEGIN IMMEDIATE serializes competing writers before the receipt lookup.
+    /// Consequently a concurrent identical request observes the committed
+    /// original receipt instead of attempting a second memory insertion.
+    pub async fn store_idempotent(
+        &self,
+        entry: MemoryEntry,
+        request_id: &str,
+        payload_digest: &str,
+    ) -> AdapterResult<Uuid> {
+        entry.validate()?;
+
+        let work_item_id = entry.work_item_id.as_deref().ok_or_else(|| {
+            AdapterError::Validation("idempotent store requires work_item_id".into())
+        })?;
+
+        if request_id.trim().is_empty() {
+            return Err(AdapterError::Validation("request_id is required".into()));
+        }
+
+        if !is_canonical_sha256_digest(payload_digest) {
+            return Err(AdapterError::Validation(
+                "payload_digest must be exactly 64 lowercase hexadecimal characters".into(),
+            ));
+        }
+
+        let mut connection = self.pool.acquire().await.map_err(storage_error)?;
+
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+        let operation = async {
+            let prior = sqlx::query(
+                "SELECT work_item_id, session_id, payload_digest, memory_id
+                 FROM memory_idempotency
+                 WHERE request_id = ?",
+            )
+            .bind(request_id)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            if let Some(row) = prior {
+                let prior_work_item_id: String =
+                    row.try_get("work_item_id").map_err(storage_error)?;
+                let prior_session_id: String = row.try_get("session_id").map_err(storage_error)?;
+                let prior_digest: String = row.try_get("payload_digest").map_err(storage_error)?;
+
+                // Fail closed for historical receipts without canonical digest
+                // bytes, even if their other binding fields appear identical.
+                if !is_canonical_sha256_digest(&prior_digest)
+                    || prior_work_item_id != work_item_id
+                    || prior_session_id != entry.session_id
+                    || prior_digest != payload_digest
+                {
+                    return Err(AdapterError::Validation("IDEMPOTENCY_CONFLICT".into()));
+                }
+
+                let memory_id: String = row.try_get("memory_id").map_err(storage_error)?;
+
+                let original_id = Uuid::parse_str(&memory_id).map_err(|error| {
+                    AdapterError::Storage(format!("invalid receipt UUID: {error}"))
+                })?;
+
+                return Ok(original_id);
+            }
+
+            // content_hash is deliberately not used for write uniqueness.
+            // Different request IDs represent independent logical writes.
+            let embedding_json = entry
+                .embedding
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+
+            let metadata_json = serde_json::to_string(&entry.metadata)?;
+
+            sqlx::query(
+                "INSERT INTO memories
+                    (id, session_id, work_item_id, content, embedding_json,
+                     metadata_json, created_at, access_count, last_accessed)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(entry.id.to_string())
+            .bind(&entry.session_id)
+            .bind(&entry.work_item_id)
+            .bind(&entry.content)
+            .bind(embedding_json)
+            .bind(metadata_json)
+            .bind(entry.created_at.to_rfc3339_opts(SecondsFormat::Nanos, true))
+            .bind(entry.access_count)
+            .bind(
+                entry
+                    .last_accessed
+                    .to_rfc3339_opts(SecondsFormat::Nanos, true),
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+
+            sqlx::query(
+                "INSERT INTO memory_idempotency
+                    (request_id, work_item_id, session_id,
+                     payload_digest, memory_id, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(request_id)
+            .bind(work_item_id)
+            .bind(&entry.session_id)
+            .bind(payload_digest)
+            .bind(entry.id.to_string())
+            .bind(created_at)
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            Ok(entry.id)
+        }
+        .await;
+
+        match operation {
+            Ok(memory_id) => {
+                if let Err(error) = sqlx::query("COMMIT").execute(&mut *connection).await {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+                    return Err(storage_error(error));
+                }
+
+                Ok(memory_id)
+            }
+            Err(error) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Validate the canonical SHA-256 wire representation required by V2-CANON-04.
+fn is_canonical_sha256_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .as_bytes()
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
 }
 
 #[async_trait::async_trait]
@@ -776,6 +1116,231 @@ mod tests {
             access_count: 0,
             last_accessed: now,
         }
+    }
+
+    fn canonical_test_digest() -> String {
+        "a".repeat(64)
+    }
+
+    async fn table_count(storage: &SqliteStorage, table: &str) -> i64 {
+        match table {
+            "memories" => sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+                .fetch_one(storage.pool())
+                .await
+                .unwrap(),
+            "memory_idempotency" => sqlx::query_scalar("SELECT COUNT(*) FROM memory_idempotency")
+                .fetch_one(storage.pool())
+                .await
+                .unwrap(),
+            _ => panic!("unexpected table"),
+        }
+    }
+
+    #[tokio::test]
+    async fn idempotent_store_replays_original_memory_id() {
+        let (storage, path) = open_test_db("receipt-replay").await;
+
+        let digest = canonical_test_digest();
+        let mut entry = test_entry("session-a", "durable memory");
+        entry.work_item_id = Some("work-a".into());
+
+        let original_id = storage
+            .store_idempotent(entry.clone(), "stable-request", &digest)
+            .await
+            .unwrap();
+
+        let replay_id = storage
+            .store_idempotent(entry, "stable-request", &digest)
+            .await
+            .unwrap();
+
+        assert_eq!(original_id, replay_id);
+        assert_eq!(table_count(&storage, "memories").await, 1);
+        assert_eq!(table_count(&storage, "memory_idempotency").await, 1);
+
+        drop(storage);
+
+        let reopened = SqliteStorage::open(&path).await.unwrap();
+        let mut replay_entry = test_entry("session-a", "durable memory");
+        replay_entry.work_item_id = Some("work-a".into());
+
+        let reopened_id = reopened
+            .store_idempotent(replay_entry, "stable-request", &digest)
+            .await
+            .unwrap();
+
+        assert_eq!(original_id, reopened_id);
+        assert_eq!(table_count(&reopened, "memories").await, 1);
+        assert_eq!(table_count(&reopened, "memory_idempotency").await, 1);
+
+        drop(reopened);
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn idempotent_store_rejects_binding_conflicts_without_writes() {
+        let (storage, path) = open_test_db("receipt-conflict").await;
+
+        let digest = canonical_test_digest();
+
+        let mut original = test_entry("session-a", "original");
+        original.work_item_id = Some("work-a".into());
+
+        let original_id = storage
+            .store_idempotent(original, "stable-request", &digest)
+            .await
+            .unwrap();
+
+        let mut conflicting = test_entry("session-a", "different");
+        conflicting.work_item_id = Some("work-a".into());
+
+        let result = storage
+            .store_idempotent(conflicting, "stable-request", &"b".repeat(64))
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(AdapterError::Validation(message))
+                if message == "IDEMPOTENCY_CONFLICT"
+        ));
+
+        let mut different_scope = test_entry("session-b", "original");
+        different_scope.work_item_id = Some("work-a".into());
+
+        let scope_result = storage
+            .store_idempotent(different_scope, "stable-request", &digest)
+            .await;
+
+        assert!(matches!(
+            scope_result,
+            Err(AdapterError::Validation(message))
+                if message == "IDEMPOTENCY_CONFLICT"
+        ));
+
+        assert_eq!(table_count(&storage, "memories").await, 1);
+        assert_eq!(table_count(&storage, "memory_idempotency").await, 1);
+
+        let original_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE id = ?")
+            .bind(original_id.to_string())
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+
+        assert_eq!(original_exists, 1);
+
+        drop(storage);
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn receipt_insert_failure_rolls_back_memory_insert() {
+        let (storage, path) = open_test_db("receipt-atomicity").await;
+
+        sqlx::query(
+            "CREATE TRIGGER reject_receipt_insert
+             BEFORE INSERT ON memory_idempotency
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected receipt failure');
+             END",
+        )
+        .execute(storage.pool())
+        .await
+        .unwrap();
+
+        let mut entry = test_entry("session-a", "atomicity probe");
+        entry.work_item_id = Some("work-a".into());
+
+        let result = storage
+            .store_idempotent(entry, "atomic-request", &canonical_test_digest())
+            .await;
+
+        assert!(result.is_err());
+
+        assert_eq!(table_count(&storage, "memories").await, 0);
+        assert_eq!(table_count(&storage, "memory_idempotency").await, 0);
+
+        drop(storage);
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn historical_noncanonical_digest_fails_closed() {
+        let (storage, path) = open_test_db("receipt-legacy-digest").await;
+
+        let mut entry = test_entry("session-a", "legacy receipt");
+        entry.work_item_id = Some("work-a".into());
+
+        let digest = canonical_test_digest();
+
+        let original_id = storage
+            .store_idempotent(entry.clone(), "legacy-request", &digest)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "UPDATE memory_idempotency
+             SET payload_digest = ?
+             WHERE request_id = ?",
+        )
+        .bind("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .bind("legacy-request")
+        .execute(storage.pool())
+        .await
+        .unwrap();
+
+        let result = storage
+            .store_idempotent(entry, "legacy-request", &digest)
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(AdapterError::Validation(message))
+                if message == "IDEMPOTENCY_CONFLICT"
+        ));
+
+        assert_eq!(table_count(&storage, "memories").await, 1);
+        assert_eq!(table_count(&storage, "memory_idempotency").await, 1);
+
+        let persisted_id: String = sqlx::query_scalar(
+            "SELECT memory_id FROM memory_idempotency
+             WHERE request_id = ?",
+        )
+        .bind("legacy-request")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(Uuid::parse_str(&persisted_id).unwrap(), original_id);
+
+        drop(storage);
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn noncanonical_new_digest_is_rejected() {
+        let (storage, path) = open_test_db("receipt-invalid-digest").await;
+
+        let mut entry = test_entry("session-a", "invalid digest");
+        entry.work_item_id = Some("work-a".into());
+
+        for invalid in [
+            "",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "aaaaaaaa",
+        ] {
+            let result = storage
+                .store_idempotent(entry.clone(), "invalid-digest-request", invalid)
+                .await;
+
+            assert!(result.is_err(), "digest must be rejected: {invalid}");
+        }
+
+        assert_eq!(table_count(&storage, "memories").await, 0);
+        assert_eq!(table_count(&storage, "memory_idempotency").await, 0);
+
+        drop(storage);
+        remove_db_files(&path);
     }
 
     async fn open_test_db(name: &str) -> (SqliteStorage, std::path::PathBuf) {

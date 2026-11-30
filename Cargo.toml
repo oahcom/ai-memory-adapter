@@ -16,12 +16,16 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }
-sha2 = "0.10.9"
+sha2 = { version = "=0.10.9", default-features = false, features = ["std"] }
 hex = "0.4.3"
 hmac = "0.12"
 
+
 faiss = { version = "0.12", optional = true }
 qdrant-client = { version = "1.12", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tokio-test = "0.4"

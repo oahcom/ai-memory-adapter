@@ -157,7 +157,7 @@ Every request MUST use the following envelope:
   "request_id": "req-20261130-context-source-0001",
   "payload": {
     "scope": {
-      "work_item_id": "AID-2026-999",
+      "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
       "repository": "oahcom/ai-memory-adapter"
     },
     "filter": {

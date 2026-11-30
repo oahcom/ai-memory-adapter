@@ -14,7 +14,7 @@ Status: ACTIVE — Operational procedure for implemented capabilities; unimpleme
 - MERGE_GATED 阶段的人工合并门禁。
 - 失败处理、升级和 Owner 权限边界。
 
-本手册以 `main` 基线 `a39e476` 为事实基准，适用范围为该基线已经实现的代码、测试、脚本和文档。
+本手册以远端 `origin/main` 当前权威 HEAD 为代码事实基准，适用范围为该基线已经实现的代码、测试、脚本和文档。具体提交以执行时读取的 `origin/main` 为准，不将历史快照 SHA 视为永久基线。本手册涉及的 main 分支保护状态，以 `.github/protection-baseline.json` 和 GitHub 实际保护配置为准，并由 `tools/protection_guard.py` 校验。
 
 本手册不授予任何角色超出现有代码能力的权限，也不将人工流程描述为已经实现的自动化。
 
@@ -48,7 +48,7 @@ Status: ACTIVE — Operational procedure for implemented capabilities; unimpleme
 | L3 独立审查自动化接线 | NOT IMPLEMENTED | 当前依靠独立人工会话 |
 | OUTCOME_UNKNOWN 对账 CLI | NOT IMPLEMENTED | 无已落地实现 |
 | 收敛数据自动采集 | NOT IMPLEMENTED | 无已落地实现 |
-| MA main 分支服务端保护门禁 | NOT IMPLEMENTED | 当前 GitHub 保护配置未启用 |
+| MA main 分支服务端保护 | PARTIALLY IMPLEMENTED | 已配置 required status check `test`、管理员强制约束及禁止删除/强推的 active ruleset；Strict 检查与 PR 审查要求尚未配置；保护漂移检测尚未接入 CI |
 | 跨仓契约测试 | NOT IMPLEMENTED | 无已落地实现 |
 | 真实 GitHub 事件摄取 | NOT IMPLEMENTED | 无已落地实现 |
 | MCP 事件摄取接线 | NOT IMPLEMENTED | 无已落地实现 |
@@ -207,7 +207,7 @@ L3 独立审查的自动化接线为 **NOT IMPLEMENTED**。独立性目前通过
 - 在 `AUTONOMOUS_PUBLICATION = DISABLED` 时宣称自动发布已启用。
 - 将 MERGE_GATED 直接解释为 MERGED。
 - 在 HEAD 漂移后沿用先前的审查或 CI 结果。
-- 因服务端保护未启用而跳过本地人工门禁。
+- 因服务端保护已经启用而跳过本地人工门禁；服务端 required status check 不能替代本手册规定的人工证据核验、独立审查和合并前检查。
 
 **证据形式**
 
@@ -233,7 +233,7 @@ Owner 是升级事项的最终责任边界，不是日常实现、审查或合�
 - 决定是否终止当前工作项。
 - 授权创建独立的新工作项。
 - 要求补充证据或重新进行独立审查。
-- 对服务端保护缺失提出治理修复要求。
+- 对现有分支保护的不足、保护漂移、Strict 检查缺失、PR 审查要求缺失以及保护漂移检测尚未接入 CI 等治理差距提出治理修复要求。
 
 **禁止动作**
 
@@ -1324,28 +1324,68 @@ Owner 不得将缺少证据的工作项直接标记为完成。
 
 ### 5.4 不得绕过分支保护
 
-当前 main 的事实配置：
+当前 MA `main` 的服务端保护已经部分启用。判断保护是否生效，必须分别读取 branch protection、ruleset 和 `.github/protection-baseline.json`，不得仅凭 `protected=true` 作出结论。
 
-- `protected=true`
-- `protection.enabled=false`
-- `required_status_checks.contexts=[]`
-- 无 PR 审查要求。
-- 无 `enforce_admins`。
+当前权威保护配置：
 
-这表示 GitHub 当前没有任何服务端强制门禁。
+```text
+repository=oahcom/ai-memory-adapter
+branch=main
 
-因此：
+contexts=[test]
+checks=[test/15368]
 
-**流程上的人工检查必须执行，但不得声称 GitHub 已经强制执行这些检查。**
+strict=false
+enforce_admins=true
 
-禁止：
+allow_force_pushes=false
+allow_deletions=false
 
-- 将当前配置描述为有效分支保护。
-- 因没有服务端检查而跳过人工门禁。
-- 将未配置的 required status checks 当作已存在。
-- 使用管理权限绕过应有的治理要求。
+ruleset_id=27830208
+ruleset_enforcement=active
+ruleset_bypass_actors=[]
+ruleset_rules=[deletion, non_fast_forward]
+```
 
-MA 分支保护为 **NOT IMPLEMENTED（当前关闭）**。
+上述配置的含义：
+
+**已经由服务端实施的约束：**
+
+- Required status check：`test`，对应 GitHub App ID `15368`。
+- 管理员强制约束：`enforce_admins=true`。
+- 禁止强推：`allow_force_pushes=false`。
+- 禁止删除受保护分支：`allow_deletions=false`。
+- Ruleset `27830208` 处于 `active` 状态。
+- Ruleset 的 bypass actors 为空数组 `[]`。
+- Ruleset 明确包含 `deletion` 和 `non_fast_forward` 两条规则。
+
+**尚未由当前配置提供的约束：**
+
+- `strict=false`：required status check 不要求分支在合并前与目标分支保持最新。不得将其描述为 Strict 检查已经启用。
+- 没有 PR 审查要求：当前 ruleset 不包含 PR review 要求，也没有已配置的 PR 审查强制规则。
+- 没有独立审查自动化接线的证据。
+- `tools/protection_guard.py` 尚未接入 `.github/workflows/ci.yml` 的 `test` job，保护漂移检测仍需人工执行。
+
+因此，MA 当前状态是：
+
+**服务端保护已经部分实施，但不是完整的合并治理门禁。**
+
+以下纪律必须始终执行：
+
+1. 不得因 required status check `test` 已经存在而跳过本地人工门禁。
+2. 不得因管理员受到保护规则约束而降低人工证据核验要求。
+3. 不得使用管理员权限绕过应有的治理要求。
+4. 不得将 `strict=false` 描述为 Strict 检查已启用。
+5. 不得将当前配置描述为已经强制要求 PR 审查。
+6. 不得将 active ruleset 描述为包含当前实际上不存在的规则。
+7. 不得因为保护配置存在而省略保护漂移检查。
+8. 不得将本地人工检查等同于 GitHub 服务端强制检查。
+9. 不得在保护配置发生未知漂移时，未经调查就认定保护仍然有效。
+10. 所有合并仍必须遵守本手册规定的人工检查、证据核验、独立审查和 Owner 裁定要求。
+
+本手册描述的状态由 `tools/protection_guard.py` 校验，文档与基线不一致时以基线为准。
+
+保护配置发生变化时，必须先读取实际配置，再更新基线或手册。不得为了让检查通过而直接修改基线掩盖未经批准的保护放宽。
 
 ### 5.5 不得混淆授权与执行
 
@@ -1653,16 +1693,26 @@ Owner 的治理权限不等于技术门禁豁免权。
 
 适用条件：
 
-- 分支保护缺失。
+- 分支保护配置与批准的保护基线不一致。
+- required status checks 被删除、放宽或无法验证。
+- Strict 检查、PR 审查要求等治理要求缺失，而项目已经明确要求这些约束。
 - 角色独立性无法验证。
 - 发布权限不明确。
+- 保护漂移检测未按规定执行。
 - 跨仓契约无法证明。
+
+注意：
+
+MA 当前已经具备部分服务端分支保护。不得将当前状态笼统归类为分支保护缺失。`strict=false` 和无 PR 审查要求属于已经确认的治理差距；是否构成阻断性治理缺陷，应依据当前批准的治理要求判断。
 
 处理：
 
 - 创建独立治理工作项。
 - 不得将治理缺陷隐藏在普通实现修复中。
-- 在治理要求得到满足前，禁止依赖该能力放行。
+- 不得把已存在的 required status check、ruleset 或管理员约束误报为未实现。
+- 不得把尚未配置的 Strict 检查或 PR 审查要求误报为已经实现。
+- 在治理要求得到满足前，禁止依赖未具备的能力放行。
+- 对保护配置的实际漂移，必须先调查并恢复批准状态，再考虑继续合并。
 
 **类型 D：证据缺陷**
 
@@ -1724,15 +1774,18 @@ MA 当前使用：
 
 | 维度 | AIMB | MA 当前状态 |
 |---|---|---|
-| 合并前 required status checks | 已采用 | NOT IMPLEMENTED |
-| Strict 检查 | 已采用 | NOT IMPLEMENTED |
+| 合并前 required status checks | 已采用 | 已启用，`test`，GitHub App ID `15368` |
+| Strict 检查 | 已采用 | NOT IMPLEMENTED，当前 `strict=false` |
 | Session-evidence 门禁 | 已采用 | 本地证据流程，不等同于服务端门禁 |
 | AID 绑定 | session-evidence 门禁使用 AID | 工作项通过 DAG 和本地证据关联 |
 | 证据验证 | 通过 AIMB 侧门禁 | SHA-256、相对路径、常规文件 |
-| 门禁执行位置 | GitHub 服务端门禁 | MA 本地执行 |
+| 门禁执行位置 | GitHub 服务端门禁 | `test` 由 GitHub 服务端强制；其余人工门禁在本地执行 |
 | 收敛结果 | 由各自契约决定 | PASS / VIOLATION / INCOMPLETE |
-| PR 审查要求 | 由 AIMB 侧配置执行 | 当前 MA 未配置 |
-| 管理员强制要求 | 以 AIMB 实际配置为准 | `enforce_admins` 未启用 |
+| PR 审查要求 | 由 AIMB 侧配置执行 | NOT IMPLEMENTED，当前无服务端 PR 审查强制要求 |
+| 管理员强制要求 | 以 AIMB 实际配置为准 | 已启用，`enforce_admins=true` |
+| 强推与删除保护 | 以 AIMB 实际配置为准 | 已启用，`allow_force_pushes=false`、`allow_deletions=false` |
+| Ruleset | 以 AIMB 实际配置为准 | ID `27830208`，`active`，bypass actors 为空 |
+| 保护漂移检测 | 以各自实现为准 | `tools/protection_guard.py` 已实现，但尚未接入 CI，需人工执行 |
 | 跨仓契约测试 | 不据此推断已具备 | NOT IMPLEMENTED |
 | GitHub 事件摄取 | 不据此推断已具备 | NOT IMPLEMENTED |
 | MCP 接线 | 不据此推断已具备 | NOT IMPLEMENTED |
@@ -1740,26 +1793,51 @@ MA 当前使用：
 
 ### 8.3 MA 当前分支保护事实
 
-MA main 当前读取结果：
+MA `main` 当前读取结果：
 
 ```text
 protected=true
-protection.enabled=false
-required_status_checks.contexts=[]
-enforce_admins=false
+
+contexts=[test]
+checks=[{context:test, app_id:15368}]
+
+strict=false
+enforce_admins=true
+
+allow_force_pushes=false
+allow_deletions=false
+
+ruleset_id=27830208
+ruleset_enforcement=active
+ruleset_bypass_actors=[]
+ruleset_rules=[deletion, non_fast_forward]
 ```
 
-此外：
+当前配置的准确解释：
 
-- 无 PR 审查要求。
-- 无已配置的 required status checks。
-- 无服务端强制门禁。
+- `test` 是已经配置的 required status check。
+- `app_id=15368` 是该 check 对应的 GitHub App ID。
+- `enforce_admins=true` 表示保护约束也适用于管理员。
+- `allow_force_pushes=false` 表示不允许强推。
+- `allow_deletions=false` 表示不允许删除受保护分支。
+- ruleset `27830208` 已启用，且没有配置 bypass actors。
+- `strict=false` 表示不要求分支在合并前与目标分支保持最新。
+- 当前没有 PR 审查要求。
+- 保护漂移检测器已经实现，但尚未接入 CI 自动执行。
 
-`protected=true` 不能单独解释为服务端保护规则已经生效。
+因此：
 
-### 8.4 MA 本地替代检查
+MA 当前不是没有服务端保护，而是已经启用部分服务端保护，但 Strict 检查、PR 审查要求和自动漂移检测仍存在明确差距。
 
-在 MA 服务端门禁尚未启用时，每次合并前必须执行以下替代检查。
+`protected=true` 不能单独解释为全部治理约束已经生效。必须结合实际 contexts、checks、strict、管理员设置和 ruleset 规则综合判断。
+
+本手册描述的状态由 `tools/protection_guard.py` 校验，文档与基线不一致时以基线为准。
+
+### 8.4 MA 服务端保护与本地替代检查
+
+MA 已启用 required status check、管理员强制约束以及禁止删除和强推的 ruleset，但当前仍未启用 Strict 检查和 PR 审查要求，且保护漂移检测尚未接入 CI。
+
+因此，每次合并前仍必须执行以下本地人工检查。服务端保护是必要约束，不是本手册人工门禁的替代品。
 
 **检查一：DAG**
 
@@ -1855,30 +1933,139 @@ cargo run --bin convergence-gate -- evidence.json
 
 **检查十二：分支保护**
 
-必须读取 GitHub 上 main 的实际保护配置。
+必须读取 GitHub 上 `main` 的实际保护配置，并与 `.github/protection-baseline.json` 对照。
 
-当前配置结果意味着：
+当前基准配置结果：
 
-<escape>required_status_checks.contexts = []</escape>
+```text
+contexts=[test]
+checks=[test/15368]
+strict=false
+enforce_admins=true
+allow_force_pushes=false
+allow_deletions=false
+ruleset_id=27830208
+ruleset_enforcement=active
+ruleset_bypass_actors=[]
+```
 
-不得声称 MA 已经具备服务端强制合并门禁。
+必须确认：
+
+- Required status check `test` 存在且对应 GitHub App ID `15368`。
+- `enforce_admins=true`。
+- 不允许强推和删除。
+- Ruleset `27830208` 为 active，且 bypass actors 为空。
+- `strict=false` 仍然是当前明确事实，不得声称 Strict 检查已经启用。
+- 当前没有 PR 审查要求，不得声称 PR 审查由服务端强制执行。
+
+不得声称 MA 已经具备完整的服务端强制合并治理门禁。
+
+即使上述配置全部匹配，也必须继续执行本地人工门禁。
 
 ### 8.5 必须保留的治理差距
 
 以下事项必须保持为显式未实现状态，不得在运行记录中模糊处理：
 
-1. MA 分支保护启用：NOT IMPLEMENTED。
-2. 唤醒脉冲 Dispatcher：NOT IMPLEMENTED。
-3. L3 独立审查自动化接线：NOT IMPLEMENTED。
-4. OUTCOME_UNKNOWN 对账 CLI：NOT IMPLEMENTED。
-5. 收敛数据采集：NOT IMPLEMENTED。
-6. 跨仓契约测试：NOT IMPLEMENTED。
-7. 真实 GitHub 事件摄取：NOT IMPLEMENTED。
-8. MCP 事件接线：NOT IMPLEMENTED。
-9. 真实 push / PR / merge：NOT IMPLEMENTED。
-10. MERGED 状态转移：NOT IMPLEMENTED。
+1. Strict 分支保护：NOT IMPLEMENTED（当前 `strict=false`）。
+2. 服务端 PR 审查强制要求：NOT IMPLEMENTED。
+3. 保护漂移检测接入 CI：NOT IMPLEMENTED（当前仅支持人工执行）。
+4. 唤醒脉冲 Dispatcher：NOT IMPLEMENTED。
+5. L3 独立审查自动化接线：NOT IMPLEMENTED。
+6. OUTCOME_UNKNOWN 对账 CLI：NOT IMPLEMENTED。
+7. 收敛数据采集：NOT IMPLEMENTED。
+8. 跨仓契约测试：NOT IMPLEMENTED。
+9. 真实 GitHub 事件摄取：NOT IMPLEMENTED。
+10. MCP 事件接线：NOT IMPLEMENTED。
+11. 自动 push / PR / merge：NOT IMPLEMENTED。
+12. MERGED 状态转移：NOT IMPLEMENTED。
 
-不得将 AIMB 已有能力自动推定为 MA 已经具备。
+以下能力已经存在，不得再作为未实现事项记录：
+
+- Required status check `test`。
+- `enforce_admins=true`。
+- 禁止强推。
+- 禁止删除受保护分支。
+- Active ruleset `27830208`。
+
+不得将 AIMB 已有能力自动推定为 MA 已经具备，也不得将 MA 已有的部分保护能力错误记录为完全缺失。
+
+### 8.6 保护漂移检测口径
+
+MA 使用 `tools/protection_guard.py` 对 GitHub `main` 的实际保护配置进行只读核验。
+
+该工具读取：
+
+- `/branches/main/protection`
+- `/rulesets`
+- `/rulesets/27830208`
+
+Ruleset 的具体 rules 数组以对应 ruleset detail API 返回结果为权威来源。
+
+工具的 fingerprint 至少包含：
+
+- `repository`
+- `branch`
+- `contexts`
+- `checks`，包括 GitHub App ID
+- `strict`
+- `enforce_admins`
+- `rulesets`，包括 id、name、target、enforcement、bypass actors 和 rules
+
+基线文件：
+
+```text
+.github/protection-baseline.json
+```
+
+执行方式：
+
+```powershell
+python tools/protection_guard.py
+```
+
+自检方式：
+
+```powershell
+python tools/protection_guard.py --self-test
+```
+
+不得使用 `--init-baseline` 覆盖已有基线。该选项在基线已经存在时应拒绝覆盖。
+
+#### 退出码
+
+| 退出码 | 含义 | 处理 |
+|---|---|---|
+| 0 | 配置与基线一致，或者配置更严格（TIGHTENED，仅 WARNING） | 可以继续其他门禁，但仍须完成人工检查 |
+| 2 | 配置放宽（LOOSENED） | 阻断合并，调查并恢复批准配置 |
+| 3 | 未知漂移（UNKNOWN DRIFT） | 阻断合并，人工调查差异 |
+| 1 | 运行错误，包括缺少基线、认证信息或 API 失败 | 检查环境和认证后重新执行，不得视为 PASS |
+
+#### 当前自动化边界
+
+`tools/protection_guard.py` 已经实现，但目前 `.github/workflows/ci.yml` 的 `test` job 尚未调用该工具。
+
+当前 CI `test` job 执行的检查包括：
+
+- Scheduler 回归测试。
+- Cargo build。
+- Cargo test。
+- Cargo clippy。
+- Cargo fmt。
+- 两个 ignored SQLite rollback 测试。
+
+保护漂移检测不属于当前 CI 自动检查的一部分。
+
+因此：
+
+1. 每次合并前必须人工执行保护漂移检查。
+2. 必须记录执行时间、执行结果和退出码。
+3. 退出码非 0 时不得将检查记录为 PASS。
+4. 不得将 CI `test` 成功推定为保护漂移检查也成功。
+5. 不得将 `tools/protection_guard.py` 已存在推定为该工具已经自动接入 CI。
+6. 未经批准不得修改保护基线。
+7. 保护规则确需调整时，必须先完成治理裁定，再更新实际配置、基线和本手册。
+
+本手册描述的状态由 `tools/protection_guard.py` 校验，文档与基线不一致时以基线为准。
 
 ---
 
