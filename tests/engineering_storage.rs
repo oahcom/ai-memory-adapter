@@ -179,10 +179,17 @@ async fn typed_schema_migration_rolls_back_on_failure() {
             .unwrap();
     }
 
-    let _guard = ai_memory_adapter::test_support_api::set_typed_schema_migration_hook(|stage| {
-        assert_eq!(stage, "after_typed_schema_created");
-        Err("INJECT_TYPED_SCHEMA_FAILURE".into())
-    });
+    // The hook is process-global; constrain the injected failure to this
+    // current-thread test runtime so parallel tests cannot consume it.
+    let owner_thread = std::thread::current().id();
+    let _guard =
+        ai_memory_adapter::test_support_api::set_typed_schema_migration_hook(move |stage| {
+            if std::thread::current().id() != owner_thread {
+                return Ok(());
+            }
+            assert_eq!(stage, "after_typed_schema_created");
+            Err("INJECT_TYPED_SCHEMA_FAILURE".into())
+        });
 
     let error = match SqliteStorage::open(&path).await {
         Ok(_) => panic!("typed migration should fail after injected hook"),

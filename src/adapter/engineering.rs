@@ -22,6 +22,17 @@ pub struct TypedRecordInput {
 pub const TYPED_SCHEMA_VERSION: &str = "0.2";
 pub const FINGERPRINT_VERSION: &str = "v1";
 
+/// Deterministic OpenFinding business key. The tuple order is part of v1.
+pub fn open_finding_idempotency_key(
+    work_item_id: &str,
+    repository: &str,
+    first_seen_sha: &str,
+    fingerprint: &str,
+) -> AdapterResult<String> {
+    let canonical = serde_json::to_vec(&(work_item_id, repository, first_seen_sha, fingerprint))?;
+    Ok(format!("of:v1:{}", sha256_hex(&canonical)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordType {
@@ -360,6 +371,17 @@ impl TypedRecord {
                         "finding requires id, summary, fingerprint and evidence".into(),
                     ));
                 }
+                let expected_key = open_finding_idempotency_key(
+                    &self.work_item_id,
+                    &v.repository,
+                    &v.first_seen_sha,
+                    &v.fingerprint,
+                )?;
+                if self.idempotency_key != expected_key {
+                    return Err(AdapterError::Validation(
+                        "OpenFinding idempotency_key does not match canonical business key".into(),
+                    ));
+                }
                 if v.status == FindingStatus::Closed && v.closure.is_none() {
                     return Err(AdapterError::Validation(
                         "closed finding requires closure".into(),
@@ -484,6 +506,11 @@ impl TrustedActor {
 
     pub fn role(&self) -> Role {
         self.role
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn test_only_for_role(role: Role) -> Self {
+        Self { role }
     }
 }
 

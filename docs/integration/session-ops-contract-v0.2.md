@@ -209,6 +209,103 @@ validation requirements.
 Records are append-only except for explicitly defined monotonic
 state transitions.
 
+Records are append-only except for explicitly defined monotonic
+state transitions.
+
+### 5.1 `store_typed` request and response
+
+Request envelope: `contract_version="0.2"`, `request_id` (required UUID
+string, 1..128 UTF-8 bytes), `operation="store_typed"`, and `payload`.
+Payload fields: `work_item_id` (required string, 1..128 bytes),
+`idempotency_key` (required string, 1..256 bytes), `content` (required
+`RecordContent` tagged object), `created_at` (required RFC3339 timestamp),
+`visibility` (required enum), `exact_anchor` (required `ExactAnchor`), and
+`evidence_refs` (required array of at most 100 non-empty strings, each at most
+2,048 bytes). `created_by_role` is assigned from the trusted process role;
+`role` and `created_by_role` in the request payload are forbidden.
+The serialized typed record MUST fit the 65,536-byte request/response frame.
+The v0.2 typed payload object is additionally capped at 60,000 bytes.
+
+Success response: `contract_version`, `request_id`, `ok=true`, and
+`result={record: TypedRecord, deduplicated: boolean}`. A replay with the same
+business key and canonical payload returns the original record with
+`deduplicated=true`; a different canonical payload returns
+`IDEMPOTENCY_CONFLICT`.
+
+### 5.2 `retrieve_typed` request and response
+
+Request payload: `work_item_id` (required, 1..128 bytes), `record_id`
+(optional, 1..128 bytes), `record_type` (optional enum), `limit` (optional
+integer, default 50, range 1..500), and `include_superseded` (optional
+boolean, default false). JSON `role` is forbidden. The trusted process role
+is applied by storage before record content is materialized.
+
+Success response: `result={records: TypedRecord[], records_included: integer}`.
+With `include_superseded=false`, only `state=active` records are returned.
+With `include_superseded=true`, active, superseded, closed, and invalidated
+records are returned as historical evidence, subject to the same WorkItem and
+visibility filters. `record_id` narrows to one record; if supplied together
+with `record_type`, both filters apply.
+
+### 5.3 `compile_view` request and response
+
+Request payload: `work_item_id` (required, 1..128 bytes), `limit` (optional
+integer, default 100, range 1..500), `max_chars` (optional integer, default
+8,000, range 1..100,000), `include_superseded` (optional boolean, default
+false), and `current_anchor` (optional `ExactAnchor`). JSON `role` is forbidden.
+The role is obtained only from `MA_SESSION_ROLE` in the process environment.
+
+Success response: `result={role_view, text, records_included, entries_omitted,
+chars_used}`. `role_view` is the trusted role enum. The output is deterministic
+for identical authorized inputs and persisted records.
+
+### 5.4 Priority derivation and stable ordering
+
+Priority is derived; there is no writable priority field. Lower numbers sort
+first. Within equal priority, order by `created_at` ascending, then `record_id`
+ascending.
+
+| Priority | Record condition |
+|---:|---|
+| 0 | Active Critical Invariant |
+| 1 | Active Blocking Invariant |
+| 2 | OpenFinding with status `open` |
+| 3 | Ruling |
+| 4 | Attempt |
+| 5 | AntiPattern |
+| 6 | Advisory or non-active Invariant |
+
+Active Critical/Blocking Invariants and OpenFindings are mandatory records.
+Other eligible records are optional. Mandatory records are budgeted first; if
+they cannot all fit, compilation fails with `BUDGET_INSUFFICIENT`. Optional
+records that do not fit are omitted whole, in deterministic priority order.
+`entries_omitted` counts only eligible optional records omitted for budget;
+records excluded by visibility, WorkItem scope, state, or anchor policy do not
+contribute to that count. Character accounting uses Unicode scalar values.
+
+### 5.5 OpenFinding canonical idempotency key
+
+The key is `of:v1:` followed by lowercase hexadecimal SHA-256 of the UTF-8
+JSON serialization of the four-element tuple
+`(work_item_id, repository, first_seen_sha, fingerprint)` in that exact order.
+The implementation MUST validate the supplied key against this derivation
+before persistence. `first_seen_sha` is immutable across duplicate reports.
+The existing unique constraint on `(work_item_id, record_type, idempotency_key)`
+is the concurrency serialization point; concurrent identical writes converge
+to one stored row. Same key with a different canonical payload is a conflict.
+
+### 5.6 Role source and trust boundary
+
+`MA_SESSION_ROLE` accepts exactly `owner`, `implementer`, or
+`independent_reviewer`. Missing or unknown values fail closed with
+`AUTHORIZATION_DENIED`. The JSON request MUST NOT set or override the role.
+The environment variable is trusted only as process-launch configuration:
+if the same OS user can modify the environment and launch the process, this
+mechanism does not authenticate that user or defend against that user changing
+the role. Deployments requiring mutually distrustful same-host principals MUST
+use separate OS identities and enforced filesystem/process permissions or an
+equivalent broker boundary.
+
 A correction MUST create a new record linked to the prior record.
 A correction MUST NOT silently rewrite historical evidence.
 
@@ -687,8 +784,14 @@ A typed record MUST NOT become public merely because a caller
 requests a different role view.
 
 The authorization principal MUST be established by a trusted
-process boundary. A JSON role field, request_id, session_id, or
-WorkItem ID is not an authentication credential.
+process boundary. For the stdio implementation, `MA_SESSION_ROLE` is
+read from the process environment and accepts only `owner`, `implementer`, or
+`independent_reviewer`; JSON role fields are never authoritative.
+This environment-variable mechanism is only as trustworthy as the
+process launcher: if the same OS user can change the environment and
+launch the process, the boundary does not protect against that user.
+A JSON role field, request_id, session_id, or WorkItem ID is not an
+authentication credential.
 
 A deployment that gives Implementer and Reviewer processes the
 same unrestricted SQLite file access MUST NOT claim isolation
@@ -908,19 +1011,28 @@ Existing v0.1 error codes retain their meanings.
 
 The following v0.2 error codes are added:
 
-| Code | Meaning | Retryable |
-|---|---|---|
-| INVALID_TYPED_RECORD | Typed record validation failed | No |
-| INVALID_ANCHOR | ExactAnchor is malformed or incomplete | No |
-| INVARIANT_VIOLATION | An applicable invariant was violated | No |
-| AUTHORIZATION_DENIED | Principal lacks required capability | No |
-| VISIBILITY_VIOLATION | Requested data is outside the principal's visibility | No |
-| IDEMPOTENCY_CONFLICT | Business key already exists with different content | No |
-| FINDING_CLOSE_DENIED | Caller is not independent of the discovering role | No |
-| FINDING_CLOSE_INVALID | Closure lacks required verification evidence | No |
-| BUDGET_INSUFFICIENT | Mandatory records cannot fit the requested budget | No |
-| ANCHOR_MISMATCH | A caller attempted to treat historical evidence as current | No |
-| UNSUPPORTED_RECORD_TYPE | Typed record type is unknown | No |
+| Code | Meaning | HTTP-like status | Retryable |
+|---|---|---:|---|
+| INVALID_REQUEST | Malformed envelope or operation fields | 400 | No |
+| INVALID_TYPED_RECORD | Typed record validation failed | 422 | No |
+| INVALID_ANCHOR | ExactAnchor is malformed or incomplete | 422 | No |
+| INVARIANT_VIOLATION | An applicable invariant was violated | 409 | No |
+| AUTHORIZATION_DENIED | Principal lacks required capability | 403 | No |
+| VISIBILITY_VIOLATION | Requested data is outside the principal's visibility | 403 | No |
+| SCOPE_VIOLATION | Record is outside the requested WorkItem scope | 403 | No |
+| IDEMPOTENCY_CONFLICT | Business key already exists with different content | 409 | No |
+| FINDING_CLOSE_DENIED | Caller is not independent of the discovering role | 403 | No |
+| FINDING_CLOSE_INVALID | Closure lacks required verification evidence | 409 | No |
+| BUDGET_INSUFFICIENT | Mandatory records cannot fit the requested budget | 422 | No |
+| ANCHOR_MISMATCH | A caller attempted to treat historical evidence as current | 409 | No |
+| UNSUPPORTED_RECORD_TYPE | Typed record type is unknown | 422 | No |
+| UNSUPPORTED_VERSION | Protocol version is unsupported | 400 | No |
+| INVALID_OPERATION | Operation is unknown or disallowed for the version | 400 | No |
+| STORAGE_ERROR | Persistent storage operation failed | 500 | No by default |
+| SERIALIZATION_ERROR | Request or response serialization failed | 500 | No |
+| INTERNAL_ERROR | Unexpected internal failure | 500 | No |
+| ADAPTER_UNAVAILABLE | Adapter transport/service is unavailable | 503 | Yes |
+| ADAPTER_TIMEOUT | Adapter operation exceeded its deadline | 504 | Yes |
 
 `STORAGE_ERROR` is not automatically retryable.
 
@@ -1021,6 +1133,36 @@ The following tests are required before v0.2 can be frozen.
 52. Existing ALTER TABLE rollback tests continue to pass.
 53. Existing index rollback tests continue to pass.
 
+### 20.9 Round 3c implementation acceptance interfaces
+
+The following test function names are stable acceptance interfaces and MUST
+NOT be renamed:
+
+- `finding_preserves_first_seen_sha`
+- `finding_deduplication_uses_canonical_business_key`
+- `implementer_cannot_close_own_finding`
+- `independent_reviewer_can_close_with_verification_sha`
+- `closed_finding_cannot_be_reopened`
+- `normalization_ignores_timestamp_and_runner_id`
+- `normalization_preserves_distinct_error_causes`
+- `successful_attempt_resets_failure_streak`
+- `anti_pattern_requires_supporting_attempts`
+- `implementer_view_excludes_reviewer_private_records`
+- `reviewer_view_excludes_implementer_private_reasoning`
+- `untrusted_json_role_cannot_grant_capability`
+- `same_input_produces_byte_identical_context`
+- `mandatory_records_cause_budget_error_when_unfittable`
+- `optional_records_are_omitted_whole`
+- `entries_omitted_counts_only_budget_omissions`
+- `unicode_scalar_budget_is_correct`
+- `anchor_mismatch_is_historical_evidence`
+- `v01_store_semantics_unchanged_on_v02_binary`
+- `v01_retrieve_semantics_unchanged_on_v02_binary`
+- `v02_operation_rejected_under_v01_version`
+- `version_03_is_rejected`
+- `version_10_is_rejected`
+- `v02_response_echoes_contract_version`
+
 ## 21. Change control and bilateral activation
 
 The v0.1 contract remains preserved at:
@@ -1045,6 +1187,12 @@ Before v0.2 becomes FROZEN:
 - Both repositories MUST verify idempotency behavior.
 - Both repositories MUST record the decision in SO#2 and MA#23.
 - The authorized owners MUST explicitly approve activation.
+
+PR Risk — `MA_SESSION_ROLE` is a process-launch trust input, not
+cryptographic authentication. It does not isolate mutually distrustful
+processes running under the same OS identity; same-user environment control
+can select another role. Production isolation requires distinct OS identities,
+ACLs, or a trusted broker that controls role assignment and database access.
 
 Until those conditions are met:
 
