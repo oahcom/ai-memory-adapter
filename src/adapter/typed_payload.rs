@@ -36,7 +36,7 @@ fn exact_fields(payload: &Value, required: &[&str], optional: &[&str]) -> Valida
     Ok(())
 }
 
-fn value(payload: &Value, field: &str) -> ValidationResult<&Value> {
+fn value<'a>(payload: &'a Value, field: &str) -> ValidationResult<&'a Value> {
     object(payload)?
         .get(field)
         .ok_or_else(|| format!("payload.{field} is required"))
@@ -91,7 +91,7 @@ fn nullable_timestamp(
 ) -> ValidationResult<Option<DateTime<FixedOffset>>> {
     match value(payload, field)? {
         Value::Null => Ok(None),
-        Value::String(text) => DateTime::parse_from_rfc3339(text)
+        Value::String(text) => DateTime::parse_from_rfc3339(text.as_str())
             .map(Some)
             .map_err(|_| format!("payload.{field} must be null or an RFC3339 timestamp")),
         _ => Err(format!(
@@ -149,7 +149,9 @@ fn full_commit_sha(payload: &Value, field: &str) -> ValidationResult<()> {
 fn nullable_commit_sha(payload: &Value, field: &str) -> ValidationResult<()> {
     match value(payload, field)? {
         Value::Null => Ok(()),
-        Value::String(text) if (text.len() == 40 || text.len() == 64) && is_hex(text) => Ok(()),
+        Value::String(text) if (text.len() == 40 || text.len() == 64) && is_hex(text.as_str()) => {
+            Ok(())
+        }
         _ => Err(format!(
             "payload.{field} must be null or a full 40- or 64-character Git commit SHA"
         )),
