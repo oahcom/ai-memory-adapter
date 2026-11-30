@@ -271,9 +271,7 @@ mod tests {
     use uuid::Uuid;
 
     fn temp_db_path(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join("opencode");
-        let _ = std::fs::create_dir_all(&dir);
-        dir.join(format!("content-hash-{}-{}.sqlite3", tag, Uuid::new_v4()))
+        std::env::temp_dir().join(format!("content-hash-{}-{}.sqlite3", tag, Uuid::new_v4()))
     }
 
     fn remove_db_files(path: &std::path::Path) {

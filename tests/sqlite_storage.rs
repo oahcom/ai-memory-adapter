@@ -13,9 +13,7 @@ use std::{path::PathBuf, time::Duration};
 use uuid::Uuid;
 
 fn database_path(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join("opencode");
-    let _ = std::fs::create_dir_all(&dir);
-    dir.join(format!(
+    std::env::temp_dir().join(format!(
         "ai-memory-adapter-{label}-{}.sqlite3",
         Uuid::new_v4()
     ))
