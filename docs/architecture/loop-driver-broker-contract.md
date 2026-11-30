@@ -39,49 +39,30 @@ Loop Driver 与 Sandbox Broker 放置在 `ai-memory-adapter` 内，作为独立�
 
 ### 1.3 最小依赖面
 
-允许：
+本项目采用最小必要依赖原则。新增依赖必须有明确的功能边界、固定版本和可审计的供应链来源。
 
-- Rust 标准库。
-- `serde`、`serde_json`。
-- 已有的 `chrono`、`uuid`、`thiserror`。
-- 通过 trait port 提供的权威状态快照和发布记录能力。
-- `MemoryAdapter` 的现有公开能力作为上层上下文编译入口。
+**允许：**
 
-禁止：
+- 使用 Rust 标准库实现核心协议、状态校验、同步端口及内存测试适配器。
+- 使用仓库已经引入的 `sqlx` SQLite 支持实现持久化 Broker、事务、CAS 更新及 outbox。
+- 使用 `sha2 = { version = "=0.10.9", default-features = false, features = ["std"] }` 实现 SHA-256 摘要及域分隔摘要计算。
+- 在测试中使用仓库已经引入的测试依赖；新增测试依赖同样必须经过明确审查。
 
-- 从 `loop_driver` 或 `sandbox_broker` 反向依赖 `memory-stdio`。
-- 将 LLM、ChatGPT 会话、提示词执行器作为模块依赖。
-- 将 GitHub API client、installation token 或 GitHub 凭据引入 worker。
-- 将 `MemoryAdapter` 当成 GitHub 状态或 WorkItem 状态的权威来源。
-- 将内存端口实现伪装成持久化事务或分布式锁。
-- 引入 `std::process::Command`、网络请求或真实等待。
-- 新增 Cargo 依赖。
+**禁止：**
 
-依赖方向：
+- 不得引入与现有 `sqlx` SQLite 能力重复的 ORM、数据库驱动或第二套持久化框架。
+- 不得引入未经裁定的通用密码学框架、摘要算法替代库或自定义密码学实现。
+- 不得使用未固定版本的新增 Cargo 依赖。
+- 不得为绕过现有协议、事务或校验约束而引入额外运行时、网络客户端或隐式服务依赖。
+- 不得以新增依赖为由改变既有同步端口的公开语义或兼容性。
 
-```text
-External Event Source
-        |
-        v
-    Loop Driver
-        |
-        +------> MemoryAdapter / State Packet
-        |
-        v
- One-Hop Decision Contract
-        |
-        v
- Sandbox Broker
-        |
-        +------> WorkItemPort
-        |
-        +------> GitHubPort
-        |
-        v
- PublishDecision / PublishPlan
-```
+**供应链约束：**
 
-上述箭头表示数据与接口依赖，不表示本轮已经连接外部系统。
+- 新增直接依赖必须使用精确版本约束，不得使用宽松版本范围。
+- `sha2` 必须固定为 `=0.10.9`，关闭默认 features，仅启用 `std`。
+- `Cargo.lock` 必须纳入版本控制；依赖解析结果必须与本次变更一并审查。
+- 不得提交未审查的传递依赖升级、来源替换或特性扩张。
+- CI 必须执行 `cargo build`、`cargo test`、`cargo clippy --all-targets -- -D warnings` 和 `cargo fmt --all -- --check`。
 
 ### 1.4 与六块总体设计的接口缝
 
@@ -275,7 +256,7 @@ github:123:1795:revision-001:implementation:prompt-001
 | 迟到事件 | 必须重新校验 revision、状态、租约和 SHA | 使用过期事件中的旧状态执行发布 |
 | 已被 supersede 的事件 | 当前 fencing token 不匹配时拒绝发布 | 旧 token 恢复授权 |
 
-当前 `LoopDriver` 是进程内 `HashSet` 去重实现，不具备持久化去重和事件排序能力。
+当前 `LoopDriver` 的兼容实现仍使用进程内 `HashSet` 去重，不具备跨进程重启的持久化去重能力；生产持久化 Broker 的发布幂等性由 SQLite outbox 的唯一幂等键约束提供。
 
 当前 `parse_event` 不比较 `occurred_at` 与权威状态版本。乱序和迟到事件的授权拒绝最终必须由权威状态与 Broker fencing 完成，不能将当前内存去重能力误认为完整事件排序系统。
 
@@ -376,57 +357,41 @@ MAX_STATE_PACKET_BYTES = 32 * 1024
 DriverError::PacketTooLarge
 ```
 
-### 3.5 摘要算法
+### 3.5 State packet digest
 
-函数：
+State packet digests MUST use SHA-256 with explicit domain separation.
+
+The domain label is the exact byte sequence
+`ai-memory-adapter/state-packet/v2\0`, including the trailing NUL byte.
+The digest input is constructed by feeding the domain label to SHA-256
+first, followed by the serialized state packet bytes.
+
+The serialized digest representation MUST be
+`sha256-v2:<64 lowercase hexadecimal characters>`, with a total length
+of 74 characters.
+
+The size limit `MAX_STATE_PACKET_BYTES = 32 * 1024` is unchanged and is
+checked before hashing; it is never bypassed to compute a digest.
+
+Implementations MUST use the `sha256-v2` prefix and the exact domain
+label above. Unqualified SHA-256, SHA-256 without domain separation,
+and `sha256-v1` are not valid state packet digest representations.
+
+**FNV-1a is not a valid state packet digest.** It is removed from the
+state packet path entirely; no compatibility branch accepts it.
 
 ```rust
-deterministic_digest(bytes: &[u8]) -> String
+pub const DIGEST_PREFIX: &str = "sha256-v2";
+pub const STATE_PACKET_DOMAIN: &[u8] = b"ai-memory-adapter/state-packet/v2\0";
+
+pub fn digest_with_domain(domain: &[u8], bytes: &[u8]) -> String;
+pub fn deterministic_digest(bytes: &[u8]) -> String;
 ```
 
-以及：
-
-```rust
-StatePacket::digest() -> Result<String, DriverError>
-```
-
-当前算法为 FNV-1a 64-bit。
-
-参数：
-
-```text
-offset_basis = 0xcbf29ce484222325
-prime        = 0x100000001b3
-```
-
-计算：
-
-```text
-hash = offset_basis
-
-for each byte:
-    hash = (hash XOR byte) * prime modulo 2^64
-```
-
-输出：
-
-```text
-fnv1a64-v1:<16位小写十六进制>
-```
-
-重要安全声明：
-
-**FNV-1a 不是密码学哈希。**
-
-它只用于当前沙箱的确定性摘要和测试，不提供：
-
-- 防碰撞保证；
-- 数字签名；
-- 来源认证；
-- 防篡改证明；
-- 对抗恶意输入的完整性保障。
-
-生产实现必须采用经批准的密码学摘要和可信来源验证。不得将当前 FNV 摘要视为 Owner 签名或 Prompt 授权证明。
+Security boundary: SHA-256 provides collision-resistant integrity
+correlation only. It does not authenticate request origin, does not
+replace HMAC or Ed25519 signing, and cannot prevent an attacker with
+write access to the database from rewriting both data and digest.
 
 ### 3.6 DecisionRequest
 
@@ -571,123 +536,101 @@ Worker 不拥有发布权限。
 
 ### 4.2 Token 来源
 
-类型：
+`FencingToken` 用于阻止旧 worker 在租约轮换或并发授权后继续执行已失效的操作。Token 必须由权威 Broker 签发，不得由调用方自行生成、递增或重置。
 
-```rust
-FencingToken
-```
+内存测试实现 `MemoryWorkItemPort` 通过进程内状态维护单调递增的 fencing token，仅用于测试和兼容既有同步端口语义，不构成生产环境的持久化保证。
 
-字段：
+生产持久化实现由 `BrokerStore::issue_fencing_token` 提供，使用 SQLite `work_item_authority` 表保存权威状态。签发过程在 `BEGIN IMMEDIATE` 事务中读取当前 `state_version` 和 `fencing_token`，对 token 与版本执行 checked increment，并通过带有旧版本条件的更新完成 CAS。更新成功后才提交事务并返回新 token。
 
-| 字段 | 类型 |
-|---|---|
-| `work_item_id` | `String` |
-| `worker_id` | `String` |
-| `value` | `u64` |
-| `expires_at` | `i64` |
+签发过程必须满足：
 
-签发接口：
+- 对同一 `work_item_id`，成功签发的 fencing token 严格单调递增。
+- token 和 `state_version` 均不得发生整数溢出；无法安全递增时返回 `FencingTokenExhausted`。
+- 并发签发不得产生相同 token；CAS 未命中时不得返回未成功提交的 token。
+- 事务失败或提交失败时不得向调用方报告签发成功。
+- 持久化记录必须在进程重启后继续生效，不得因 Broker 重建而重置 token。
+- 旧 token 在新 token 签发后不得重新获得授权。
 
-```rust
-WorkItemPort::issue_token(
-    &mut self,
-    work_item_id: &str,
-    worker_id: &str,
-    expires_at: i64,
-) -> Result<FencingToken, BrokerPortError>
-```
-
-当前内存实现：
-
-```rust
-MemoryWorkItemPort
-```
-
-维护：
-
-```rust
-counters: HashMap<String, u64>
-```
-
-每次签发通过 `checked_add(1)` 递增。
-
-溢出时返回：
-
-```rust
-BrokerPortError::StorageUnavailable
-```
-
-并且：
-
-- 更新当前 worker；
-- 更新当前 fencing token；
-- 更新 lease expiry；
-- 旧 token 不再匹配当前权威快照。
-
-生产实现要求：
-
-1. Token 由权威 WorkItem/Lease 存储签发。
-2. 单调计数器与租约所有者更新必须处于同一原子事务。
-3. 计数器必须持久化。
-4. 重启不能使计数器回退。
-5. 不同进程不能独立签发冲突 token。
-6. Broker 每次发布授权必须重新读取权威 token。
-
-当前 `MemoryWorkItemPort` 仅保证单实例进程内的单调性。
+`MemoryWorkItemPort` 与 `BrokerStore` 的实现边界必须保持明确：前者是同步内存测试适配器，后者是生产持久化签发入口。生产授权不得依赖内存适配器中的计数器。
 
 ### 4.3 AuthoritySnapshot
 
-类型：`AuthoritySnapshot`
+`AuthoritySnapshot` 是 Broker 对指定 work item 当前权威状态的一次快照。授权判断必须基于 Broker 读取到的权威快照，不得以调用方提交的字段替代权威数据。
 
-| 字段 | 类型 | 说明 |
+生产持久化实现从 SQLite `work_item_authority` 表读取快照。`state_version` 与 `fencing_token` 均以该表中的持久化列为准；反序列化快照内容时，不得使用 JSON 中可能陈旧的版本或 token 覆盖表列中的权威值。
+
+字段定义：
+
+| 字段 | 类型 | 含义 |
 |---|---|---|
-| `storage_available` | `bool` | 权威存储可用性 |
-| `work_item_id` | `String` | 当前工作项 |
-| `current_worker_id` | `String` | 当前租约 Worker |
-| `current_fencing_token` | `u64` | 当前 fencing token |
-| `lease_expires_at` | `i64` | 租约截止 Unix 时间 |
-| `work_item_state` | `ProcessingState` | 当前权威处理状态 |
-| `base_sha` | `String` | 当前 base SHA |
-| `head_sha` | `String` | 当前 head SHA |
-| `prompt_digest` | `String` | 当前批准 Prompt 摘要 |
-| `owner_approved` | `bool` | Owner 批准 |
-| `allowed_paths` | `Vec<String>` | 路径白名单 |
-| `allowed_actions` | `Vec<PublishAction>` | 发布动作白名单 |
-| `last_seen_time` | `i64` | 已知最后观察时间 |
+| `storage_available` | `bool` | 权威存储是否可用；不可用时必须拒绝授权 |
+| `work_item_id` | `String` | 快照对应的 work item 标识 |
+| `current_worker_id` | `String` | 当前持有有效租约的 worker 标识 |
+| `current_fencing_token` | `FencingToken` | 当前权威 fencing token |
+| `state_version` | `u64` | work item 权威状态版本，来自 `work_item_authority.state_version` |
+| `lease_expires_at` | `i64` | 当前租约的到期时间 |
+| `work_item_state` | `String` | 当前权威 work item 状态 |
+| `base_sha` | `String` | 当前授权基线 commit SHA |
+| `head_sha` | `String` | 当前授权目标 commit SHA |
+| `prompt_digest` | `String` | 当前权威 prompt 摘要 |
+| `owner_approved` | `bool` | 当前状态是否具有 owner approval |
+| `allowed_paths` | `Vec<String>` | 当前允许变更的路径集合 |
+| `allowed_actions` | `Vec<String>` | 当前允许执行的动作集合 |
+| `last_seen_time` | `i64` | 权威记录最后更新时间 |
+
+`state_version` 是授权并发控制的权威版本号。每次会改变权威授权状态或 fencing token 的成功持久化更新，都必须递增该版本。读取快照时，必须将数据库列中的 `state_version` 映射到返回的 `AuthoritySnapshot.state_version`。
+
+快照读取失败、记录不存在、版本无效或权威存储不可用时，Broker 必须 fail closed，不得使用缓存快照或调用方提供的快照继续授权。
 
 ### 4.4 PublishRequest
 
-类型：`PublishRequest`
+`PublishRequest` 表示调用方请求 Broker 对一次发布操作进行授权。请求字段仅表达调用方意图和其观察到的状态，不构成权威状态来源。
 
-| 字段 | 类型 | 说明 |
+字段定义：
+
+| 字段 | 类型 | 含义 |
 |---|---|---|
-| `idempotency_key` | `String` | 发布幂等键 |
-| `work_item_id` | `String` | 工作项 ID |
-| `worker_id` | `String` | 请求 Worker |
-| `fencing_token` | `u64` | 请求 token |
-| `action` | `PublishAction` | 发布动作 |
-| `base_sha` | `String` | 预期 base SHA |
-| `head_sha` | `String` | 预期 head SHA |
-| `work_item_state` | `ProcessingState` | 请求绑定状态 |
-| `prompt_digest` | `String` | 请求绑定 Prompt 摘要 |
-| `owner_approved` | `bool` | Owner 批准声明 |
-| `changed_paths` | `Vec<String>` | 变更路径 |
+| `idempotency_key` | `String` | 本次发布操作的幂等键 |
+| `work_item_id` | `String` | 目标 work item 标识 |
+| `worker_id` | `String` | 发起请求的 worker 标识 |
+| `fencing_token` | `FencingToken` | 请求方持有的 fencing token |
+| `expected_state_version` | `u64` | 请求方基于权威快照观察到的预期状态版本 |
+| `action` | `String` | 请求执行的发布动作 |
+| `base_sha` | `String` | 请求方观察到的基线 commit SHA |
+| `head_sha` | `String` | 请求方请求发布的目标 commit SHA |
+| `work_item_state` | `String` | 请求方观察到的 work item 状态 |
+| `prompt_digest` | `String` | 请求方绑定的 prompt 摘要 |
+| `owner_approved` | `bool` | 请求方观察到的 owner approval 状态 |
+| `changed_paths` | `Vec<String>` | 本次发布请求涉及的变更路径 |
 
-`PublishAction` 闭集：
+`expected_state_version` 必须来自请求方此前读取的 `AuthoritySnapshot.state_version`，不得由调用方自行猜测、递增或从非权威缓存构造。Broker 在授权事务内重新读取 `work_item_authority`，将请求中的 `expected_state_version` 与数据库中的当前 `state_version` 比较；不一致时返回 `StateVersionMismatch` 并拒绝授权。
 
-- `Push`
-- `UpdatePullRequest`
-- `Merge`
+### PublishPlan
 
-对应 Serde 值：
+`PublishPlan` 表示 Broker 已完成授权校验后生成、供后续发布记录使用的计划。它必须绑定授权时使用的 work item、worker、fencing token 和状态版本，不能在生成后重新解释为新的授权。
 
-- `push`
-- `update_pull_request`
-- `merge`
+字段定义：
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `idempotency_key` | `String` | 与原始 `PublishRequest` 相同的幂等键 |
+| `work_item_id` | `String` | 已授权的 work item 标识 |
+| `worker_id` | `String` | 已授权的 worker 标识 |
+| `fencing_token` | `FencingToken` | 授权时验证通过的 fencing token |
+| `expected_state_version` | `u64` | 授权时验证通过的权威状态版本 |
+| `action` | `String` | 已授权的发布动作 |
+| `base_sha` | `String` | 已授权的基线 commit SHA |
+| `head_sha` | `String` | 已授权的目标 commit SHA |
+| `prompt_digest` | `String` | 已授权的 prompt 摘要 |
+| `changed_paths` | `Vec<String>` | 已授权的变更路径集合 |
+
+`PublishPlan.expected_state_version` 必须直接继承对应 `PublishRequest.expected_state_version`，且该值必须已与授权事务内读取的 `work_item_authority.state_version` 相等。Broker 不得从调用方重新提供的值、后续快照或计划生成后的状态推导该字段。
+
+持久化授权必须在同一个 SQLite `BEGIN IMMEDIATE` 事务中完成权威快照读取、`work_item_id + state_version + fencing_token` 条件更新及 outbox 幂等记录写入。任一校验、条件更新或 outbox 写入失败时，整个事务必须回滚，不得产生可供发布的 `PublishPlan`。
 
 ### 4.5 有序校验流程
 
-函数：
+纯函数入口：
 
 ```rust
 evaluate_publish(
@@ -697,13 +640,13 @@ evaluate_publish(
 ) -> PublishDecision
 ```
 
-校验顺序不得随意调整。
+校验顺序是契约，不得随意调整。
 
 | 顺序 | 检查 | 拒绝错误码 | 原因 |
 |---|---|---|---|
 | 1 | 权威存储可用 | `StorageUnavailable` | 存储不可用时不能授权 |
 | 2 | 时钟不得早于 `last_seen_time` | `ClockRollback` | 防止回拨绕过时间判断 |
-| 3 | 幂等键非空 | `PathInvalid` | 当前错误码复用，保持实现一致 |
+| 3 | 幂等键非空 | `PathInvalid` | 保持既有错误码兼容 |
 | 4 | WorkItem ID 一致 | `WorkItemMismatch` | 防止跨工作项授权 |
 | 5 | 当前租约存在 | `LeaseMissing` | 无有效 owner 不允许发布 |
 | 6 | Worker 与 fencing token 一致 | `FencingSuperseded` | 先拒绝旧 owner/token |
@@ -711,10 +654,13 @@ evaluate_publish(
 | 8 | 请求与权威状态均为 `Eligible` | `WorkItemNotEligible` | 非 eligible 不允许发布 |
 | 9 | Owner 批准存在 | `OwnerApprovalMissing` | 缺少 Owner 批准必须拒绝 |
 | 10 | Prompt digest 一致 | `PromptDigestMismatch` | 不允许使用其他 Prompt 的授权 |
-| 11 | base SHA 一致 | `BaseShaMismatch` | 防止对错误基线发布 |
-| 12 | head SHA 一致 | `HeadShaMismatch` | 防止对错误提交发布 |
-| 13 | 变更路径非空且路径有效 | `PathNotAllowed` / `PathInvalid` | 防止空操作和路径逃逸 |
-| 14 | 动作位于允许集合 | `ActionNotAllowed` | 防止未授权动作 |
+| 11 | 请求期望状态版本等于权威状态版本 | `StateVersionMismatch` | 拒绝基于旧状态版本的请求 |
+| 12 | base SHA 一致 | `BaseShaMismatch` | 防止对错误基线发布 |
+| 13 | head SHA 一致 | `HeadShaMismatch` | 防止对错误提交发布 |
+| 14 | 变更路径非空且路径有效 | `PathNotAllowed` / `PathInvalid` | 防止空操作和路径逃逸 |
+| 15 | 动作位于允许集合 | `ActionNotAllowed` | 防止未授权动作 |
+
+`StateVersionMismatch` 位于 Prompt digest 检查之后、base/head SHA 检查之前。状态版本是本次授权读取的权威状态代数；SHA 是该状态中的具体 Git 对象绑定。版本不一致时，不继续比较 SHA，也不尝试使用旧快照。
 
 全部通过时返回：
 
@@ -722,11 +668,13 @@ evaluate_publish(
 PublishDecision::Approved(PublishPlan)
 ```
 
-否则：
+否则返回：
 
 ```rust
 PublishDecision::Rejected(BrokerErrorCode)
 ```
+
+`PublishRequest.expected_state_version` 必须来自产生该请求时读取的状态包。`AuthoritySnapshot.state_version` 必须来自权威存储。二者不得由调用方自行同步覆盖。
 
 ### 4.6 路径规则
 
@@ -748,29 +696,13 @@ validate_relative_path(path: &str) -> Result<(), BrokerErrorCode>
 - `.` 路径段；
 - `..` 路径段。
 
-白名单匹配由 `path_allowed` 执行。
+白名单匹配由 `path_allowed` 执行。允许与白名单路径完全相同，或位于白名单目录之下的路径。例如白名单 `src` 时，`src/lib.rs` 允许，`src-old/a.rs` 和 `../secret` 拒绝。
 
-允许：
-
-- 与白名单路径完全相同；
-- 位于白名单目录之下的路径。
-
-例如白名单 `src`：
-
-```text
-src/lib.rs      allowed
-src/main.rs     allowed
-src-old/a.rs    rejected
-../secret       rejected
-```
-
-当前实现不访问文件系统，因此不能检查实际符号链接、文件类型、文件大小或真实路径解析结果。这些是生产 Broker 必须补充的检查，不得声称当前实现已经验证了符号链接安全。
+当前纯函数不访问文件系统，因此不能检查实际符号链接、文件类型、文件大小或真实路径解析结果。生产发布执行层仍须在执行前完成这些检查；不得把纯函数的路径检查描述为符号链接安全保证。
 
 ### 4.7 Fail-closed 判定表
 
-下表区分纯函数拒绝与端口层拒绝。
-
-| 输入条件 | 判定 | 错误码 | 是否产生副作用 |
+| 输入条件 | 判定 | 错误码 / 端口错误 | 是否产生副作用 |
 |---|---|---|---|
 | `storage_available == false` | 拒绝 | `StorageUnavailable` | 否 |
 | `now < last_seen_time` | 拒绝 | `ClockRollback` | 否 |
@@ -784,144 +716,74 @@ src-old/a.rs    rejected
 | 权威状态不是 `Eligible` | 拒绝 | `WorkItemNotEligible` | 否 |
 | 缺少 Owner 批准 | 拒绝 | `OwnerApprovalMissing` | 否 |
 | Prompt digest 不匹配 | 拒绝 | `PromptDigestMismatch` | 否 |
+| 期望状态版本不匹配 | 拒绝 | `StateVersionMismatch` | 否 |
 | base SHA 漂移 | 拒绝 | `BaseShaMismatch` | 否 |
 | head SHA 漂移 | 拒绝 | `HeadShaMismatch` | 否 |
 | 文件不在白名单 | 拒绝 | `PathNotAllowed` | 否 |
 | 路径包含 `..` 等非法段 | 拒绝 | `PathInvalid` | 否 |
 | changed_paths 为空 | 拒绝 | `PathNotAllowed` | 否 |
 | 动作不在允许集合 | 拒绝 | `ActionNotAllowed` | 否 |
-| `GitHubPort.contains_idempotency_key` 返回重复 | 拒绝 | `IdempotencyDuplicate` | 否 |
-| 权威快照不存在 | 端口错误 | `BrokerPortError::NotFound` | 否 |
-| GitHub 端口查询失败 | 端口错误 | `BrokerPortError::StorageUnavailable` | 否 |
-| WorkItem 端口查询失败 | 端口错误 | `BrokerPortError::StorageUnavailable` 或 `NotFound` | 否 |
-| token 计数器溢出 | 端口错误 | `BrokerPortError::StorageUnavailable` | 否 |
+| outbox 已存在相同幂等键 | 拒绝 | `IdempotencyDuplicate` | 否 |
+| 权威快照不存在 | 端口错误 | `BrokerStoreError::NotFound` | 否 |
+| SQLite 查询或写入失败 | 端口错误 | `BrokerStoreError::Sql` | 否 |
+| CAS 更新影响行数不是 1 | 端口错误 | `ConcurrentModification` | 事务回滚 |
+| fencing token 计数器溢出 | 端口错误 | `FencingTokenExhausted` | 否 |
+| 非法 outbox 状态迁移 | 端口错误 | `InvalidOutboxTransition` | 否 |
+| outbox 记录不存在 | 端口错误 | `OutboxNotFound` | 否 |
 
-说明：
+`BrokerErrorCode` 是业务授权拒绝闭集。`BrokerPortError` 是旧同步内存端口错误。`BrokerStoreError` 是持久化存储错误。三者不得混淆。
 
-1. `evaluate_publish` 本身没有持久化访问能力。
-2. `IdempotencyDuplicate` 由 `plan_with_ports` 在调用纯函数前检查。
-3. `record_approved_plan` 只在内存 GitHub 端口中记录计划，不执行真实 GitHub mutation。
-4. `BrokerPortError` 与 `BrokerErrorCode` 是不同错误层次，不得混淆。
-5. 所有拒绝路径都不应记录发布计划。
+旧同步 `WorkItemPort` / `GitHubPort` 原样保留；`record_approved_plan` / `plan_with_ports` 语义不变。二者仍仅用于内存兼容和测试，不是生产权威状态来源。
+
+`BrokerStore::authorize_publish` 使用 SQLite `BEGIN IMMEDIATE`，在同一事务中读取权威快照、执行纯函数、按 `work_item_id + state_version + fencing_token` 执行条件更新，并插入唯一幂等键 outbox。CAS 或 outbox 插入失败时回滚整个事务。
 
 ### 4.8 并发和竞态用例
 
 #### 用例 A：同一租约两个 Worker 同时发布
 
-初始状态：
-
-```text
-worker_id = worker-A
-fencing_token = 10
-```
-
-两个请求：
-
-```text
-request-A: worker-A / token 10
-request-B: worker-B / token 10
-```
-
-确定性期望：
-
-- 只有当前 `worker-A` 身份匹配。
-- `request-B` 返回 `FencingSuperseded`。
-- 即使两个请求同时到达，生产实现也必须由权威存储原子串行化校验与授权。
-- 当前内存实现只模拟顺序校验，不提供并发事务保证。
+只有当前 worker 身份、token 和期望状态版本均匹配的请求可以进入授权事务。SQLite `BEGIN IMMEDIATE` 串行化写事务；CAS 条件更新确保版本或 token 已变化时不能继续插入 outbox。
 
 #### 用例 B：发布超时后重试
 
-初始状态：
-
-```text
-idempotency_key = publish:WI-001:revision-001
-```
-
-第一次请求的外部发布结果无法确定。
-
-确定性期望：
-
-- 不把超时直接认定为成功。
-- 不把超时直接认定为失败。
-- 相同幂等键不能产生第二次独立发布授权。
-- 必须先对账外部事实。
-- 未确认前保持结果不确定。
-
-当前实现只检查已记录计划的重复键，不具备真实外部发布对账。
+相同幂等键只能对应一条 outbox 记录。提交结果未知时必须保留 `OUTCOME_UNKNOWN`，不能把超时认定为成功或失败，也不能产生第二条授权。必须先按原幂等键对账外部事实。
 
 #### 用例 C：Merge 与 Push 竞态
 
-假设：
+任一动作导致状态版本、base SHA、head SHA 或 WorkItem 状态变化，另一请求必须重新读取权威快照。旧版本返回 `StateVersionMismatch`；SHA 漂移返回对应 SHA 错误；状态不再 Eligible 时返回 `WorkItemNotEligible`。
 
-```text
-push_request: token 10 / head A
-merge_request: token 10 / head A
-```
-
-如果其中一个动作改变了权威 head、base 或 WorkItem 状态：
-
-- 另一个请求必须重新读取权威快照。
-- SHA 漂移时返回 `BaseShaMismatch` 或 `HeadShaMismatch`。
-- 状态不再为 `Eligible` 时返回 `WorkItemNotEligible`。
-- 不允许使用旧快照继续发布。
-
-生产实现必须保证 compare-and-set 覆盖动作授权与状态变化之间的竞态窗口。
-
-当前实现不执行 Push 或 Merge。
+当前代码只授权并记录 outbox，不执行 Push、Merge 或 PR mutation。
 
 #### 用例 D：旧事件重放
 
-旧事件绑定：
-
-```text
-delivery_id = delivery-old
-target_revision = revision-old
-fencing_token = 8
-```
-
-当前权威状态：
-
-```text
-target_revision = revision-new
-fencing_token = 9
-```
-
-确定性期望：
-
-- 相同 delivery ID 被 `LoopDriver` 拒绝。
-- 即使事件通过其他入口重新进入，旧 token 仍被 Broker 拒绝。
-- 不能由旧事件恢复旧租约。
-- 不能因为事件的 occurred_at 较早而跳过当前状态校验。
+LoopDriver 拒绝重复 delivery ID。即使旧事件从其他入口重新进入，Broker 仍检查当前 worker、fencing token、状态版本、SHA 和租约。旧事件不能恢复旧租约，也不能以 `occurred_at` 替代当前权威状态校验。
 
 ### 4.9 「结果不确定」语义
 
-ADR-RUN-001 §107 指出，数据库提交和 GitHub mutation 无法组成一个分布式事务，因此必须具有 outbox、reconciliation、幂等键和显式不确定结果处理。
-
-逻辑语义：
+持久化 outbox 状态闭集：
 
 ```text
-NOT_STARTED
-    |
-    v
 AUTHORIZED
-    |
-    v
 SUBMISSION_ATTEMPTED
-    |
-    +---- confirmed success ----> CONFIRMED
-    |
-    +---- confirmed rejection --> REJECTED
-    |
-    +---- timeout / lost result -> OUTCOME_UNKNOWN
-                                     |
-                                     v
-                                  RECONCILING
-                                     |
-                       +-------------+-------------+
-                       |                           |
-                       v                           v
-                   CONFIRMED                    REJECTED
+OUTCOME_UNKNOWN
+RECONCILING
+CONFIRMED
+REJECTED
 ```
+
+允许迁移：
+
+```text
+AUTHORIZED -> SUBMISSION_ATTEMPTED
+SUBMISSION_ATTEMPTED -> CONFIRMED
+SUBMISSION_ATTEMPTED -> REJECTED
+SUBMISSION_ATTEMPTED -> OUTCOME_UNKNOWN
+OUTCOME_UNKNOWN -> RECONCILING
+RECONCILING -> CONFIRMED
+RECONCILING -> REJECTED
+RECONCILING -> OUTCOME_UNKNOWN
+```
+
+不允许从 `OUTCOME_UNKNOWN` 或 `RECONCILING` 迁移回 `SUBMISSION_ATTEMPTED`。不允许 `AUTHORIZED` 直接迁移到终态。
 
 约束：
 
@@ -930,21 +792,13 @@ SUBMISSION_ATTEMPTED
 - 未完成对账不得盲目重试。
 - 对账必须使用原幂等键。
 - 不能确认时保持不确定状态，不得猜测。
+- unresolved 查询只暴露待对账记录，不执行外部提交。
 
-当前代码没有 `OUTCOME_UNKNOWN` 枚举、持久化 outbox 或 reconciliation 实现。
+当前 BrokerStore 实现 outbox 持久化、唯一幂等键、状态迁移校验和 unresolved 查询；它不执行 GitHub mutation，也不自动重试任何记录。
 
-`PublishDecision` 只有：
+### 4.10 GitHubPort、WorkItemPort 与 BrokerStore
 
-```rust
-Approved(PublishPlan)
-Rejected(BrokerErrorCode)
-```
-
-因此，不确定结果必须由未来持久化发布执行层增加独立的结果记录类型表达，不能伪装成当前 `PublishDecision` 的现有变体。
-
-### 4.10 GitHubPort 与 WorkItemPort
-
-WorkItem 接口：
+旧同步接口保持不变：
 
 ```rust
 pub trait WorkItemPort {
@@ -960,11 +814,7 @@ pub trait WorkItemPort {
         expires_at: i64,
     ) -> Result<FencingToken, BrokerPortError>;
 }
-```
 
-GitHub 接口：
-
-```rust
 pub trait GitHubPort {
     fn contains_idempotency_key(
         &self,
@@ -978,32 +828,32 @@ pub trait GitHubPort {
 }
 ```
 
-当前内存实现：
+内存实现：
 
 - `MemoryWorkItemPort`
 - `MemoryGitHubPort`
 
-计划流程：
+旧流程：
 
 ```rust
-plan_with_ports(
-    request,
-    work_items,
-    github,
-    now,
-)
+plan_with_ports(request, work_items, github, now)
+record_approved_plan(decision, github)
 ```
 
-计划记录：
+旧流程不变，不执行真实发布。
+
+新增持久化入口：
 
 ```rust
-record_approved_plan(
-    decision,
-    github,
-)
+BrokerStore::new(pool)
+BrokerStore::put_authority_snapshot(snapshot)
+BrokerStore::authorize_publish(request, now)
+BrokerStore::get_outbox(idempotency_key)
+BrokerStore::transition_outbox(idempotency_key, expected, next)
+BrokerStore::unresolved_outbox()
 ```
 
-两者都不执行真实发布操作。
+BrokerStore 是 SQLite 持久化授权与 outbox 边界，不是 GitHub API 客户端。`authorize_publish` 只原子授权并创建 `AUTHORIZED` outbox 记录；后续发布执行器和 reconciliation worker 不属于本轮实现范围。
 
 ---
 
@@ -1012,35 +862,40 @@ record_approved_plan(
 | 治理依据 | 具体约束 | 本模块符号 | 测试 |
 |---|---|---|---|
 | AI-RUN-003 §5.3 | 事件白名单 | `EventType`、`parse_event` | `event_schema_and_closed_event_registry_are_enforced` |
-| AI-RUN-003 §5.3 | Durable-before-ACK 的持久化边界 | `LoopDriver` 的内存去重模型 | `event_delivery_and_work_idempotency_are_distinct`；生产持久化尚未实现 |
-| AI-RUN-003 §5.3 | 投递级幂等键 `github:<repository_id>:<delivery_id>` | `delivery_idempotency_key` | `event_delivery_and_work_idempotency_are_distinct` |
+| AI-RUN-003 §5.3 | 投递级幂等键 | `delivery_idempotency_key` | `event_delivery_and_work_idempotency_are_distinct` |
 | AI-RUN-003 §5.3 | 工作级幂等键 | `work_idempotency_key` | `event_delivery_and_work_idempotency_are_distinct` |
-| AI-RUN-003 §5.3 | 状态包与角色上下文 | `StatePacket`、`Role`、`DecisionRequest` | `state_packet_digest_is_deterministic_and_size_limited`、`decision_request_enforces_deadline_and_receipt_binding` |
-| AI-RUN-003 §5.3 | 乱序不得授权写入 | `parse_receipt`、`evaluate_publish` | `decision_request_enforces_deadline_and_receipt_binding`、`broker_fail_closed_matrix_covers_all_rejection_conditions` |
+| AI-RUN-003 §5.3 | 状态包和角色上下文 | `StatePacket`、`Role`、`DecisionRequest` | `state_packet_digest_is_deterministic_and_size_limited`、`decision_request_enforces_deadline_and_receipt_binding` |
+| AI-RUN-003 §5.3 | 状态包密码学摘要 | SHA-256 `deterministic_digest` | `state_packet_digest_is_deterministic_and_size_limited` |
 | AI-RUN-003 §6 | Worker 与发布权限分离 | `PublishRequest`、`PublishDecision` | `broker_approves_only_a_fully_fenced_request` |
-| AI-RUN-003 §6.1 | Broker 验证当前租约所有者 | `AuthoritySnapshot.current_worker_id` | `broker_fail_closed_matrix_covers_all_rejection_conditions` |
+| AI-RUN-003 §6.1 | 当前租约所有者验证 | `AuthoritySnapshot.current_worker_id` | `broker_fail_closed_matrix_covers_all_rejection_conditions` |
 | AI-RUN-003 §6.1 | 单调 fencing token | `FencingToken`、`MemoryWorkItemPort::issue_token` | `broker_ports_issue_monotonic_tokens_and_preserve_old_token_fencing` |
-| AI-RUN-003 §6.1 | 工作项状态验证 | `ProcessingState::Eligible` | `broker_fail_closed_matrix_covers_all_rejection_conditions` |
+| AI-RUN-003 §6.1 | 状态版本 CAS | `expected_state_version`、`state_version` | `threat_03_stale_state_version_is_rejected` |
 | AI-RUN-003 §6.1 | 文件路径白名单 | `validate_relative_path`、`path_allowed` | `broker_fail_closed_matrix_covers_all_rejection_conditions` |
-| AI-RUN-003 §6.1 | base/head SHA 绑定 | `PublishRequest`、`AuthoritySnapshot` | `broker_fail_closed_matrix_covers_all_rejection_conditions` |
-| ADR-RUN-003 §7 | 拒绝路径逃逸 | `validate_relative_path` | `broker_fail_closed_matrix_covers_all_rejection_conditions` |
-| ADR-RUN-003 §7 | 拒绝过期和被替换 token | `evaluate_publish` | `broker_ports_issue_monotonic_tokens_and_preserve_old_token_fencing` |
-| ADR-RUN-003 §7 | 不允许无原子 fencing 的自主回写 | `PublishDecision` 仅生成计划 | `approved_plan_recording_is_inert_and_idempotent` |
-| ADR-RUN-001 DB-07 | 租约过期后旧 token 被拒绝 | `FencingToken`、`BrokerErrorCode::FencingSuperseded`、`BrokerErrorCode::LeaseExpired` | `broker_ports_issue_monotonic_tokens_and_preserve_old_token_fencing`、`broker_fail_closed_matrix_covers_all_rejection_conditions` |
-| ADR-RUN-001 §107 | DB commit 与外部 mutation 的不确定结果 | `PublishPlan` 的非执行语义 | `approved_plan_recording_is_inert_and_idempotent`；持久化对账尚未实现 |
+| AI-RUN-003 §6.1 | base/head SHA 绑定 | `PublishRequest`、`AuthoritySnapshot` | `broker_fail_closed_matrix_covers_all_rejection_conditions`、`threat_05_base_sha_drift_is_rejected`、`threat_06_head_sha_drift_is_rejected` |
+| ADR-RUN-003 §7 | 原子 fencing 与授权 | `BrokerStore::authorize_publish` | `threat_01_authorization_and_outbox_are_committed_together`、`threat_12_concurrent_duplicate_authorization_has_one_winner` |
+| ADR-RUN-001 DB-07 | 旧 token 拒绝 | `FencingSuperseded` | `broker_ports_issue_monotonic_tokens_and_preserve_old_token_fencing`、`threat_04_superseded_fencing_token_is_rejected` |
+| ADR-RUN-001 §107 | 外部 mutation 结果不确定 | `OutboxState` | `threat_10_unknown_outcome_is_reconcilable_but_not_resubmittable`、`threat_11_unresolved_outbox_is_exposed_for_reconciliation_only` |
 
 ### 5.1 测试覆盖清单
 
-| 测试名称 | 证明内容 |
+原有 8 个 `loop_driver_broker` 测试名称和数量保持不变。新增 12 个 `broker_persistence` 威胁测试：
+
+| 测试 | 证明内容 |
 |---|---|
-| `event_schema_and_closed_event_registry_are_enforced` | 事件版本、未知事件、信封一致性、枚举校验 |
-| `event_delivery_and_work_idempotency_are_distinct` | 两级幂等键与重复事件拒绝 |
-| `state_packet_digest_is_deterministic_and_size_limited` | 摘要确定性和 32 KiB 上限 |
-| `decision_request_enforces_deadline_and_receipt_binding` | 超时和回执绑定 |
-| `broker_approves_only_a_fully_fenced_request` | 完整合法请求可以生成计划 |
-| `broker_fail_closed_matrix_covers_all_rejection_conditions` | Broker 错误矩阵 |
-| `broker_ports_issue_monotonic_tokens_and_preserve_old_token_fencing` | Token 单调递增和旧 token 拒绝 |
-| `approved_plan_recording_is_inert_and_idempotent` | 计划记录不等于真实发布，重复计划拒绝 |
+| `threat_01_authorization_and_outbox_are_committed_together` | 授权与 outbox 一起提交 |
+| `threat_02_duplicate_idempotency_key_cannot_create_second_plan` | 唯一幂等键 |
+| `threat_03_stale_state_version_is_rejected` | 旧状态版本拒绝 |
+| `threat_04_superseded_fencing_token_is_rejected` | 旧 fencing token 拒绝 |
+| `threat_05_base_sha_drift_is_rejected` | base SHA 漂移拒绝 |
+| `threat_06_head_sha_drift_is_rejected` | head SHA 漂移拒绝 |
+| `threat_07_expired_lease_is_rejected` | 过期租约拒绝 |
+| `threat_08_clock_rollback_is_rejected` | 时钟回拨拒绝 |
+| `threat_09_outbox_rejects_invalid_state_transitions` | 非法状态迁移拒绝 |
+| `threat_10_unknown_outcome_is_reconcilable_but_not_resubmittable` | 未知结果不得重发 |
+| `threat_11_unresolved_outbox_is_exposed_for_reconciliation_only` | 未决记录只进入对账 |
+| `threat_12_concurrent_duplicate_authorization_has_one_winner` | 并发重复授权仅一个成功 |
+
+另有 `broker_error_code_closed_set_contains_all_rejections` 验证业务错误码闭集。
 
 ---
 
@@ -1058,39 +913,42 @@ record_approved_plan(
 - 不修改真实 Pull Request。
 - 不执行真实 merge。
 - 不启用自主发布。
-- 不新增持久化 outbox。
-- 不新增持久化 lease 表。
+- 不实现 GitHub 外部 mutation 执行器。
+- 不实现自动 reconciliation worker。
+- 不自动重试 `OUTCOME_UNKNOWN`。
+- 不宣称 SQLite 事务与 GitHub mutation 构成分布式事务。
 - 不宣称内存 token 具有跨进程原子性。
-- 不宣称 FNV-1a 具有密码学安全性。
-- 不宣称已经实现外部发布结果对账。
-- 不将内存端口记录作为 GitHub 事实来源。
+- 不把内存端口记录作为 GitHub 事实来源。
+- 不宣称纯函数路径校验已经验证真实文件系统符号链接。
 
 ### 6.2 发布授权限制
 
-**内存 Broker 不是生产发布授权器。**
+**BrokerStore 是持久化授权与 outbox 边界，不是发布执行器。**
 
-当前实现只证明：
+本轮实现证明：
 
 1. 事件可以被确定性解析。
-2. 工作级与投递级幂等可以在单进程内模拟。
-3. 决策请求可以绑定状态包和版本。
-4. Broker 可以根据输入快照执行纯函数 fencing。
-5. 合法请求可以生成不执行副作用的发布计划。
-6. 不合法请求可以返回稳定错误码。
+2. 状态包使用 SHA-256 摘要并受 32 KiB 上限约束。
+3. 工作级与投递级幂等可在单进程模型中验证。
+4. 决策请求可以绑定状态包和版本。
+5. 纯函数根据权威快照执行 fencing 和状态版本检查。
+6. SQLite `BEGIN IMMEDIATE` 事务中执行 CAS 并写入唯一幂等键 outbox。
+7. outbox 状态迁移受到闭集约束。
+8. 未知结果可被查询和显式对账，不会被自动重发。
 
-当前实现不能证明：
+本轮实现不能证明：
 
-- 多进程租约竞争安全；
-- 跨重启 token 单调性；
-- 数据库事务与 GitHub mutation 原子性；
-- 真实文件系统路径安全；
-- GitHub 状态与本地快照实时一致；
-- 发布结果可以可靠对账。
+- 数据库事务与 GitHub mutation 原子提交；
+- 外部 GitHub 状态与本地快照实时一致；
+- reconciliation 已自动执行；
+- 文件系统符号链接安全；
+- 多主数据库部署下的 fencing 安全；
+- GitHub API 调用的实际成功或失败。
 
-在持久化权威状态、原子 fencing、密码学身份验证、outbox 和 reconciliation 完成并经过独立验收之前：
+在发布执行器、外部事实对账、身份验证和独立安全验收完成前：
 
 ```text
 AUTONOMOUS_PUBLICATION = DISABLED
 ```
 
-不得因为 `PublishDecision::Approved` 或测试通过而开启真实发布权限。
+不得因为 `PublishDecision::Approved`、outbox 存在或测试通过而开启真实发布权限。
