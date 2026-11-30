@@ -5,6 +5,7 @@
 
 pub mod adapter;
 pub mod context;
+pub mod engineering_memory;
 pub mod loop_driver;
 pub mod sandbox_broker;
 pub mod storage;

@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oahcom.github.io/ai-memory-adapter/schemas/memory-security-v1.schema.json",
+  "title": "MA memory-security/v1 server-owned metadata",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "confidentiality", "authorship_provenance", "evidence_class", "verified_evidence_ref"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "confidentiality": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["labels", "taint_status"],
+      "properties": {
+        "labels": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
+        "taint_status": { "enum": ["known", "unknown_restricted"] }
+      }
+    },
+    "authorship_provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nodes", "derivation_ids"],
+      "properties": {
+        "nodes": { "type": "array", "items": { "$ref": "#/$defs/provenanceNode" } },
+        "derivation_ids": { "type": "array", "items": { "type": "string", "pattern": "^prov-[0-9a-f]{64}$" }, "uniqueItems": true }
+      }
+    },
+    "evidence_class": { "enum": ["MEMORY_ASSERTION", "VERIFIED_EVIDENCE_REF"] },
+    "verified_evidence_ref": { "type": ["string", "null"], "minLength": 1 }
+  },
+  "$defs": {
+    "provenanceNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provenance_id", "principal_id", "role", "source_type", "source_id", "source_digest", "derivation_ids"],
+      "properties": {
+        "provenance_id": { "type": "string", "pattern": "^prov-[0-9a-f]{64}$" },
+        "principal_id": { "type": "string", "minLength": 1 },
+        "role": { "type": "string", "minLength": 1 },
+        "source_type": { "enum": ["conversation", "user_instruction", "execution_result", "external_reference"] },
+        "source_id": { "type": "string", "minLength": 1 },
+        "source_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "derivation_ids": { "type": "array", "items": { "type": "string", "pattern": "^prov-[0-9a-f]{64}$" }, "uniqueItems": true }
+      }
+    }
+  }
+}

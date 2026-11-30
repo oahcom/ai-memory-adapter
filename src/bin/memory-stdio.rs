@@ -13,6 +13,7 @@ use std::io::{BufRead, Cursor, Read, Write};
 use ai_memory_adapter::{
     adapter::{AdapterError, MemoryAdapter, MemoryEntry, Query},
     context::CharBudget,
+    engineering_memory::{IdentityProvider, UnavailableIdentityProvider},
     storage::{
         sqlite::{lexical_score, tokenize},
         SqliteStorage,
@@ -252,6 +253,12 @@ fn ok_response(request_id: &str, result: Value) -> Value {
     })
 }
 
+fn request_error(version: &str, request_id: &str, failure: &Failure) -> Value {
+    let mut response = error_response(request_id, failure);
+    response["contract_version"] = json!(version);
+    response
+}
+
 fn error_response(request_id: &str, failure: &Failure) -> Value {
     json!({
         "contract_version": CONTRACT_VERSION,
@@ -293,7 +300,7 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     };
-    if version != CONTRACT_VERSION {
+    if version != CONTRACT_VERSION && version != "0.2" {
         return error_response(
             request_id,
             &Failure::new(
@@ -303,7 +310,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
         );
     }
     if request_id.trim().is_empty() {
-        return error_response(
+        return request_error(
+            version,
             "",
             &Failure::new(
                 "INVALID_REQUEST",
@@ -312,14 +320,29 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
         );
     }
     if request_id.len() > MAX_REQUEST_ID_BYTES {
-        return error_response(
+        return request_error(
+            version,
             "",
             &Failure::new("INVALID_REQUEST", "request_id exceeds the 128-byte limit"),
         );
     }
 
+    // v0.2 keeps the frozen v0.1 store/retrieve contract. The three governed
+    // engineering-memory operations fail closed until SO identity/capability
+    // credentials are available; request claims are never credentials.
+    if version == "0.2" {
+        let operation = object
+            .get("operation")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !matches!(operation, "store" | "retrieve") {
+            return handle_v02_fail_closed(request_id, object);
+        }
+    }
+
     let Some(operation) = object.get("operation").and_then(Value::as_str) else {
-        return error_response(
+        return request_error(
+            version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -328,7 +351,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
         );
     };
     if operation != "store" && operation != "retrieve" {
-        return error_response(
+        return request_error(
+            version,
             request_id,
             &Failure::new(
                 "INVALID_OPERATION",
@@ -338,7 +362,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
     }
 
     let Some(payload) = object.get("payload").and_then(Value::as_object) else {
-        return error_response(
+        return request_error(
+            version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -352,7 +377,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
         .and_then(Value::as_object)
         .is_some_and(|m| m.len() > MAX_METADATA_PROPERTIES)
     {
-        return error_response(
+        return request_error(
+            version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -366,7 +392,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             .and_then(Value::as_str)
             .is_some_and(|v| v.len() > MAX_CONTENT_BYTES)
     {
-        return error_response(
+        return request_error(
+            version,
             request_id,
             &Failure::new(
                 "INVALID_CONTENT",
@@ -380,7 +407,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             .and_then(Value::as_str)
             .is_some_and(|v| v.len() > MAX_QUERY_BYTES)
     {
-        return error_response(
+        return request_error(
+            version,
             request_id,
             &Failure::new("INVALID_REQUEST", "query exceeds the 8192-byte UTF-8 limit"),
         );
@@ -391,7 +419,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             .and_then(Value::as_u64)
             .is_some_and(|v| v > MAX_RESULTS as u64)
     {
-        return error_response(
+        return request_error(
+            version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -406,10 +435,42 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
         retrieve(payload, db_path, storage).await
     };
 
-    match result {
+    let mut response = match result {
         Ok(result) => ok_response(request_id, result),
         Err(failure) => error_response(request_id, &failure),
+    };
+    if version == "0.2" {
+        response["contract_version"] = json!("0.2");
     }
+    response
+}
+
+fn handle_v02_fail_closed(request_id: &str, request: &Map<String, Value>) -> Value {
+    let operation = request
+        .get("operation")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matches!(
+        operation,
+        "store_engineering_memory" | "retrieve_engineering_memory" | "compile_context"
+    ) {
+        return json!({
+            "contract_version": "0.2", "request_id": request_id, "ok": false,
+            "error": {"code":"INVALID_OPERATION","message":"unknown v0.2 operation","retryable":false}
+        });
+    }
+    let provider = UnavailableIdentityProvider;
+    let error = provider
+        .authenticate()
+        .expect_err("the B1 stdio adapter has no trusted SO identity source");
+    let code = match error {
+        ai_memory_adapter::engineering_memory::MemoryError::CapabilityDenied => "CAPABILITY_DENIED",
+        _ => "ROLE_ISOLATION_VIOLATION",
+    };
+    json!({
+        "contract_version": "0.2", "request_id": request_id, "ok": false,
+        "error": {"code":code,"message":"authenticated SO principal and capability bridge is unavailable; governed operation denied","retryable":false}
+    })
 }
 
 async fn store(
@@ -797,6 +858,24 @@ mod tests {
         assert_eq!(transient["error"]["retryable"], Value::Bool(true));
         let permanent = error_response("r1", &Failure::new("STORAGE_ERROR", "disk"));
         assert_eq!(permanent["error"]["retryable"], Value::Bool(false));
+    }
+
+    #[test]
+    fn v02_governed_operations_fail_closed_without_so_identity() {
+        let request =
+            serde_json::Map::from_iter([("operation".into(), json!("store_engineering_memory"))]);
+        let response = handle_v02_fail_closed("req-v02", &request);
+        assert_eq!(response["contract_version"], "0.2");
+        assert_eq!(response["request_id"], "req-v02");
+        assert_eq!(response["error"]["code"], "CAPABILITY_DENIED");
+    }
+
+    #[test]
+    fn v02_unknown_operation_is_not_mistaken_for_an_identity_failure() {
+        let request =
+            serde_json::Map::from_iter([("operation".into(), json!("session_management"))]);
+        let response = handle_v02_fail_closed("req-v02", &request);
+        assert_eq!(response["error"]["code"], "INVALID_OPERATION");
     }
 }
 

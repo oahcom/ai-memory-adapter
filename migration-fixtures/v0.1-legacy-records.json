@@ -1,0 +1,34 @@
+{
+  "fixture_version": 1,
+  "description": "Legacy v0.1 memory rows have no authenticated memory-security/v1 provenance. Migration must preserve them unchanged and must not fabricate provenance.",
+  "legacy_rows": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "session_id": "legacy-session-1",
+      "work_item_id": "wi_12345678-1234-4234-8234-123456789abc",
+      "content": "Legacy v0.1 content remains byte-for-byte intact.",
+      "metadata": {
+        "_so_contract": {
+          "provenance": {
+            "source_type": "conversation",
+            "source_id": "legacy-source-1",
+            "captured_at": "2026-11-29T00:00:00Z"
+          }
+        }
+      },
+      "governed_security_expectation": {
+        "schema_version": 1,
+        "confidentiality": {
+          "labels": ["unknown/restricted"],
+          "taint_status": "unknown_restricted"
+        },
+        "authorship_provenance": {
+          "nodes": [],
+          "derivation_ids": []
+        },
+        "evidence_class": "MEMORY_ASSERTION",
+        "verified_evidence_ref": null
+      }
+    }
+  ]
+}

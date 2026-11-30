@@ -121,6 +121,81 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+
+        // Additive MA v0.2 schema. The migration marker and both tables are
+        // created in the same BEGIN IMMEDIATE transaction as the legacy schema
+        // initialization; existing v0.1 rows are never rewritten or reclassified.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ma_schema_migrations (
+                version INTEGER PRIMARY KEY NOT NULL,
+                applied_at TEXT NOT NULL
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS engineering_memories (
+                memory_id TEXT NOT NULL,
+                work_item_id TEXT NOT NULL,
+                memory_type TEXT NOT NULL CHECK (memory_type IN ('blocker','finding','invariant','ruling','attempt','anti_pattern','anchor')),
+                schema_version INTEGER NOT NULL CHECK (schema_version = 1),
+                content TEXT NOT NULL,
+                status TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                author_role TEXT NOT NULL,
+                captured_at TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                supersedes TEXT,
+                type_data_json TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                security_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(work_item_id, memory_id),
+                UNIQUE(work_item_id, content_hash)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_eng_memory_work_item_type_status
+             ON engineering_memories(work_item_id, memory_type, status, memory_id)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_eng_memory_supersedes
+             ON engineering_memories(work_item_id, supersedes)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS engineering_memory_receipts (
+                receipt_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                memory_id TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                write_status TEXT NOT NULL CHECK (write_status IN ('created','duplicate')),
+                created_at TEXT NOT NULL,
+                UNIQUE(work_item_id, content_hash),
+                FOREIGN KEY(work_item_id, memory_id)
+                    REFERENCES engineering_memories(work_item_id, memory_id)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO ma_schema_migrations(version, applied_at)
+             VALUES (2, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
         Ok::<(), AdapterError>(())
     }
     .await;
@@ -225,6 +300,420 @@ impl SqliteStorage {
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// Persist a validated, server-normalized v0.2 engineering memory and its
+    /// receipt atomically. The identity and security fields are derived here;
+    /// callers cannot use this API to submit a trusted role or security object.
+    pub async fn store_engineering_memory(
+        &self,
+        record: serde_json::Value,
+        options: &crate::engineering_memory::EngineeringMemoryWriteOptions,
+        identity_provider: &dyn crate::engineering_memory::IdentityProvider,
+    ) -> AdapterResult<serde_json::Value> {
+        use crate::engineering_memory::{
+            authorize_and_normalize_record, is_initial_status, sha256_hex,
+            validate_status_transition, MemoryType,
+        };
+        let principal = identity_provider
+            .authenticate()
+            .map_err(|e| AdapterError::Validation(e.to_string()))?;
+        let record = authorize_and_normalize_record(record, &principal)
+            .map_err(|e| AdapterError::Validation(e.to_string()))?;
+        let object = record
+            .as_object()
+            .ok_or_else(|| AdapterError::Validation("record must be an object".into()))?;
+        let required = |field: &str| {
+            object
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| AdapterError::Validation(format!("{field} is required")))
+        };
+        let memory_id = required("memory_id")?;
+        let work_item_id = required("work_item_id")?;
+        let memory_type = required("memory_type")?;
+        let content = required("content")?;
+        let status = required("status")?;
+        let source_type = required("source_type")?;
+        let source_id = required("source_id")?;
+        let captured_at = required("captured_at")?;
+        let author_role = required("author_role")?;
+        let supersedes = object.get("supersedes").and_then(serde_json::Value::as_str);
+        let parsed_memory_type =
+            MemoryType::parse(memory_type).map_err(|e| AdapterError::Validation(e.to_string()))?;
+        if supersedes.is_none() && !is_initial_status(parsed_memory_type, status) {
+            return Err(AdapterError::Validation("INVALID_MEMORY_STATUS".into()));
+        }
+        let security = object
+            .get("security")
+            .cloned()
+            .ok_or_else(|| AdapterError::Validation("server security metadata missing".into()))?;
+        let metadata = object
+            .get("metadata")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        // PR #50 §12.1 defines the exact business-hash projection. Volatile
+        // identifiers, capture time, mutable status, and server metadata are
+        // deliberately excluded.
+        let mut canonical_record = object.clone();
+        for key in ["memory_id", "captured_at", "status", "metadata", "security"] {
+            canonical_record.remove(key);
+        }
+        let canonical = serde_jcs::to_vec(&canonical_record)
+            .map_err(|e| AdapterError::Internal(e.to_string()))?;
+        let content_hash = format!("sha256:{}", sha256_hex(&canonical));
+        if options
+            .client_content_hash
+            .as_ref()
+            .is_some_and(|client_hash| client_hash != &content_hash)
+        {
+            return Err(AdapterError::Validation("CONTENT_HASH_MISMATCH".into()));
+        }
+        if options.expected_previous_id.as_deref() != supersedes
+            && options.expected_previous_id.is_some()
+        {
+            return Err(AdapterError::Validation("MEMORY_CONFLICT".into()));
+        }
+        let mut type_data = object.clone();
+        for key in [
+            "memory_id",
+            "work_item_id",
+            "memory_type",
+            "schema_version",
+            "content",
+            "status",
+            "source_type",
+            "source_id",
+            "captured_at",
+            "author_role",
+            "supersedes",
+            "metadata",
+            "security",
+        ] {
+            type_data.remove(key);
+        }
+        let type_data_json = serde_json::to_string(&type_data)?;
+        let metadata_json = serde_json::to_string(&metadata)?;
+        let security_json = serde_json::to_string(&security)?;
+        let mut tx = self.pool.begin().await.map_err(storage_error)?;
+        if sqlx::query(
+            "SELECT 1 FROM engineering_memories WHERE work_item_id = ? AND memory_id = ?",
+        )
+        .bind(work_item_id)
+        .bind(memory_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_error)?
+        .is_some()
+        {
+            return Err(AdapterError::Validation("IDEMPOTENCY_CONFLICT".into()));
+        }
+        if let Some(row) = sqlx::query("SELECT memory_id FROM engineering_memories WHERE work_item_id = ? AND content_hash = ?")
+            .bind(work_item_id).bind(&content_hash).fetch_optional(&mut *tx).await.map_err(storage_error)? {
+            let existing_id: String = row.try_get("memory_id").map_err(storage_error)?;
+            let receipt = sqlx::query("SELECT receipt_id FROM engineering_memory_receipts WHERE work_item_id = ? AND content_hash = ?")
+                .bind(work_item_id).bind(&content_hash).fetch_one(&mut *tx).await.map_err(storage_error)?;
+            let receipt_id: String = receipt.try_get("receipt_id").map_err(storage_error)?;
+            tx.commit().await.map_err(storage_error)?;
+            return Ok(serde_json::json!({"memory_id":existing_id,"work_item_id":work_item_id,"content_hash":content_hash,"write_status":"duplicate","receipt_id":receipt_id,"duplicate_of":existing_id}));
+        }
+        if let Some(target_id) = supersedes {
+            let target = sqlx::query("SELECT memory_type,status,supersedes FROM engineering_memories WHERE work_item_id = ? AND memory_id = ?")
+                .bind(work_item_id).bind(target_id).fetch_optional(&mut *tx).await.map_err(storage_error)?;
+            let Some(target) = target else {
+                let exists_elsewhere: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM engineering_memories WHERE memory_id = ?",
+                )
+                .bind(target_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(storage_error)?;
+                return Err(AdapterError::Validation(
+                    if exists_elsewhere > 0 {
+                        "INVALID_SCOPE"
+                    } else {
+                        "MEMORY_CONFLICT"
+                    }
+                    .into(),
+                ));
+            };
+            let target_type: String = target.try_get("memory_type").map_err(storage_error)?;
+            if target_type != memory_type {
+                return Err(AdapterError::Validation("MEMORY_CONFLICT".into()));
+            }
+            let target_status: String = target.try_get("status").map_err(storage_error)?;
+            if target_status == "superseded"
+                || target_status == "revoked"
+                || target_status == "resolved"
+                || target_status == "rejected"
+            {
+                return Err(AdapterError::Validation("MEMORY_CONFLICT".into()));
+            }
+            if target_status != status {
+                validate_status_transition(parsed_memory_type, &target_status, status, &principal)
+                    .map_err(|e| AdapterError::Validation(e.to_string()))?;
+            }
+            let has_successor: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memories WHERE work_item_id = ? AND supersedes = ?")
+                .bind(work_item_id).bind(target_id).fetch_one(&mut *tx).await.map_err(storage_error)?;
+            if has_successor > 0 {
+                return Err(AdapterError::Validation("MEMORY_CONFLICT".into()));
+            }
+            let mut ancestor = target
+                .try_get::<Option<String>, _>("supersedes")
+                .map_err(storage_error)?;
+            while let Some(ancestor_id) = ancestor {
+                if ancestor_id == memory_id {
+                    return Err(AdapterError::Validation("MEMORY_CONFLICT".into()));
+                }
+                ancestor = sqlx::query("SELECT supersedes FROM engineering_memories WHERE work_item_id = ? AND memory_id = ?")
+                    .bind(work_item_id).bind(ancestor_id).fetch_optional(&mut *tx).await.map_err(storage_error)?
+                    .ok_or_else(|| AdapterError::Validation("MEMORY_CONFLICT".into()))?
+                    .try_get("supersedes").map_err(storage_error)?;
+            }
+            sqlx::query("UPDATE engineering_memories SET status = 'superseded' WHERE work_item_id = ? AND memory_id = ?")
+                .bind(work_item_id).bind(target_id).execute(&mut *tx).await.map_err(storage_error)?;
+        }
+        let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        sqlx::query("INSERT INTO engineering_memories(memory_id,work_item_id,memory_type,schema_version,content,status,source_type,source_id,author_role,captured_at,content_hash,supersedes,type_data_json,metadata_json,security_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(memory_id).bind(work_item_id).bind(memory_type)
+            .bind(object.get("schema_version").and_then(serde_json::Value::as_i64).unwrap_or(1))
+            .bind(content).bind(status).bind(source_type).bind(source_id).bind(author_role)
+            .bind(captured_at).bind(&content_hash).bind(supersedes).bind(type_data_json)
+            .bind(metadata_json).bind(security_json).bind(&created_at)
+            .execute(&mut *tx).await.map_err(storage_error)?;
+        let receipt_id = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO engineering_memory_receipts(receipt_id,work_item_id,memory_id,content_hash,write_status,created_at) VALUES(?,?,?,?,?,?)")
+            .bind(&receipt_id).bind(work_item_id).bind(memory_id).bind(&content_hash).bind("created").bind(&created_at)
+            .execute(&mut *tx).await.map_err(storage_error)?;
+        tx.commit().await.map_err(storage_error)?;
+        Ok(
+            serde_json::json!({"memory_id":memory_id,"work_item_id":work_item_id,"content_hash":content_hash,"write_status":"created","receipt_id":receipt_id,"duplicate_of":null}),
+        )
+    }
+
+    /// Retrieve only the requested WorkItem. Missing scope and missing read
+    /// capability fail closed; legacy v0.1 rows are never promoted into records.
+    pub async fn retrieve_engineering_memory(
+        &self,
+        work_item_id: &str,
+        identity_provider: &dyn crate::engineering_memory::IdentityProvider,
+    ) -> AdapterResult<Vec<serde_json::Value>> {
+        let result = self
+            .retrieve_engineering_memory_filtered(
+                &crate::engineering_memory::EngineeringMemoryQuery {
+                    work_item_id: work_item_id.to_owned(),
+                    memory_types: None,
+                    statuses: None,
+                    findings_open_only: false,
+                    limit: 10,
+                    max_chars: None,
+                },
+                identity_provider,
+            )
+            .await?;
+        Ok(result.entries)
+    }
+
+    pub async fn retrieve_engineering_memory_filtered(
+        &self,
+        query: &crate::engineering_memory::EngineeringMemoryQuery,
+        identity_provider: &dyn crate::engineering_memory::IdentityProvider,
+    ) -> AdapterResult<crate::engineering_memory::EngineeringMemoryRetrieval> {
+        if query.work_item_id.trim().is_empty() || query.work_item_id.len() > 128 {
+            return Err(AdapterError::Validation("INVALID_SCOPE".into()));
+        }
+        if !(1..=50).contains(&query.limit) || query.max_chars.is_some_and(|n| n > 65_536) {
+            return Err(AdapterError::Validation("INVALID_CONTENT".into()));
+        }
+        let principal = identity_provider
+            .authenticate()
+            .map_err(|e| AdapterError::Validation(e.to_string()))?;
+        if !principal
+            .capabilities
+            .contains("retrieve_engineering_memory")
+        {
+            return Err(AdapterError::Validation("CAPABILITY_DENIED".into()));
+        }
+        let rows = sqlx::query("SELECT memory_id,work_item_id,memory_type,schema_version,content,status,source_type,source_id,author_role,captured_at,supersedes,type_data_json,metadata_json,security_json FROM engineering_memories WHERE work_item_id = ? ORDER BY CASE memory_type WHEN 'invariant' THEN 0 WHEN 'ruling' THEN 1 WHEN 'blocker' THEN 2 WHEN 'finding' THEN 3 WHEN 'anchor' THEN 4 WHEN 'attempt' THEN 5 ELSE 6 END, CASE WHEN memory_type IN ('invariant','ruling') THEN json_extract(type_data_json,'$.priority') END DESC, CASE WHEN memory_type IN ('invariant','ruling') THEN json_extract(type_data_json,'$.effective_at') END ASC, CASE WHEN memory_type IN ('blocker','finding') THEN CASE json_extract(type_data_json,'$.severity') WHEN 'blocker' THEN 4 WHEN 'critical' THEN 3 WHEN 'major' THEN 2 WHEN 'minor' THEN 1 ELSE 0 END END DESC, CASE status WHEN 'open' THEN 0 WHEN 'acknowledged' THEN 1 WHEN 'resolved' THEN 2 WHEN 'rejected' THEN 3 ELSE 4 END ASC, CASE WHEN memory_type = 'anchor' THEN json_extract(type_data_json,'$.checked_at') END DESC, CASE WHEN memory_type IN ('attempt','anti_pattern') THEN captured_at END DESC, memory_id COLLATE BINARY ASC")
+            .bind(&query.work_item_id).fetch_all(&self.pool).await.map_err(storage_error)?;
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut object: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+                &row.try_get::<String, _>("type_data_json")
+                    .map_err(storage_error)?,
+            )?;
+            for (field, column) in [
+                ("memory_id", "memory_id"),
+                ("work_item_id", "work_item_id"),
+                ("memory_type", "memory_type"),
+                ("content", "content"),
+                ("status", "status"),
+                ("source_type", "source_type"),
+                ("source_id", "source_id"),
+                ("author_role", "author_role"),
+                ("captured_at", "captured_at"),
+            ] {
+                object.insert(
+                    field.into(),
+                    serde_json::Value::String(row.try_get(column).map_err(storage_error)?),
+                );
+            }
+            object.insert(
+                "schema_version".into(),
+                serde_json::json!(row
+                    .try_get::<i64, _>("schema_version")
+                    .map_err(storage_error)?),
+            );
+            object.insert(
+                "supersedes".into(),
+                row.try_get::<Option<String>, _>("supersedes")
+                    .map_err(storage_error)?
+                    .map(serde_json::Value::String)
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            object.insert(
+                "metadata".into(),
+                serde_json::from_str(
+                    &row.try_get::<String, _>("metadata_json")
+                        .map_err(storage_error)?,
+                )?,
+            );
+            object.insert(
+                "security".into(),
+                serde_json::from_str(
+                    &row.try_get::<String, _>("security_json")
+                        .map_err(storage_error)?,
+                )?,
+            );
+            let record = serde_json::Value::Object(object);
+            if record
+                .get("work_item_id")
+                .and_then(serde_json::Value::as_str)
+                != Some(query.work_item_id.as_str())
+            {
+                return Err(AdapterError::Validation("SCOPE_VIOLATION".into()));
+            }
+            records.push(record);
+        }
+        records.retain(|record| {
+            let typ = record
+                .get("memory_type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let status = record
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let type_ok = query.memory_types.as_ref().is_none_or(|types| {
+                crate::engineering_memory::MemoryType::parse(typ).is_ok_and(|t| types.contains(&t))
+            });
+            let status_ok = query
+                .statuses
+                .as_ref()
+                .is_none_or(|statuses| statuses.contains(status));
+            let findings_ok = !query.findings_open_only
+                || !matches!(typ, "blocker" | "finding")
+                || matches!(status, "open" | "acknowledged");
+            type_ok && status_ok && findings_ok
+        });
+        records.truncate(query.limit);
+        let mut entries = Vec::new();
+        let mut used_chars = 0usize;
+        let mut entries_omitted = 0usize;
+        for record in records {
+            let chars = serde_json::to_string(&record)?.chars().count();
+            if query
+                .max_chars
+                .is_none_or(|budget| used_chars.saturating_add(chars) <= budget)
+            {
+                used_chars += chars;
+                entries.push(record);
+            } else {
+                entries_omitted += 1;
+            }
+        }
+        Ok(crate::engineering_memory::EngineeringMemoryRetrieval {
+            work_item_id: query.work_item_id.clone(),
+            entries_returned: entries.len(),
+            entries,
+            entries_omitted,
+            limit: query.limit,
+            max_chars: query.max_chars,
+        })
+    }
+
+    /// Deterministically compile a role-specific context from persisted records.
+    /// The requested role must equal the authenticated principal's role.
+    pub async fn compile_engineering_context(
+        &self,
+        request: &crate::engineering_memory::CompileRequest,
+        identity_provider: &dyn crate::engineering_memory::IdentityProvider,
+    ) -> AdapterResult<serde_json::Value> {
+        let principal = identity_provider
+            .authenticate()
+            .map_err(|e| AdapterError::Validation(e.to_string()))?;
+        if !principal
+            .capabilities
+            .contains("retrieve_engineering_memory")
+        {
+            return Err(AdapterError::Validation("CAPABILITY_DENIED".into()));
+        }
+        let rows = sqlx::query("SELECT memory_id,work_item_id,memory_type,schema_version,content,status,source_type,source_id,author_role,captured_at,supersedes,type_data_json,metadata_json,security_json FROM engineering_memories WHERE work_item_id = ? ORDER BY memory_id COLLATE BINARY ASC")
+            .bind(&request.work_item_id).fetch_all(&self.pool).await.map_err(storage_error)?;
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut object: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+                &row.try_get::<String, _>("type_data_json")
+                    .map_err(storage_error)?,
+            )?;
+            for (field, column) in [
+                ("memory_id", "memory_id"),
+                ("work_item_id", "work_item_id"),
+                ("memory_type", "memory_type"),
+                ("content", "content"),
+                ("status", "status"),
+                ("source_type", "source_type"),
+                ("source_id", "source_id"),
+                ("author_role", "author_role"),
+                ("captured_at", "captured_at"),
+            ] {
+                object.insert(
+                    field.into(),
+                    serde_json::Value::String(row.try_get(column).map_err(storage_error)?),
+                );
+            }
+            object.insert(
+                "schema_version".into(),
+                serde_json::json!(row
+                    .try_get::<i64, _>("schema_version")
+                    .map_err(storage_error)?),
+            );
+            object.insert(
+                "supersedes".into(),
+                row.try_get::<Option<String>, _>("supersedes")
+                    .map_err(storage_error)?
+                    .map(serde_json::Value::String)
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            object.insert(
+                "metadata".into(),
+                serde_json::from_str(
+                    &row.try_get::<String, _>("metadata_json")
+                        .map_err(storage_error)?,
+                )?,
+            );
+            object.insert(
+                "security".into(),
+                serde_json::from_str(
+                    &row.try_get::<String, _>("security_json")
+                        .map_err(storage_error)?,
+                )?,
+            );
+            records.push(serde_json::Value::Object(object));
+        }
+        crate::engineering_memory::compile_context(&records, request, &principal)
+            .map_err(|e| AdapterError::Validation(e.to_string()))
     }
 }
 
