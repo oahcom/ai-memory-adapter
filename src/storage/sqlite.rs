@@ -11,6 +11,12 @@ use uuid::Uuid;
 
 use crate::adapter::{AdapterError, AdapterResult, MemoryAdapter, MemoryEntry, Query};
 use crate::context::injector::escape_context_content;
+use crate::engineering::{
+    authorize_anchor_write, authorize_record_write, authorize_transition, compile_records,
+    content_hash, validate_work_item_id, ActorRole, Anchor, BreakerState, CompileRequest,
+    CompiledContext, EngineeringRecord, RecordInput, RecordKind, RecordStatus, Severity,
+    TransitionInput, TransitionResult,
+};
 
 /// SQLite implementation of MemoryAdapter.
 /// Maximum number of candidate records fetched from the database for scoring.
@@ -121,6 +127,15 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+
+        // v0.2 engineering memory tables. The enclosing BEGIN IMMEDIATE
+        // transaction serializes migration against other MA processes.
+        for statement in crate::storage::engineering_schema::STATEMENTS {
+            sqlx::query(statement)
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+        }
         Ok::<(), AdapterError>(())
     }
     .await;
@@ -225,6 +240,310 @@ impl SqliteStorage {
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// Creates an immutable typed engineering record.
+    /// Idempotency is enforced by UNIQUE(work_item_id, kind, content_hash).
+    pub async fn put_record(
+        &self,
+        role: ActorRole,
+        input: RecordInput,
+    ) -> AdapterResult<(Uuid, String, bool)> {
+        input.validate()?;
+        authorize_record_write(role, input.kind)?;
+
+        let hash = content_hash(&input.content);
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        let provenance = serde_json::to_string(&input.provenance)?;
+
+        let result = sqlx::query(
+            "INSERT INTO records (
+                record_id, work_item_id, kind, status, content,
+                content_hash, severity, first_seen_sha, closed_by_sha,
+                error_fingerprint, session_id, provenance_json, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+             ON CONFLICT(work_item_id, kind, content_hash) DO NOTHING",
+        )
+        .bind(id.to_string())
+        .bind(&input.work_item_id)
+        .bind(input.kind.as_str())
+        .bind(input.status.unwrap_or(RecordStatus::Open).as_str())
+        .bind(&input.content)
+        .bind(&hash)
+        .bind(input.severity.map(|s| s.as_str()))
+        .bind(&input.first_seen_sha)
+        .bind(&input.error_fingerprint)
+        .bind(&input.session_id)
+        .bind(provenance)
+        .bind(now.to_rfc3339_opts(SecondsFormat::Nanos, true))
+        .execute(&self.pool)
+        .await
+        .map_err(storage_error)?;
+
+        let inserted = result.rows_affected() == 1;
+        let record_id = if inserted {
+            id
+        } else {
+            let row = sqlx::query(
+                "SELECT record_id FROM records
+                 WHERE work_item_id = ? AND kind = ? AND content_hash = ?",
+            )
+            .bind(&input.work_item_id)
+            .bind(input.kind.as_str())
+            .bind(&hash)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(storage_error)?;
+            Uuid::parse_str(
+                &row.try_get::<String, _>("record_id")
+                    .map_err(storage_error)?,
+            )
+            .map_err(storage_error)?
+        };
+
+        Ok((record_id, hash, inserted))
+    }
+
+    /// Performs a transactional status transition and ledger insertion.
+    pub async fn transition_record(
+        &self,
+        role: ActorRole,
+        input: TransitionInput,
+    ) -> AdapterResult<TransitionResult> {
+        input.validate()?;
+
+        let mut tx = self.pool.begin().await.map_err(storage_error)?;
+        let row = sqlx::query(
+            "SELECT kind, status FROM records
+             WHERE record_id = ? AND work_item_id = ?",
+        )
+        .bind(input.record_id.to_string())
+        .bind(&input.work_item_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(|| {
+            AdapterError::InvalidTransition("record does not exist in requested WorkItem".into())
+        })?;
+
+        let kind_text: String = row.try_get("kind").map_err(storage_error)?;
+        let status_text: String = row.try_get("status").map_err(storage_error)?;
+        let kind = parse_record_kind(&kind_text)?;
+        let current = parse_record_status(&status_text)?;
+
+        if current != input.from || !crate::engineering::legal_transition(current, input.to) {
+            return Err(AdapterError::InvalidTransition(format!(
+                "persisted state is {}, requested from {} to {}",
+                current.as_str(),
+                input.from.as_str(),
+                input.to.as_str()
+            )));
+        }
+
+        authorize_transition(role, kind, input.to)?;
+
+        let transition_id = Uuid::new_v4();
+        let now = Utc::now();
+        let provenance_json = serde_json::to_string(&input.provenance)?;
+
+        let update = sqlx::query(
+            "UPDATE records
+             SET status = ?,
+                 closed_by_sha = CASE
+                    WHEN kind = 'FINDING' AND ? = 'CLOSED' THEN ?
+                    ELSE closed_by_sha
+                 END
+             WHERE record_id = ? AND work_item_id = ? AND status = ?",
+        )
+        .bind(input.to.as_str())
+        .bind(input.to.as_str())
+        .bind(&input.artifact_sha)
+        .bind(input.record_id.to_string())
+        .bind(&input.work_item_id)
+        .bind(input.from.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+
+        if update.rows_affected() != 1 {
+            return Err(AdapterError::InvalidTransition(
+                "record state changed concurrently".into(),
+            ));
+        }
+
+        sqlx::query(
+            "INSERT INTO transitions (
+                transition_id, work_item_id, record_id, from_status,
+                to_status, artifact_sha, provenance_json, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(transition_id.to_string())
+        .bind(&input.work_item_id)
+        .bind(input.record_id.to_string())
+        .bind(input.from.as_str())
+        .bind(input.to.as_str())
+        .bind(&input.artifact_sha)
+        .bind(provenance_json)
+        .bind(now.to_rfc3339_opts(SecondsFormat::Nanos, true))
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+
+        tx.commit().await.map_err(storage_error)?;
+
+        Ok(TransitionResult {
+            transition_id,
+            record_id: input.record_id,
+            from: input.from,
+            to: input.to,
+            artifact_sha: input.artifact_sha,
+        })
+    }
+
+    /// Atomically advances the authoritative Anchor fencing token.
+    pub async fn set_anchor(&self, role: ActorRole, anchor: Anchor) -> AdapterResult<()> {
+        authorize_anchor_write(role)?;
+        anchor.validate()?;
+
+        let provenance = serde_json::to_string(&anchor.provenance)?;
+        let result = sqlx::query(
+            "INSERT INTO anchors (
+                work_item_id, repo, branch, base_sha, head_sha,
+                ci_state, fencing_token, provenance_json, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(work_item_id) DO UPDATE SET
+                repo = excluded.repo,
+                branch = excluded.branch,
+                base_sha = excluded.base_sha,
+                head_sha = excluded.head_sha,
+                ci_state = excluded.ci_state,
+                fencing_token = excluded.fencing_token,
+                provenance_json = excluded.provenance_json,
+                updated_at = excluded.updated_at
+             WHERE excluded.fencing_token > anchors.fencing_token",
+        )
+        .bind(&anchor.work_item_id)
+        .bind(&anchor.repo)
+        .bind(&anchor.branch)
+        .bind(&anchor.base_sha)
+        .bind(&anchor.head_sha)
+        .bind(anchor.ci_state.as_str())
+        .bind(anchor.fencing_token)
+        .bind(provenance)
+        .bind(
+            anchor
+                .updated_at
+                .to_rfc3339_opts(SecondsFormat::Nanos, true),
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(storage_error)?;
+
+        if result.rows_affected() != 1 {
+            return Err(AdapterError::StaleFencingToken(
+                anchor.fencing_token.to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the single current Anchor for one WorkItem.
+    pub async fn get_anchor(&self, work_item_id: &str) -> AdapterResult<Option<Anchor>> {
+        validate_work_item_id(work_item_id)?;
+        let row = sqlx::query("SELECT * FROM anchors WHERE work_item_id = ?")
+            .bind(work_item_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage_error)?;
+        row.map(|row| decode_anchor(&row)).transpose()
+    }
+
+    /// Retrieves records using a mandatory WorkItem predicate.
+    /// Reviewer filtering occurs in SQL, before record bodies are decoded.
+    pub async fn list_compile_records(
+        &self,
+        request: &CompileRequest,
+    ) -> AdapterResult<Vec<EngineeringRecord>> {
+        validate_work_item_id(&request.work_item_id)?;
+        if request.budget_chars == 0 {
+            return Err(AdapterError::InvalidBudget(
+                "budget_chars must be greater than zero".into(),
+            ));
+        }
+        let sql = if request.role == crate::engineering::CompileRole::Reviewer {
+            "SELECT * FROM records
+             WHERE work_item_id = ?
+               AND kind IN ('INVARIANT', 'FINDING', 'CHECK_OUTPUT')
+             ORDER BY created_at ASC, record_id ASC"
+        } else {
+            "SELECT * FROM records
+             WHERE work_item_id = ?
+             ORDER BY created_at ASC, record_id ASC"
+        };
+        let rows = sqlx::query(sql)
+            .bind(&request.work_item_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage_error)?;
+
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            let record = decode_engineering_record(&row)?;
+            if record.work_item_id != request.work_item_id {
+                return Err(AdapterError::Storage(
+                    "record violates WorkItem scope".into(),
+                ));
+            }
+            records.push(record);
+        }
+        Ok(records)
+    }
+
+    /// Compiles role-isolated, deterministic, bounded engineering context.
+    pub async fn compile_context(&self, request: CompileRequest) -> AdapterResult<CompiledContext> {
+        let records = self.list_compile_records(&request).await?;
+        let anchor = self.get_anchor(&request.work_item_id).await?;
+        compile_records(&request, records, anchor)
+    }
+
+    /// Computes deterministic breaker counters from persisted records.
+    pub async fn breaker_state(&self, work_item_id: &str) -> AdapterResult<BreakerState> {
+        validate_work_item_id(work_item_id)?;
+        let row = sqlx::query(
+            "SELECT
+                COALESCE(SUM(CASE WHEN kind = 'ATTEMPT' THEN 1 ELSE 0 END), 0) AS fix_rounds,
+                COALESCE(SUM(CASE WHEN kind = 'FINDING' AND status = 'OPEN'
+                    AND severity = 'BLOCKER' THEN 1 ELSE 0 END), 0) AS open_blocker,
+                COALESCE(SUM(CASE WHEN kind = 'FINDING' AND status = 'OPEN'
+                    AND severity = 'MAJOR' THEN 1 ELSE 0 END), 0) AS open_major
+             FROM records WHERE work_item_id = ?",
+        )
+        .bind(work_item_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        let fingerprint_row = sqlx::query(
+            "SELECT COUNT(*) AS repeated FROM (
+                SELECT error_fingerprint FROM records
+                WHERE work_item_id = ?
+                  AND kind IN ('ATTEMPT', 'ANTIPATTERN')
+                  AND error_fingerprint IS NOT NULL
+                GROUP BY error_fingerprint HAVING COUNT(*) >= 2
+             )",
+        )
+        .bind(work_item_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(storage_error)?;
+
+        Ok(BreakerState {
+            work_item_id: work_item_id.to_owned(),
+            fix_rounds: row.try_get("fix_rounds").map_err(storage_error)?,
+            open_blocker: row.try_get("open_blocker").map_err(storage_error)?,
+            open_major: row.try_get("open_major").map_err(storage_error)?,
+            fingerprint_repeats: fingerprint_row.try_get("repeated").map_err(storage_error)?,
+        })
     }
 }
 
@@ -442,6 +761,109 @@ impl MemoryAdapter for SqliteStorage {
 
         Ok(context)
     }
+}
+
+fn parse_record_kind(value: &str) -> AdapterResult<RecordKind> {
+    match value {
+        "INVARIANT" => Ok(RecordKind::Invariant),
+        "RULING" => Ok(RecordKind::Ruling),
+        "FINDING" => Ok(RecordKind::Finding),
+        "ATTEMPT" => Ok(RecordKind::Attempt),
+        "ANTIPATTERN" => Ok(RecordKind::Antipattern),
+        "ANCHOR" => Ok(RecordKind::Anchor),
+        "CHECK_OUTPUT" => Ok(RecordKind::CheckOutput),
+        "NOTE" => Ok(RecordKind::Note),
+        _ => Err(AdapterError::InvalidRecord(format!(
+            "unknown kind: {value}"
+        ))),
+    }
+}
+
+fn parse_record_status(value: &str) -> AdapterResult<RecordStatus> {
+    match value {
+        "OPEN" => Ok(RecordStatus::Open),
+        "CLOSED" => Ok(RecordStatus::Closed),
+        "SUPERSEDED" => Ok(RecordStatus::Superseded),
+        _ => Err(AdapterError::InvalidRecord(format!(
+            "unknown status: {value}"
+        ))),
+    }
+}
+
+fn parse_severity(value: Option<String>) -> AdapterResult<Option<Severity>> {
+    match value.as_deref() {
+        None => Ok(None),
+        Some("BLOCKER") => Ok(Some(Severity::Blocker)),
+        Some("MAJOR") => Ok(Some(Severity::Major)),
+        Some("MINOR") => Ok(Some(Severity::Minor)),
+        Some(other) => Err(AdapterError::InvalidRecord(format!(
+            "unknown severity: {other}"
+        ))),
+    }
+}
+
+fn parse_ci_state(value: &str) -> AdapterResult<crate::engineering::CiState> {
+    use crate::engineering::CiState;
+    match value {
+        "UNKNOWN" => Ok(CiState::Unknown),
+        "PASS" => Ok(CiState::Pass),
+        "FAIL" => Ok(CiState::Fail),
+        "RUNNING" => Ok(CiState::Running),
+        _ => Err(AdapterError::InvalidAnchor(format!(
+            "unknown ci_state: {value}"
+        ))),
+    }
+}
+
+fn decode_engineering_record(row: &sqlx::sqlite::SqliteRow) -> AdapterResult<EngineeringRecord> {
+    use crate::engineering::RecordProvenance;
+    let record = EngineeringRecord {
+        record_id: Uuid::parse_str(
+            &row.try_get::<String, _>("record_id")
+                .map_err(storage_error)?,
+        )
+        .map_err(storage_error)?,
+        work_item_id: row.try_get("work_item_id").map_err(storage_error)?,
+        kind: parse_record_kind(&row.try_get::<String, _>("kind").map_err(storage_error)?)?,
+        status: parse_record_status(&row.try_get::<String, _>("status").map_err(storage_error)?)?,
+        content: row.try_get("content").map_err(storage_error)?,
+        content_hash: row.try_get("content_hash").map_err(storage_error)?,
+        severity: parse_severity(row.try_get("severity").map_err(storage_error)?)?,
+        first_seen_sha: row.try_get("first_seen_sha").map_err(storage_error)?,
+        closed_by_sha: row.try_get("closed_by_sha").map_err(storage_error)?,
+        error_fingerprint: row.try_get("error_fingerprint").map_err(storage_error)?,
+        session_id: row.try_get("session_id").map_err(storage_error)?,
+        provenance: serde_json::from_str::<RecordProvenance>(
+            &row.try_get::<String, _>("provenance_json")
+                .map_err(storage_error)?,
+        )?,
+        created_at: parse_timestamp(row.try_get("created_at").map_err(storage_error)?)?,
+    };
+    record.validate()?;
+    Ok(record)
+}
+
+fn decode_anchor(row: &sqlx::sqlite::SqliteRow) -> AdapterResult<Anchor> {
+    use crate::engineering::RecordProvenance;
+    let anchor = Anchor {
+        work_item_id: row.try_get("work_item_id").map_err(storage_error)?,
+        repo: row.try_get("repo").map_err(storage_error)?,
+        branch: row.try_get("branch").map_err(storage_error)?,
+        base_sha: row.try_get("base_sha").map_err(storage_error)?,
+        head_sha: row.try_get("head_sha").map_err(storage_error)?,
+        ci_state: parse_ci_state(
+            &row.try_get::<String, _>("ci_state")
+                .map_err(storage_error)?,
+        )?,
+        fencing_token: row.try_get("fencing_token").map_err(storage_error)?,
+        provenance: serde_json::from_str::<RecordProvenance>(
+            &row.try_get::<String, _>("provenance_json")
+                .map_err(storage_error)?,
+        )?,
+        updated_at: parse_timestamp(row.try_get("updated_at").map_err(storage_error)?)?,
+    };
+    anchor.validate()?;
+    Ok(anchor)
 }
 
 fn storage_error(error: impl std::fmt::Display) -> AdapterError {

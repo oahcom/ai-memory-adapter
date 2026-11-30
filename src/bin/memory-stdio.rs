@@ -8,6 +8,9 @@
 //! Subsequent input is never processed. The client does not have to close stdin.
 //! Exactly one JSON response line is written to stdout; diagnostics go to stderr.
 
+#[path = "memory-stdio/v02_dispatch.rs"]
+mod v02_dispatch;
+
 use std::io::{BufRead, Cursor, Read, Write};
 
 use ai_memory_adapter::{
@@ -41,6 +44,15 @@ const MAX_RESULTS: usize = 50;
 const MAX_RESPONSE_BYTES: usize = 65_536;
 const MAX_REQUEST_ID_BYTES: usize = 128;
 const MAX_JSON_DEPTH: usize = 64;
+/// v0.2-only operations, routed through `v02_dispatch`.
+const V02_OPERATIONS: [&str; 6] = [
+    "record.put",
+    "record.transition",
+    "anchor.set",
+    "anchor.get",
+    "compile_context",
+    "breaker_state",
+];
 
 /// A protocol-level failure, rendered as the contract error envelope.
 struct Failure {
@@ -293,7 +305,9 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     };
-    if version != CONTRACT_VERSION {
+    // v0.2 is additive: a v0.2-capable adapter accepts both "0.1" and "0.2".
+    // v0.1 requests keep their exact v0.1 semantics and response version.
+    if version != CONTRACT_VERSION && version != v02_dispatch::V02_VERSION {
         return error_response(
             request_id,
             &Failure::new(
@@ -327,7 +341,21 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     };
-    if operation != "store" && operation != "retrieve" {
+    let is_v02_op = V02_OPERATIONS.contains(&operation);
+    // A v0.1 request must not invoke a v0.2-only operation.
+    if version == CONTRACT_VERSION && is_v02_op {
+        return error_response(
+            request_id,
+            &Failure::new(
+                "INVALID_OPERATION",
+                format!("operation {operation} requires contract_version 0.2"),
+            ),
+        );
+    }
+    if operation != "store"
+        && operation != "retrieve"
+        && !(version == v02_dispatch::V02_VERSION && is_v02_op)
+    {
         return error_response(
             request_id,
             &Failure::new(
@@ -398,6 +426,12 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
                 "limit exceeds the 50-result protocol limit",
             ),
         );
+    }
+
+    // v0.2-only operations produce a self-contained envelope (with a "0.2"
+    // contract_version) and bypass the v0.1 result/error rendering below.
+    if version == v02_dispatch::V02_VERSION && V02_OPERATIONS.contains(&operation) {
+        return v02_dispatch::handle(request_id, operation, payload, db_path, storage).await;
     }
 
     let result = if operation == "store" {
