@@ -157,7 +157,7 @@ Every request MUST use the following envelope:
   "request_id": "req-20261130-context-source-0001",
   "payload": {
     "scope": {
-      "work_item_id": "AID-2026-999",
+      "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
       "repository": "oahcom/ai-memory-adapter"
     },
     "filter": {
@@ -1419,22 +1419,24 @@ Request example:
   "contract_version": "0.2",
   "operation": "store",
   "request_id": "req-20261130-0001",
-  "scope": {
-    "work_item_id": "AID-2026-999",
-    "repository": "oahcom/ai-memory-adapter"
-  },
-  "memory": {
-    "memory_id": "mem-20261130-0001",
-    "record_type": "Finding",
-    "record_id": "finding-20261130-0001",
-    "content_hash": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-    "payload": {
-      "title": "Receipt replay must preserve original memory identity",
-      "status": "open"
+  "payload": {
+    "scope": {
+      "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
+      "repository": "oahcom/ai-memory-adapter"
     },
-    "provenance": {
-      "source": "work_item",
-      "work_item_id": "AID-2026-999"
+    "memory": {
+      "memory_id": "mem-20261130-0001",
+      "record_type": "Finding",
+      "record_id": "finding-20261130-0001",
+      "content_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "payload": {
+        "title": "Receipt replay must preserve original memory identity",
+        "status": "open"
+      },
+      "provenance": {
+        "source": "work_item",
+        "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000"
+      }
     }
   }
 }

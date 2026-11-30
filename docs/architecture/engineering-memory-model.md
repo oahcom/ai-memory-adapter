@@ -674,7 +674,7 @@ CREATE TABLE engineering_memory_receipts (
 
     created_at TEXT NOT NULL,
 
-    UNIQUE(work_item_id, request_id),
+    UNIQUE(scope_key, request_id),
 
     FOREIGN KEY(memory_id)
         REFERENCES engineering_memories(memory_id)
