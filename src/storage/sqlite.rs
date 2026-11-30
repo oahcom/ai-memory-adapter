@@ -53,6 +53,21 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .await
         .map_err(storage_error)?;
 
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS memory_idempotency (
+                idempotency_key TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                payload_digest TEXT NOT NULL,
+                memory_id TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(memory_id) REFERENCES memories(id) ON DELETE CASCADE
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
         // This check intentionally happens after BEGIN IMMEDIATE. Another process
         // may have migrated while this connection was waiting for the write lock.
         let columns = sqlx::query("PRAGMA table_info(memories)")
@@ -225,6 +240,94 @@ impl SqliteStorage {
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// Persist a memory and its idempotency receipt in one SQLite transaction.
+    /// A replay returns the original UUID only when key, work item, session and
+    /// digest all match; a mismatched binding never reveals the prior receipt.
+    pub async fn store_idempotent(
+        &self,
+        entry: MemoryEntry,
+        idempotency_key: &str,
+        payload_digest: &str,
+    ) -> AdapterResult<Uuid> {
+        entry.validate()?;
+        let work_item_id = entry.work_item_id.as_deref().ok_or_else(|| {
+            AdapterError::Validation("idempotent store requires work_item_id".into())
+        })?;
+        if idempotency_key.trim().is_empty() || payload_digest.trim().is_empty() {
+            return Err(AdapterError::Validation(
+                "idempotency_key and payload_digest are required".into(),
+            ));
+        }
+        let mut tx = self.pool.begin().await.map_err(storage_error)?;
+        let prior = sqlx::query(
+            "SELECT work_item_id, session_id, payload_digest, memory_id FROM memory_idempotency WHERE idempotency_key = ?",
+        )
+        .bind(idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+        if let Some(row) = prior {
+            let matches = row
+                .try_get::<String, _>("work_item_id")
+                .map_err(storage_error)?
+                == work_item_id
+                && row
+                    .try_get::<String, _>("session_id")
+                    .map_err(storage_error)?
+                    == entry.session_id
+                && row
+                    .try_get::<String, _>("payload_digest")
+                    .map_err(storage_error)?
+                    == payload_digest;
+            if !matches {
+                return Err(AdapterError::Validation("IDEMPOTENCY_CONFLICT".into()));
+            }
+            let id: String = row.try_get("memory_id").map_err(storage_error)?;
+            tx.commit().await.map_err(storage_error)?;
+            return Uuid::parse_str(&id)
+                .map_err(|e| AdapterError::Storage(format!("invalid receipt UUID: {e}")));
+        }
+        let embedding_json = entry
+            .embedding
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let metadata_json = serde_json::to_string(&entry.metadata)?;
+        sqlx::query("INSERT INTO memories (id, session_id, work_item_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(entry.id.to_string()).bind(&entry.session_id).bind(&entry.work_item_id)
+            .bind(&entry.content).bind(embedding_json).bind(metadata_json)
+            .bind(entry.created_at.to_rfc3339_opts(SecondsFormat::Nanos, true))
+            .bind(entry.access_count)
+            .bind(entry.last_accessed.to_rfc3339_opts(SecondsFormat::Nanos, true))
+            .execute(&mut *tx).await.map_err(storage_error)?;
+        sqlx::query("INSERT INTO memory_idempotency (idempotency_key, work_item_id, session_id, payload_digest, memory_id, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(idempotency_key).bind(work_item_id).bind(&entry.session_id)
+            .bind(payload_digest).bind(entry.id.to_string())
+            .bind(Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true))
+            .execute(&mut *tx).await.map_err(storage_error)?;
+        tx.commit().await.map_err(storage_error)?;
+        Ok(entry.id)
+    }
+
+    /// Scope-bound, read-only reconciliation of a durable store receipt.
+    pub async fn get_store_status(
+        &self,
+        work_item_id: &str,
+        session_id: &str,
+        idempotency_key: &str,
+        payload_digest: &str,
+    ) -> AdapterResult<Option<Uuid>> {
+        let row = sqlx::query("SELECT memory_id FROM memory_idempotency WHERE work_item_id = ? AND session_id = ? AND idempotency_key = ? AND payload_digest = ?")
+            .bind(work_item_id).bind(session_id).bind(idempotency_key).bind(payload_digest)
+            .fetch_optional(&self.pool).await.map_err(storage_error)?;
+        row.map(|r| {
+            let id: String = r.try_get("memory_id").map_err(storage_error)?;
+            Uuid::parse_str(&id)
+                .map_err(|e| AdapterError::Storage(format!("invalid receipt UUID: {e}")))
+        })
+        .transpose()
     }
 }
 
@@ -692,6 +795,53 @@ mod tests {
             access_count: 0,
             last_accessed: now,
         }
+    }
+
+    #[tokio::test]
+    async fn idempotent_store_replays_receipt_and_enforces_scope() {
+        let (storage, path) = open_test_db("idempotency_receipt").await;
+        let mut entry = test_entry("session-a", "durable memory");
+        entry.work_item_id = Some("work-a".into());
+        let id = storage
+            .store_idempotent(entry.clone(), "stable-key", "sha256:one")
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .store_idempotent(entry.clone(), "stable-key", "sha256:one")
+                .await
+                .unwrap(),
+            id
+        );
+        assert!(storage
+            .store_idempotent(entry.clone(), "stable-key", "sha256:two")
+            .await
+            .is_err());
+        assert_eq!(
+            storage
+                .get_store_status("work-a", "session-a", "stable-key", "sha256:one")
+                .await
+                .unwrap(),
+            Some(id)
+        );
+        assert_eq!(
+            storage
+                .get_store_status("work-b", "session-a", "stable-key", "sha256:one")
+                .await
+                .unwrap(),
+            None
+        );
+        drop(storage);
+        let reopened = SqliteStorage::open(&path).await.unwrap();
+        assert_eq!(
+            reopened
+                .get_store_status("work-a", "session-a", "stable-key", "sha256:one")
+                .await
+                .unwrap(),
+            Some(id)
+        );
+        drop(reopened);
+        remove_db_files(&path);
     }
 
     async fn open_test_db(name: &str) -> (SqliteStorage, std::path::PathBuf) {
