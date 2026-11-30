@@ -1,4 +1,4 @@
-//! JSON-over-stdio entrypoint for the MA contract v0.1 (T154-18).
+//! JSON-over-stdio entrypoint for the MA contract v0.1/v0.2.
 //!
 //! Invocation: `memory-stdio --db <path>`; `MA_SQLITE_PATH` is the fallback.
 //!
@@ -22,7 +22,10 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-const CONTRACT_VERSION: &str = "0.1";
+const DEFAULT_CONTRACT_VERSION: &str = "0.1";
+const V01_CONTRACT_VERSION: &str = "0.1";
+const V02_CONTRACT_VERSION: &str = "0.2";
+
 /// Reserved metadata key that carries SO provenance (contract §7).
 const PROVENANCE_KEY: &str = "_so_contract";
 const SOURCE_TYPES: [&str; 4] = [
@@ -30,6 +33,13 @@ const SOURCE_TYPES: [&str; 4] = [
     "user_instruction",
     "execution_result",
     "external_reference",
+];
+const V02_ONLY_OPERATIONS: [&str; 5] = [
+    "store_typed",
+    "retrieve_typed",
+    "compile_context",
+    "record_convergence",
+    "retrieve_convergence",
 ];
 const DEFAULT_LIMIT: usize = 10;
 const DEFAULT_THRESHOLD: f32 = 0.34;
@@ -70,8 +80,8 @@ async fn main() {
     let mut stdout = std::io::stdout().lock();
     let mut storage = None;
 
-    // Contract v0.1 is deliberately one request per process invocation: only the
-    // first request frame is read, and a second request is never executed.
+    // Only the first request frame is read, and a second request is never
+    // executed. A complete first line does not require stdin EOF.
     let line = match read_request() {
         Ok(line) => line,
         Err(error) => {
@@ -82,6 +92,7 @@ async fn main() {
 
     let response = if line == "{\"__frame_too_large\":true}" {
         error_response(
+            DEFAULT_CONTRACT_VERSION,
             "",
             &Failure::new(
                 "INVALID_REQUEST",
@@ -90,25 +101,32 @@ async fn main() {
         )
     } else if line == "{\"__invalid_utf8\":true}" {
         error_response(
+            DEFAULT_CONTRACT_VERSION,
             "",
             &Failure::new("INVALID_REQUEST", "request frame must be valid UTF-8"),
         )
     } else if line.trim().is_empty() {
         error_response(
+            DEFAULT_CONTRACT_VERSION,
             "",
             &Failure::new("INVALID_REQUEST", "one request line is required"),
         )
     } else {
         match serde_json::from_str::<Value>(&line) {
-            Ok(request) if !json_depth_within(&request, 1) => error_response(
-                "",
-                &Failure::new(
-                    "INVALID_REQUEST",
-                    format!("JSON nesting exceeds {MAX_JSON_DEPTH} levels"),
-                ),
-            ),
+            Ok(request) if !json_depth_within(&request, 1) => {
+                let version = response_version(&request);
+                error_response(
+                    &version,
+                    request_id(&request),
+                    &Failure::new(
+                        "INVALID_REQUEST",
+                        format!("JSON nesting exceeds {MAX_JSON_DEPTH} levels"),
+                    ),
+                )
+            }
             Ok(request) => handle(request, &db_path, &mut storage).await,
             Err(error) => error_response(
+                DEFAULT_CONTRACT_VERSION,
                 "",
                 &Failure::new(
                     "INVALID_REQUEST",
@@ -121,11 +139,10 @@ async fn main() {
     let response = if json_depth_within(&response, 1) {
         response
     } else {
-        let request_id = response
-            .get("request_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let version = response_version(&response);
+        let request_id = request_id(&response);
         error_response(
+            &version,
             request_id,
             &Failure::new(
                 "SERIALIZATION_ERROR",
@@ -144,11 +161,10 @@ async fn main() {
     let rendered = match response_len {
         Some(length) => response_buffer[..length].to_vec(),
         None => {
-            let request_id = response
-                .get("request_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let version = response_version(&response);
+            let request_id = request_id(&response);
             let fallback = error_response(
+                &version,
                 request_id,
                 &Failure::new(
                     "SERIALIZATION_ERROR",
@@ -168,6 +184,26 @@ async fn main() {
         eprintln!("memory-stdio: stdout write failed");
         std::process::exit(2);
     }
+}
+
+/// Return the request's protocol version for response correlation.
+///
+/// The executable version is never used as the protocol version. Missing or
+/// non-string values use the v0.1 fallback; string values are echoed exactly,
+/// including unsupported versions.
+fn response_version(value: &Value) -> String {
+    value
+        .get("contract_version")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_CONTRACT_VERSION)
+        .to_owned()
+}
+
+fn request_id(value: &Value) -> &str {
+    value
+        .get("request_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
 }
 
 /// Enforce the shared SO/MA JSON structural depth ceiling before handling or
@@ -243,18 +279,18 @@ fn database_path() -> Result<String, String> {
     Ok(path)
 }
 
-fn ok_response(request_id: &str, result: Value) -> Value {
+fn ok_response(version: &str, request_id: &str, result: Value) -> Value {
     json!({
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": version,
         "request_id": request_id,
         "ok": true,
         "result": result,
     })
 }
 
-fn error_response(request_id: &str, failure: &Failure) -> Value {
+fn error_response(version: &str, request_id: &str, failure: &Failure) -> Value {
     json!({
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": version,
         "request_id": request_id,
         "ok": false,
         "error": {
@@ -273,8 +309,10 @@ fn is_retryable(code: &str) -> bool {
 }
 
 async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorage>) -> Value {
+    let version = response_version(&request);
     let Some(object) = request.as_object() else {
         return error_response(
+            &version,
             "",
             &Failure::new("INVALID_REQUEST", "request must be a JSON object"),
         );
@@ -284,8 +322,9 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    let Some(version) = object.get("contract_version").and_then(Value::as_str) else {
+    let Some(request_version) = object.get("contract_version").and_then(Value::as_str) else {
         return error_response(
+            &version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -293,17 +332,22 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     };
-    if version != CONTRACT_VERSION {
+    if request_version != V01_CONTRACT_VERSION && request_version != V02_CONTRACT_VERSION {
         return error_response(
+            &version,
             request_id,
             &Failure::new(
                 "UNSUPPORTED_VERSION",
-                format!("unsupported contract_version: {version}"),
+                format!("unsupported contract_version: {request_version}"),
             ),
         );
     }
+
+    // Preserve the v0.1 request_id validation and its position in the
+    // envelope-validation sequence.
     if request_id.trim().is_empty() {
         return error_response(
+            &version,
             "",
             &Failure::new(
                 "INVALID_REQUEST",
@@ -313,6 +357,7 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
     }
     if request_id.len() > MAX_REQUEST_ID_BYTES {
         return error_response(
+            &version,
             "",
             &Failure::new("INVALID_REQUEST", "request_id exceeds the 128-byte limit"),
         );
@@ -320,6 +365,7 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
 
     let Some(operation) = object.get("operation").and_then(Value::as_str) else {
         return error_response(
+            &version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -327,8 +373,31 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     };
+
+    let is_v02_only = V02_ONLY_OPERATIONS.contains(&operation);
+    if is_v02_only && request_version != V02_CONTRACT_VERSION {
+        return error_response(
+            &version,
+            request_id,
+            &Failure::new(
+                "INVALID_OPERATION",
+                format!("operation {operation} requires contract_version 0.2"),
+            ),
+        );
+    }
+    if is_v02_only {
+        return error_response(
+            &version,
+            request_id,
+            &Failure::new(
+                "INVALID_OPERATION",
+                format!("operation {operation} is registered but not implemented"),
+            ),
+        );
+    }
     if operation != "store" && operation != "retrieve" {
         return error_response(
+            &version,
             request_id,
             &Failure::new(
                 "INVALID_OPERATION",
@@ -339,6 +408,7 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
 
     let Some(payload) = object.get("payload").and_then(Value::as_object) else {
         return error_response(
+            &version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -353,6 +423,7 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
         .is_some_and(|m| m.len() > MAX_METADATA_PROPERTIES)
     {
         return error_response(
+            &version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -367,6 +438,7 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             .is_some_and(|v| v.len() > MAX_CONTENT_BYTES)
     {
         return error_response(
+            &version,
             request_id,
             &Failure::new(
                 "INVALID_CONTENT",
@@ -381,6 +453,7 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             .is_some_and(|v| v.len() > MAX_QUERY_BYTES)
     {
         return error_response(
+            &version,
             request_id,
             &Failure::new("INVALID_REQUEST", "query exceeds the 8192-byte UTF-8 limit"),
         );
@@ -392,6 +465,7 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             .is_some_and(|v| v > MAX_RESULTS as u64)
     {
         return error_response(
+            &version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -407,8 +481,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
     };
 
     match result {
-        Ok(result) => ok_response(request_id, result),
-        Err(failure) => error_response(request_id, &failure),
+        Ok(result) => ok_response(&version, request_id, result),
+        Err(failure) => error_response(&version, request_id, &failure),
     }
 }
 
@@ -598,9 +672,6 @@ async fn retrieve(
                 .pointer("/_so_contract/provenance")
                 .filter(|value| value.is_object())
                 .cloned()
-                // Contract §10: `provenance` is an object. A record written
-                // outside this binary carries no SO provenance; `{}` keeps the
-                // field's shape instead of leaking a `null`.
                 .unwrap_or_else(|| json!({})),
             "created_at": created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
             "score": score,
@@ -682,8 +753,6 @@ fn is_utc_rfc3339_timestamp(value: &str) -> bool {
             return false;
         }
     }
-    // Python datetime (the SO client representation) supports years 1..9999
-    // and seconds 00..59, but not year zero or leap-second 60.
     if &bytes[0..4] == b"0000" || bytes[17] > b'5' {
         return false;
     }
@@ -793,10 +862,39 @@ mod tests {
 
     #[test]
     fn error_envelope_carries_condition_derived_retryable() {
-        let transient = error_response("r1", &Failure::new("ADAPTER_TIMEOUT", "slow"));
+        let transient = error_response(
+            V01_CONTRACT_VERSION,
+            "r1",
+            &Failure::new("ADAPTER_TIMEOUT", "slow"),
+        );
         assert_eq!(transient["error"]["retryable"], Value::Bool(true));
-        let permanent = error_response("r1", &Failure::new("STORAGE_ERROR", "disk"));
+        let permanent = error_response(
+            V01_CONTRACT_VERSION,
+            "r1",
+            &Failure::new("STORAGE_ERROR", "disk"),
+        );
         assert_eq!(permanent["error"]["retryable"], Value::Bool(false));
+    }
+
+    #[test]
+    fn response_version_echoes_request_and_defaults_to_v01() {
+        assert_eq!(
+            response_version(&json!({"contract_version": "0.2"})),
+            "0.2"
+        );
+        assert_eq!(
+            response_version(&json!({"contract_version": "0.1"})),
+            "0.1"
+        );
+        assert_eq!(
+            response_version(&json!({"contract_version": "9.9"})),
+            "9.9"
+        );
+        assert_eq!(response_version(&json!({})), "0.1");
+        assert_eq!(
+            response_version(&json!({"contract_version": null})),
+            "0.1"
+        );
     }
 }
 

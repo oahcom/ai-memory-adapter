@@ -1453,3 +1453,583 @@ fn retrieve_query_exact_utf8_byte_limit_is_accepted() {
     let response = response(&invoke(&db, &request.to_string()));
     assert_eq!(response["ok"], Value::Bool(true));
 }
+
+// V2-AT-001: the v0.1 Store operation retains its original behavior.
+#[test]
+fn legacy_v01_store_unchanged() {
+    let db = database_path("v2-at-001");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    let stored = response(&invoke(
+        &db,
+        &store_request(
+            "req_legacy_store",
+            &item,
+            "session-legacy",
+            "legacy migration completed",
+        ),
+    ));
+
+    assert_eq!(stored["contract_version"], "0.1");
+    assert_eq!(stored["request_id"], "req_legacy_store");
+    assert_eq!(stored["ok"], Value::Bool(true));
+    assert!(Uuid::parse_str(
+        stored["result"]["memory_id"]
+            .as_str()
+            .expect("memory_id")
+    )
+    .is_ok());
+
+    let retrieved = response(&invoke(
+        &db,
+        &retrieve_request("req_legacy_verify", &item, None),
+    ));
+    let entries = retrieved["result"]["entries"]
+        .as_array()
+        .expect("entries array");
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["work_item_id"], item);
+    assert_eq!(entries[0]["session_id"], "session-legacy");
+    assert_eq!(entries[0]["content"], "legacy migration completed");
+    assert_eq!(
+        entries[0].as_object().map(serde_json::Map::len),
+        Some(7)
+    );
+}
+
+// V2-AT-002: the v0.1 Retrieve operation retains its original response shape.
+#[test]
+fn legacy_v01_retrieve_unchanged() {
+    let db = database_path("v2-at-002");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    let stored = response(&invoke(
+        &db,
+        &store_request(
+            "req_legacy_retrieve_store",
+            &item,
+            "session-legacy",
+            "legacy retrieve content",
+        ),
+    ));
+
+    let retrieved = response(&invoke(
+        &db,
+        &retrieve_request("req_legacy_retrieve", &item, None),
+    ));
+
+    assert_eq!(retrieved["contract_version"], "0.1");
+    assert_eq!(retrieved["request_id"], "req_legacy_retrieve");
+    assert_eq!(retrieved["ok"], Value::Bool(true));
+
+    let entries = retrieved["result"]["entries"]
+        .as_array()
+        .expect("entries array");
+    assert_eq!(entries.len(), 1);
+
+    let entry = &entries[0];
+    assert_eq!(entry.as_object().map(serde_json::Map::len), Some(7));
+    assert_eq!(entry["memory_id"], stored["result"]["memory_id"]);
+    assert_eq!(entry["work_item_id"], item);
+    assert_eq!(entry["session_id"], "session-legacy");
+    assert_eq!(entry["content"], "legacy retrieve content");
+    assert!(entry["provenance"].is_object());
+    assert!(entry["created_at"].as_str().is_some());
+    assert!(entry["score"].as_f64().is_some());
+    assert_eq!(retrieved["result"]["entries_included"], 1);
+    assert_eq!(retrieved["result"]["entries_omitted"], 0);
+}
+
+// V2-AT-003: the v0.1 session filter remains scoped to its WorkItem.
+#[test]
+fn legacy_v01_session_scope_unchanged() {
+    let db = database_path("v2-at-003");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    invoke(
+        &db,
+        &store_request("req_scope_a", &item, "session-a", "migration completed alpha"),
+    );
+    invoke(
+        &db,
+        &store_request("req_scope_b", &item, "session-b", "migration completed beta"),
+    );
+
+    let all = response(&invoke(
+        &db,
+        &retrieve_request("req_scope_all", &item, None),
+    ));
+    assert_eq!(all["ok"], Value::Bool(true));
+    assert_eq!(all["result"]["entries"].as_array().map(Vec::len), Some(2));
+
+    let filtered = response(&invoke(
+        &db,
+        &retrieve_request("req_scope_filtered", &item, Some("session-b")),
+    ));
+    let entries = filtered["result"]["entries"]
+        .as_array()
+        .expect("entries array");
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["work_item_id"], item);
+    assert_eq!(entries[0]["session_id"], "session-b");
+    assert_eq!(entries[0]["content"], "migration completed beta");
+    assert_eq!(entries[0].as_object().map(serde_json::Map::len), Some(7));
+}
+
+// V2-AT-004: v0.1 retrieval never crosses WorkItem boundaries.
+#[test]
+fn legacy_v01_cross_session_scope() {
+    let db = database_path("v2-at-004");
+    let _cleanup = Removal(db.clone());
+    let first = work_item();
+    let second = work_item();
+
+    invoke(
+        &db,
+        &store_request("req_cross_a", &first, "session-a", "first work item content"),
+    );
+    invoke(
+        &db,
+        &store_request("req_cross_b", &second, "session-b", "second work item content"),
+    );
+
+    let retrieved = response(&invoke(
+        &db,
+        &retrieve_request("req_cross_verify", &first, None),
+    ));
+
+    assert_eq!(retrieved["ok"], Value::Bool(true));
+    let entries = retrieved["result"]["entries"]
+        .as_array()
+        .expect("entries array");
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["work_item_id"], first);
+    assert_eq!(entries[0]["session_id"], "session-a");
+    assert_eq!(entries[0]["content"], "first work item content");
+    assert_eq!(entries[0].as_object().map(serde_json::Map::len), Some(7));
+}
+
+// V2-AT-005: v0.1 max_chars continues to bound complete returned entries.
+#[test]
+fn legacy_v01_max_chars_unchanged() {
+    let db = database_path("v2-at-005");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    invoke(
+        &db,
+        &store_request("req_max_a", &item, "session-a", "migration completed alpha"),
+    );
+    invoke(
+        &db,
+        &store_request("req_max_b", &item, "session-a", "migration completed beta"),
+    );
+
+    let mut request: Value =
+        serde_json::from_str(&retrieve_request("req_max_bounded", &item, None))
+            .expect("retrieve request is JSON");
+    request["payload"]["max_chars"] = Value::from(24);
+
+    let retrieved = response(&invoke(&db, &request.to_string()));
+
+    assert_eq!(retrieved["ok"], Value::Bool(true));
+    let entries = retrieved["result"]["entries"]
+        .as_array()
+        .expect("entries array");
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(retrieved["result"]["entries_included"], 1);
+    assert_eq!(retrieved["result"]["entries_omitted"], 1);
+    assert_eq!(entries[0]["content"], "migration completed beta");
+    assert_eq!(entries[0].as_object().map(serde_json::Map::len), Some(7));
+}
+
+// V2-AT-006: only the first JSONL request is executed.
+#[test]
+fn jsonl_first_request_only() {
+    let db = database_path("v2-at-006");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    let first = store_request(
+        "req_jsonl_first",
+        &item,
+        "session-first",
+        "first JSONL request",
+    );
+    let second = store_request(
+        "req_jsonl_second",
+        &item,
+        "session-second",
+        "second JSONL request",
+    );
+
+    let mut child = Command::new(binary())
+        .arg("--db")
+        .arg(&db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("binary must start");
+
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    stdin
+        .write_all(format!("{first}\n{second}\n").as_bytes())
+        .expect("both request lines must be writable");
+    stdin.flush().expect("requests must be flushed");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+
+    let output = rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("process must finish without stdin EOF")
+        .expect("binary must exit");
+
+    drop(stdin);
+
+    let outcome = Outcome {
+        stdout: String::from_utf8(output.stdout).expect("stdout is UTF-8"),
+        stderr: String::from_utf8(output.stderr).expect("stderr is UTF-8"),
+        code: output.status.code().expect("exit code"),
+    };
+    let parsed = response(&outcome);
+
+    assert_eq!(parsed["request_id"], "req_jsonl_first");
+    assert_eq!(parsed["ok"], Value::Bool(true));
+
+    let verified = response(&invoke(
+        &db,
+        &retrieve_request("req_jsonl_verify", &item, None),
+    ));
+    let entries = verified["result"]["entries"]
+        .as_array()
+        .expect("entries array");
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["content"], "first JSONL request");
+    assert_eq!(entries[0]["session_id"], "session-first");
+    assert_eq!(entries[0].as_object().map(serde_json::Map::len), Some(7));
+}
+
+// V2-AT-007: the process responds while stdin remains open and no EOF is sent.
+#[test]
+fn jsonl_no_eof_wait() {
+    let db = database_path("v2-at-007");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    let request = store_request(
+        "req_no_eof",
+        &item,
+        "session-no-eof",
+        "response before EOF",
+    );
+
+    let mut child = Command::new(binary())
+        .arg("--db")
+        .arg(&db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("binary must start");
+
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    let stdout = child.stdout.take().expect("stdout piped");
+
+    stdin
+        .write_all(format!("{request}\n").as_bytes())
+        .expect("request must be writable");
+    stdin.flush().expect("request must be flushed");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        let result = reader.read_line(&mut line);
+        let _ = tx.send((result, line));
+    });
+
+    // Keep stdin alive and deliberately do not send EOF.
+    let (read_result, line) = rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("a response must arrive within three seconds without EOF");
+
+    assert!(read_result.expect("stdout read must succeed") > 0);
+    assert!(!line.trim().is_empty(), "response line must not be empty");
+
+    let parsed: Value = serde_json::from_str(line.trim())
+        .expect("response received before EOF must be valid JSON");
+
+    assert_eq!(parsed["contract_version"], "0.1");
+    assert_eq!(parsed["request_id"], "req_no_eof");
+    assert_eq!(parsed["ok"], Value::Bool(true));
+
+    drop(stdin);
+
+    let output = child.wait_with_output().expect("binary must exit");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+// V2-AT-008: a single request produces exactly one stdout JSON line.
+#[test]
+fn jsonl_single_response() {
+    let db = database_path("v2-at-008");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    let outcome = invoke(
+        &db,
+        &format!(
+            "{}\n",
+            store_request(
+                "req_single_response",
+                &item,
+                "session-single",
+                "one response only"
+            )
+        ),
+    );
+
+    let lines: Vec<&str> = outcome.stdout.lines().collect();
+
+    assert_eq!(outcome.code, 0);
+    assert_eq!(
+        lines.len(),
+        1,
+        "stdout must contain exactly one line: {:?}",
+        outcome.stdout
+    );
+
+    let parsed: Value = serde_json::from_str(lines[0])
+        .expect("the only stdout line must be valid JSON");
+
+    assert_eq!(parsed["request_id"], "req_single_response");
+    assert_eq!(parsed["ok"], Value::Bool(true));
+    assert_eq!(parsed["contract_version"], "0.1");
+}
+
+// V2-AT-009: stdout carries only protocol data and stderr carries no protocol data.
+#[test]
+fn jsonl_stdout_protocol_only() {
+    let db = database_path("v2-at-009");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    let outcome = invoke(
+        &db,
+        &format!(
+            "{}\n",
+            store_request(
+                "req_protocol_only",
+                &item,
+                "session-protocol",
+                "protocol stream isolation"
+            )
+        ),
+    );
+
+    assert_eq!(outcome.code, 0);
+
+    let lines: Vec<&str> = outcome.stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "stdout must contain one protocol line");
+
+    let parsed: Value = serde_json::from_str(lines[0])
+        .expect("stdout must contain valid protocol JSON");
+
+    assert_eq!(parsed["ok"], Value::Bool(true));
+    assert_eq!(parsed["request_id"], "req_protocol_only");
+    assert!(
+        !outcome.stdout.contains("memory-stdio:"),
+        "stdout must not contain diagnostics: {:?}",
+        outcome.stdout
+    );
+    assert!(
+        !outcome.stdout.contains("DEBUG"),
+        "stdout must not contain diagnostic output: {:?}",
+        outcome.stdout
+    );
+    assert!(
+        !outcome.stdout.contains("INFO"),
+        "stdout must not contain informational logs: {:?}",
+        outcome.stdout
+    );
+    assert!(
+        !outcome.stderr.contains("contract_version"),
+        "stderr must not contain protocol data: {:?}",
+        outcome.stderr
+    );
+    assert!(
+        !outcome.stderr.contains("request_id"),
+        "stderr must not contain request data: {:?}",
+        outcome.stderr
+    );
+    assert!(
+        !outcome.stderr.contains("\"ok\""),
+        "stderr must not contain response data: {:?}",
+        outcome.stderr
+    );
+}
+
+// V2-AT-010: v0.1 and v0.2 versions are separated while legacy operations
+// retain equivalent behavior and v0.2-only operations remain unimplemented.
+#[test]
+fn v01_v02_version_separation() {
+    let db = database_path("v2-at-010");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    let v01_store = store_request(
+        "req_v01_store",
+        &item,
+        "session-version",
+        "version-compatible content",
+    );
+
+    let mut v02_store: Value =
+        serde_json::from_str(&v01_store).expect("v0.1 store request is JSON");
+    v02_store["contract_version"] = Value::String("0.2".to_owned());
+    v02_store["request_id"] = Value::String("req_v02_store".to_owned());
+
+    let stored_v01 = response(&invoke(&db, &v01_store));
+    let stored_v02 = response(&invoke(&db, &v02_store.to_string()));
+
+    assert_eq!(stored_v01["contract_version"], "0.1");
+    assert_eq!(stored_v02["contract_version"], "0.2");
+    assert_eq!(stored_v01["ok"], Value::Bool(true));
+    assert_eq!(stored_v02["ok"], Value::Bool(true));
+
+    let mut v01_retrieve: Value =
+        serde_json::from_str(&retrieve_request("req_v01_retrieve", &item, None))
+            .expect("v0.1 retrieve request is JSON");
+    let mut v02_retrieve = v01_retrieve.clone();
+
+    v02_retrieve["contract_version"] = Value::String("0.2".to_owned());
+    v02_retrieve["request_id"] = Value::String("req_v02_retrieve".to_owned());
+
+    // Both versions retrieve the same stored data. Version and request IDs
+    // differ as required; the legacy result fields and entry shape do not.
+    let retrieved_v01 = response(&invoke(&db, &v01_retrieve.to_string()));
+    let retrieved_v02 = response(&invoke(&db, &v02_retrieve.to_string()));
+
+    assert_eq!(retrieved_v01["contract_version"], "0.1");
+    assert_eq!(retrieved_v02["contract_version"], "0.2");
+    assert_eq!(retrieved_v01["ok"], Value::Bool(true));
+    assert_eq!(retrieved_v02["ok"], Value::Bool(true));
+
+    let entries_v01 = retrieved_v01["result"]["entries"]
+        .as_array()
+        .expect("v0.1 entries array");
+    let entries_v02 = retrieved_v02["result"]["entries"]
+        .as_array()
+        .expect("v0.2 entries array");
+
+    assert_eq!(entries_v01.len(), 2);
+    assert_eq!(entries_v02.len(), 2);
+
+    for entries in [entries_v01, entries_v02] {
+        for entry in entries {
+            assert_eq!(
+                entry.as_object().map(serde_json::Map::len),
+                Some(7),
+                "legacy entry must retain exactly seven fields"
+            );
+        }
+    }
+
+    let normalize_entries = |entries: &[Value]| {
+        let mut normalized: Vec<Value> = entries
+            .iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "work_item_id": entry["work_item_id"],
+                    "session_id": entry["session_id"],
+                    "content": entry["content"],
+                    "provenance": entry["provenance"],
+                    "score": entry["score"]
+                })
+            })
+            .collect();
+        normalized.sort_by(|a, b| {
+            a["content"]
+                .as_str()
+                .cmp(&b["content"].as_str())
+        });
+        normalized
+    };
+
+    assert_eq!(
+        normalize_entries(entries_v01),
+        normalize_entries(entries_v02),
+        "v0.2 retrieve must preserve v0.1 entry values and field semantics"
+    );
+    assert_eq!(
+        retrieved_v01["result"]["entries_included"],
+        retrieved_v02["result"]["entries_included"]
+    );
+    assert_eq!(
+        retrieved_v01["result"]["entries_omitted"],
+        retrieved_v02["result"]["entries_omitted"]
+    );
+
+    // All five registered v0.2-only operations are intentionally
+    // unimplemented for both supported contract versions.
+    let operations = [
+        "store_typed",
+        "retrieve_typed",
+        "compile_context",
+        "record_convergence",
+        "retrieve_convergence",
+    ];
+
+    for operation in operations {
+        for version in ["0.1", "0.2"] {
+            let request = serde_json::json!({
+                "contract_version": version,
+                "request_id": format!("req_{version}_{operation}"),
+                "operation": operation,
+                "payload": {}
+            });
+
+            let rejected = response(&invoke(&db, &request.to_string()));
+
+            assert_eq!(
+                rejected["contract_version"],
+                version,
+                "response must echo requested version for {operation}"
+            );
+            assert_eq!(
+                error_code(&rejected),
+                "INVALID_OPERATION",
+                "{operation} under contract version {version}"
+            );
+
+            if version == "0.2" {
+                let message = rejected["error"]["message"]
+                    .as_str()
+                    .expect("error message");
+                assert!(
+                    message.contains("registered but not implemented"),
+                    "v0.2 {operation} must report registered but not implemented: {message}"
+                );
+            }
+        }
+    }
+
+    // Prevent accidental mutation of the request fixtures above.
+    v01_retrieve["contract_version"] = Value::String("0.1".to_owned());
+    assert_eq!(v01_retrieve["contract_version"], "0.1");
+}
