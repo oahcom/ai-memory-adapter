@@ -121,6 +121,58 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS engineering_memories (
+                record_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                record_type TEXT NOT NULL CHECK (
+                    record_type IN ('invariant', 'ruling', 'open_finding', 'attempt', 'anti_pattern')
+                ),
+                schema_version TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                canonical_payload TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                visibility TEXT NOT NULL CHECK (
+                    visibility IN ('public', 'implementer_private', 'reviewer_private', 'owner_only')
+                ),
+                state TEXT NOT NULL CHECK (
+                    state IN ('active', 'superseded', 'closed', 'invalidated')
+                ),
+                created_at TEXT NOT NULL,
+                UNIQUE(work_item_id, record_type, idempotency_key)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_engineering_work_item_type_created
+             ON engineering_memories(work_item_id, record_type, created_at, record_id)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_engineering_work_item_visibility_created
+             ON engineering_memories(work_item_id, visibility, created_at, record_id)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        #[cfg(feature = "test-support")]
+        {
+            if let Some(hook) = crate::test_support::typed_schema_migration_hook() {
+                hook("after_typed_schema_created").map_err(|e| {
+                    AdapterError::Storage(format!(
+                        "typed schema migration hook injected failure: {e}"
+                    ))
+                })?;
+            }
+        }
         Ok::<(), AdapterError>(())
     }
     .await;
@@ -225,6 +277,11 @@ impl SqliteStorage {
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// Typed engineering storage is physically isolated from legacy memories.
+    pub fn engineering(&self) -> crate::storage::engineering::EngineeringStore {
+        crate::storage::engineering::EngineeringStore::new(self.pool.clone())
     }
 }
 

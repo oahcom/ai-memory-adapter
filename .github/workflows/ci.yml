@@ -16,6 +16,14 @@ jobs:
     - run: cargo test --verbose
     - run: cargo clippy --all-targets -- -D warnings
     - run: cargo fmt --all -- --check
+
+    # Typed engineering storage tests are feature-gated. Run them explicitly
+    # so they cannot silently compile as an empty integration-test crate.
+    - name: Test with test-support
+      run: cargo test --features test-support --verbose
+    - name: Clippy with test-support
+      run: cargo clippy --all-targets --features test-support -- -D warnings
+
     # These regression tests install a global fault-injection hook and are
     # intentionally run one at a time. Parse the stable libtest summary rather
     # than trusting Cargo's exit code alone: a zero-match filter exits 0.

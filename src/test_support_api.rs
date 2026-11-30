@@ -12,3 +12,16 @@ use uuid::Uuid;
 pub fn last_query_candidate_ids() -> Vec<Uuid> {
     crate::test_support::last_query_candidate_ids()
 }
+
+/// Installs a test hook for typed schema migration fault injection.
+pub fn set_typed_schema_migration_hook(
+    hook: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+) -> TypedSchemaMigrationHookGuard {
+    TypedSchemaMigrationHookGuard {
+        _guard: crate::test_support::set_typed_schema_migration_hook(std::sync::Arc::new(hook)),
+    }
+}
+
+pub struct TypedSchemaMigrationHookGuard {
+    _guard: crate::test_support::TypedSchemaMigrationHookGuard,
+}

@@ -71,3 +71,39 @@ pub(crate) fn last_query_candidate_ids() -> Vec<Uuid> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
 }
+
+#[cfg(feature = "test-support")]
+type TypedSchemaMigrationHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+#[cfg(feature = "test-support")]
+static TYPED_SCHEMA_MIGRATION_TEST_HOOK: Mutex<Option<TypedSchemaMigrationHook>> = Mutex::new(None);
+
+#[cfg(feature = "test-support")]
+pub(crate) fn typed_schema_migration_hook() -> Option<TypedSchemaMigrationHook> {
+    TYPED_SCHEMA_MIGRATION_TEST_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn set_typed_schema_migration_hook(
+    hook: TypedSchemaMigrationHook,
+) -> TypedSchemaMigrationHookGuard {
+    *TYPED_SCHEMA_MIGRATION_TEST_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    TypedSchemaMigrationHookGuard
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) struct TypedSchemaMigrationHookGuard;
+
+#[cfg(feature = "test-support")]
+impl Drop for TypedSchemaMigrationHookGuard {
+    fn drop(&mut self) {
+        *TYPED_SCHEMA_MIGRATION_TEST_HOOK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
