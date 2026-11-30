@@ -1,0 +1,2 @@
+{"event": "QUEUED", "session": "ses-silent", "transport": "synthetic", "ts": "2026-11-30T19:55:01.219Z"}
+{"event": "SENT", "receipt": {"note": "model replied in text"}, "transport": "synthetic", "ts": "2026-11-30T19:55:01.226Z"}

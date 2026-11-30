@@ -1,0 +1,119 @@
+[
+  {
+    "scenario": 1,
+    "name": "正常投递",
+    "expected_state": "COMPLETED",
+    "actual_state": "COMPLETED",
+    "pass": true,
+    "evidence": [
+      "D:\\code\\_wt-wake\\spikes\\wake\\runs\\wake-20261130T200104-7650b0\\state.json",
+      "D:\\code\\_wt-wake\\spikes\\wake\\runs\\wake-20261130T200104-7650b0\\events.jsonl"
+    ],
+    "live": true,
+    "claims": 1,
+    "transport": "automation",
+    "ack_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0",
+    "ack_sha256": "1afb57126c9cd9b5af749fa94f01e0df3316e0751be67ad44258c23554341e9c",
+    "reject_ok": true
+  },
+  {
+    "scenario": 2,
+    "name": "重复投递（幂等，不得产生第二个 claim）",
+    "expected_state": "COMPLETED",
+    "actual_state": "COMPLETED",
+    "pass": true,
+    "note": "two independent deliveries (dup-a, dup-b) -> claims==1",
+    "evidence": [
+      "D:\\code\\_wt-wake\\spikes\\wake\\runs\\wake-20261130T200222-5883b2\\state.json",
+      "D:\\code\\_wt-wake\\spikes\\wake\\runs\\wake-20261130T200222-5883b2\\events.jsonl"
+    ],
+    "live": true,
+    "claims": 1,
+    "transport": "automation",
+    "ack_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0",
+    "ack_sha256": "229b2d8a716e18af6f9cbb896cdadea4a23f8c2fa7ecc771760d75041788d530",
+    "reject_ok": true
+  },
+  {
+    "scenario": 4,
+    "name": "模型启动但工具调用未发生",
+    "expected_state": "SENT",
+    "actual_state": "SENT",
+    "pass": true,
+    "note": "child session started, produced no tool call -> stays SENT",
+    "evidence": [
+      "D:\\code\\_wt-wake\\spikes\\wake\\runs\\wake-20261130T200222-04e087\\state.json",
+      "D:\\code\\_wt-wake\\spikes\\wake\\runs\\wake-20261130T200222-04e087\\events.jsonl"
+    ],
+    "live": true,
+    "claims": 0,
+    "transport": "automation",
+    "reject_ok": true
+  },
+  {
+    "scenario": 5,
+    "name": "会话不匹配",
+    "expected_state": "SENT",
+    "actual_state": "SENT",
+    "pass": true,
+    "reject_reason": "session_mismatch",
+    "http_status": 409,
+    "note": "live ack carrying session=ses-WRONG-999 was refused",
+    "evidence": [
+      "D:\\code\\_wt-wake\\spikes\\wake\\runs\\wake-20261130T200222-84070b\\state.json",
+      "D:\\code\\_wt-wake\\spikes\\wake\\runs\\wake-20261130T200222-84070b\\events.jsonl"
+    ],
+    "live": true,
+    "claims": 0,
+    "transport": "automation",
+    "reject_ok": true
+  },
+  {
+    "scenario": 6,
+    "name": "nonce 重放",
+    "expected_state": "COMPLETED",
+    "actual_state": "COMPLETED",
+    "pass": true,
+    "live": true,
+    "reject_reason": "nonce_replayed",
+    "http_status": 409,
+    "claims": 1,
+    "reject_ok": true,
+    "note": "replay of the real nonce with a different sha -> 409; identical replay -> 200 duplicate; claims stays 1",
+    "evidence": [
+      "D:\\code\\_wt-wake\\spikes\\wake\\runs\\wake-20261130T200222-5883b2\\events.jsonl"
+    ]
+  },
+  {
+    "scenario": 7,
+    "name": "超时",
+    "expected_state": "TIMEOUT",
+    "actual_state": "TIMEOUT",
+    "pass": true,
+    "reject_reason": "job_expired",
+    "http_status": 409,
+    "reject_ok": true,
+    "note": "late ack refused; TIMEOUT is terminal",
+    "evidence": [
+      "D:\\code\\_wt-wake\\spikes\\wake\\runs\\wake-20261130T201802-a05f66\\state.json"
+    ]
+  },
+  {
+    "scenario": 3,
+    "name": "消息已排队但模型未启动",
+    "expected_state": "SENT",
+    "actual_state": "SENT",
+    "pass": true,
+    "live": true,
+    "transport": "chatgpt_send.py --new",
+    "claims": 0,
+    "reject_ok": true,
+    "conv_id": "6b0dda5c-4cb4-83ec-b310-9bbf50e0a0b0",
+    "note": "SENT only. The ChatGPT web session executed and replied, but it cannot reach 127.0.0.1 -- no tool call, therefore no STARTED.",
+    "evidence": [
+      "D:\\code\\_wt-wake\\spikes\\wake\\runs\\wake-20261130T201909-80638e\\state.json",
+      "D:\\code\\_wt-wake\\spikes\\wake\\runs\\wake-20261130T201909-80638e\\events.jsonl",
+      "D:\\code\\chatgpt-session-ops\\scripts\\accounts\\acct2\\replies\\reply-6b0dda5c-042001.md"
+    ]
+  }
+]

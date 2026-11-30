@@ -1,0 +1,50 @@
+{
+  "ack": {
+    "at": "2026-11-30T19:54:59.939Z",
+    "remote": "127.0.0.1",
+    "session": "ses-replay",
+    "sha256": "23d662a25506f571013cbcb2dba528d58d4b6ce9d41bd30e5f06b2e9165b9dda",
+    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+  },
+  "ack_port": 59479,
+  "ack_url": "http://127.0.0.1:59479/ack?job=wake-20261130T195459-7edf62&nonce=b25817cc828ce44df34ae5f73b546dff&session=ses-replay",
+  "claims": 1,
+  "completed_at": "2026-11-30T19:54:59.939Z",
+  "created_at": "2026-11-30T19:54:59.917Z",
+  "deadline_at": "2026-11-30T19:59:59.931Z",
+  "expected_session": "ses-replay",
+  "expected_sha256": "23d662a25506f571013cbcb2dba528d58d4b6ce9d41bd30e5f06b2e9165b9dda",
+  "history": [
+    {
+      "event": "QUEUED",
+      "ts": "2026-11-30T19:54:59.924Z"
+    },
+    {
+      "event": "SENT",
+      "transport": "synthetic",
+      "ts": "2026-11-30T19:54:59.931Z"
+    },
+    {
+      "event": "STARTED",
+      "remote": "127.0.0.1",
+      "ts": "2026-11-30T19:54:59.939Z",
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+    },
+    {
+      "event": "COMPLETED",
+      "ts": "2026-11-30T19:54:59.939Z",
+      "verified_sha256": "23d662a25506f571013cbcb2dba528d58d4b6ce9d41bd30e5f06b2e9165b9dda"
+    }
+  ],
+  "job_id": "wake-20261130T195459-7edf62",
+  "nonce": "b25817cc828ce44df34ae5f73b546dff",
+  "nonce_consumed": true,
+  "send_receipt": null,
+  "sent_at": "2026-11-30T19:54:59.931Z",
+  "started_at": "2026-11-30T19:54:59.939Z",
+  "state": "COMPLETED",
+  "task_file": "D:\\code\\_wt-wake\\spikes\\wake\\runs\\wake-20261130T195459-7edf62\\task.txt",
+  "transport": "synthetic",
+  "ttl_seconds": 300,
+  "verified_sha256": "23d662a25506f571013cbcb2dba528d58d4b6ce9d41bd30e5f06b2e9165b9dda"
+}

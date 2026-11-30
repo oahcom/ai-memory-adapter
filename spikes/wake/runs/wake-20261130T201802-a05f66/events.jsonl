@@ -1,0 +1,4 @@
+{"event": "QUEUED", "session": "ses-wake-timeout-001", "transport": "synthetic", "ts": "2026-11-30T20:18:02.212Z"}
+{"event": "SENT", "receipt": {"note": "never acked"}, "transport": "synthetic", "ts": "2026-11-30T20:18:02.218Z"}
+{"event": "TIMEOUT", "ts": "2026-11-30T20:18:03.728Z"}
+{"event": "ack_rejected", "reason": "job_expired", "remote": "127.0.0.1", "ts": "2026-11-30T20:18:03.737Z"}

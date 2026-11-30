@@ -1,0 +1,7 @@
+{"event": "QUEUED", "session": "ses-wake-dup-001", "transport": "pending", "ts": "2026-11-30T20:02:22.478Z"}
+{"event": "ack_rejected", "reason": "not_sent", "remote": "127.0.0.1", "state": "QUEUED", "ts": "2026-11-30T20:10:32.933Z"}
+{"event": "SENT", "receipt": {"accepted_at": "2026-11-30T20:10:48.793Z", "automation": "wi1-s2-dup-a", "automation_id": "aut_22e0d6463001hTuhHn6edYJI4K", "note": "transport accepted the message; model execution not implied", "transport": "automation"}, "transport": "automation", "ts": "2026-11-30T20:10:48.794Z"}
+{"event": "SENT_duplicate_ignored", "state": "SENT", "ts": "2026-11-30T20:10:48.838Z"}
+{"event": "COMPLETED", "remote": "127.0.0.1", "sha256": "229b2d8a716e18af6f9cbb896cdadea4a23f8c2fa7ecc771760d75041788d530", "ts": "2026-11-30T20:10:53.335Z", "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"}
+{"event": "ack_replay", "identical": false, "remote": "127.0.0.1", "state": "COMPLETED", "ts": "2026-11-30T20:18:02.193Z"}
+{"event": "ack_replay", "identical": true, "remote": "127.0.0.1", "state": "COMPLETED", "ts": "2026-11-30T20:18:02.197Z"}

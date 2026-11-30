@@ -1,0 +1,56 @@
+{
+  "ack": {
+    "at": "2026-11-30T20:10:53.333Z",
+    "remote": "127.0.0.1",
+    "session": "ses-wake-dup-001",
+    "sha256": "229b2d8a716e18af6f9cbb896cdadea4a23f8c2fa7ecc771760d75041788d530",
+    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+  },
+  "ack_port": 8791,
+  "ack_url": "http://127.0.0.1:8791/ack?job=wake-20261130T200222-5883b2&nonce=98cb5a3e076ddc276e40da1d871901f3&session=ses-wake-dup-001",
+  "claims": 1,
+  "completed_at": "2026-11-30T20:10:53.333Z",
+  "created_at": "2026-11-30T20:02:22.466Z",
+  "deadline_at": "2026-11-30T20:25:48.793Z",
+  "expected_session": "ses-wake-dup-001",
+  "expected_sha256": "229b2d8a716e18af6f9cbb896cdadea4a23f8c2fa7ecc771760d75041788d530",
+  "history": [
+    {
+      "event": "QUEUED",
+      "ts": "2026-11-30T20:02:22.477Z"
+    },
+    {
+      "event": "SENT",
+      "transport": "automation",
+      "ts": "2026-11-30T20:10:48.793Z"
+    },
+    {
+      "event": "STARTED",
+      "remote": "127.0.0.1",
+      "ts": "2026-11-30T20:10:53.333Z",
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+    },
+    {
+      "event": "COMPLETED",
+      "ts": "2026-11-30T20:10:53.333Z",
+      "verified_sha256": "229b2d8a716e18af6f9cbb896cdadea4a23f8c2fa7ecc771760d75041788d530"
+    }
+  ],
+  "job_id": "wake-20261130T200222-5883b2",
+  "nonce": "98cb5a3e076ddc276e40da1d871901f3",
+  "nonce_consumed": true,
+  "send_receipt": {
+    "accepted_at": "2026-11-30T20:10:48.793Z",
+    "automation": "wi1-s2-dup-a",
+    "automation_id": "aut_22e0d6463001hTuhHn6edYJI4K",
+    "note": "transport accepted the message; model execution not implied",
+    "transport": "automation"
+  },
+  "sent_at": "2026-11-30T20:10:48.793Z",
+  "started_at": "2026-11-30T20:10:53.333Z",
+  "state": "COMPLETED",
+  "task_file": "D:\\code\\_wt-wake\\spikes\\wake\\runs\\wake-20261130T200222-5883b2\\task.txt",
+  "transport": "automation",
+  "ttl_seconds": 900,
+  "verified_sha256": "229b2d8a716e18af6f9cbb896cdadea4a23f8c2fa7ecc771760d75041788d530"
+}

@@ -1,0 +1,39 @@
+{
+  "ack": null,
+  "ack_port": 8791,
+  "ack_url": "http://127.0.0.1:8791/ack?job=wake-20261130T200222-04e087&nonce=180084b8af19f9a65cb1e1d89467d6c5&session=ses-wake-silent-001",
+  "claims": 0,
+  "completed_at": null,
+  "created_at": "2026-11-30T20:02:22.618Z",
+  "deadline_at": "2026-11-30T20:25:48.838Z",
+  "expected_session": "ses-wake-silent-001",
+  "expected_sha256": "c26c62153d47190734529932fa09766ab26942a9165c842208ebd8294e7483b6",
+  "history": [
+    {
+      "event": "QUEUED",
+      "ts": "2026-11-30T20:02:22.628Z"
+    },
+    {
+      "event": "SENT",
+      "transport": "automation",
+      "ts": "2026-11-30T20:10:48.838Z"
+    }
+  ],
+  "job_id": "wake-20261130T200222-04e087",
+  "nonce": "180084b8af19f9a65cb1e1d89467d6c5",
+  "nonce_consumed": false,
+  "send_receipt": {
+    "accepted_at": "2026-11-30T20:10:48.838Z",
+    "automation": "wi1-s4-silent",
+    "automation_id": "aut_22e0d647d0019xQnwF61b31gFc",
+    "note": "transport accepted the message; model execution not implied",
+    "transport": "automation"
+  },
+  "sent_at": "2026-11-30T20:10:48.838Z",
+  "started_at": null,
+  "state": "SENT",
+  "task_file": "D:\\code\\_wt-wake\\spikes\\wake\\runs\\wake-20261130T200222-04e087\\task.txt",
+  "transport": "automation",
+  "ttl_seconds": 900,
+  "verified_sha256": null
+}

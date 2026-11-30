@@ -1,0 +1,2 @@
+{"event": "QUEUED", "session": "ses-queued", "transport": "synthetic", "ts": "2026-11-30T19:55:01.204Z"}
+{"event": "ack_rejected", "reason": "not_sent", "remote": "127.0.0.1", "state": "QUEUED", "ts": "2026-11-30T19:55:01.213Z"}

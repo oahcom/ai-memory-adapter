@@ -1,0 +1,3 @@
+{"event": "QUEUED", "session": "ses-wake-aut-001", "transport": "pending", "ts": "2026-11-30T19:56:40.163Z"}
+{"event": "ack_rejected", "reason": "not_sent", "remote": "127.0.0.1", "state": "QUEUED", "ts": "2026-11-30T19:59:36.013Z"}
+{"event": "SENT", "receipt": {"accepted_at": "2026-11-30T19:57:05Z", "automation_id": "aut_22e084a0c001O0qW50AUtKIK3F", "next_due_at": "2026-12-01T03:58:04.905+08:00", "note": "transport accepted the message; nothing about model execution is implied", "target": {"subagent": "general"}, "transport": "automation"}, "transport": "automation", "ts": "2026-11-30T20:00:20.208Z"}
