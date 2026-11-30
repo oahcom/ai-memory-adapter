@@ -132,8 +132,179 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         // Typed engineering memory is an additive v0.2 migration.
         // Keep this DDL inside the same BEGIN IMMEDIATE transaction as
         // the legacy schema migration so a failure rolls back both changes.
+
+    let old_receipt_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'table' AND name = 'engineering_memory_receipts'",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(storage_error)?;
+
+    let old_receipt_rows: i64 = if old_receipt_count == 1 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memory_receipts")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(storage_error)?
+    } else {
+        0
+    };
+
+    // 先删除旧 receipt 表，解除它对 engineering_memories 的外键依赖。
+    // 旧 receipt 缺少 request identity，不能伪造 request_id/request_digest。
+    sqlx::query("DROP TABLE IF EXISTS engineering_memory_receipts")
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+    let memory_columns = sqlx::query("PRAGMA table_info(engineering_memories)")
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+    let memories_exists = !memory_columns.is_empty();
+
+    if memories_exists {
+        let indexes = sqlx::query("PRAGMA index_list(engineering_memories)")
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+        let has_legacy_unique = indexes.iter().any(|row| {
+            let unique: i64 = row.try_get("unique").unwrap_or(0);
+            if unique != 1 {
+                return false;
+            }
+            let name: String = row.try_get("name").unwrap_or_default();
+            // SQLite autoindex 名称不稳定；用 index_info 精确识别列组合。
+            name.starts_with("sqlite_autoindex_")
+        });
+
+        let mut has_work_item_content_unique = false;
+        if has_legacy_unique {
+            for row in indexes {
+                let name: String = row.try_get("name").unwrap_or_default();
+                let unique: i64 = row.try_get("unique").unwrap_or(0);
+                if unique != 1 {
+                    continue;
+                }
+
+                let escaped = name.replace('"', "\"\"");
+                let info = sqlx::query(&format!("PRAGMA index_info(\"{escaped}\")"))
+                    .fetch_all(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+
+                let mut names = info
+                    .iter()
+                    .filter_map(|r| r.try_get::<String, _>("name").ok())
+                    .collect::<Vec<_>>();
+                names.sort();
+
+                if names == vec!["content_hash".to_owned(), "work_item_id".to_owned()] {
+                    has_work_item_content_unique = true;
+                    break;
+                }
+            }
+        }
+
+        if has_work_item_content_unique {
+            // 重建顺序：
+            // 1. 已删除旧 receipt 外键表；
+            // 2. 删除旧索引，避免重命名后索引名称冲突；
+            // 3. 创建无 content_hash 唯一约束的新表；
+            // 4. 原样复制数据；
+            // 5. 行数校验；
+            // 6. 删除旧表并重建普通索引。
+            sqlx::query("DROP INDEX IF EXISTS idx_eng_memory_work_item_type_status")
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+            sqlx::query("DROP INDEX IF EXISTS idx_eng_memory_work_item_captured")
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+            sqlx::query("DROP INDEX IF EXISTS idx_eng_memory_supersedes")
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+            let before_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memories")
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+
+            sqlx::query(
+                "CREATE TABLE engineering_memories_new (
+                    memory_id TEXT PRIMARY KEY NOT NULL,
+                    work_item_id TEXT NOT NULL,
+                    memory_type TEXT NOT NULL,
+                    schema_version INTEGER NOT NULL,
+                    content TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    author_role TEXT NOT NULL,
+                    captured_at TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    supersedes TEXT,
+                    type_data_json TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    CHECK (
+                        memory_type IN (
+                            'blocker', 'finding', 'invariant', 'ruling',
+                            'attempt', 'anti_pattern', 'anchor'
+                        )
+                    )
+                )",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            sqlx::query(
+                "INSERT INTO engineering_memories_new (
+                    memory_id, work_item_id, memory_type, schema_version, content,
+                    status, source_type, source_id, author_role, captured_at,
+                    content_hash, supersedes, type_data_json, metadata_json, created_at
+                )
+                SELECT
+                    memory_id, work_item_id, memory_type, schema_version, content,
+                    status, source_type, source_id, author_role, captured_at,
+                    content_hash, supersedes, type_data_json, metadata_json, created_at
+                FROM engineering_memories",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            let copied_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memories_new")
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+
+            if before_count != copied_count {
+                return Err(AdapterError::Storage(format!(
+                    "engineering_memories migration row-count mismatch: before={before_count}, copied={copied_count}"
+                )));
+            }
+
+            sqlx::query("DROP TABLE engineering_memories")
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+            sqlx::query("ALTER TABLE engineering_memories_new RENAME TO engineering_memories")
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+        }
+    } else {
         sqlx::query(
-            "CREATE TABLE IF NOT EXISTS engineering_memories (
+            "CREATE TABLE engineering_memories (
                 memory_id TEXT PRIMARY KEY NOT NULL,
                 work_item_id TEXT NOT NULL,
                 memory_type TEXT NOT NULL,
@@ -151,66 +322,148 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
                 created_at TEXT NOT NULL,
                 CHECK (
                     memory_type IN (
-                        'blocker',
-                        'finding',
-                        'invariant',
-                        'ruling',
-                        'attempt',
-                        'anti_pattern',
-                        'anchor'
+                        'blocker', 'finding', 'invariant', 'ruling',
+                        'attempt', 'anti_pattern', 'anchor'
                     )
-                ),
-                UNIQUE(work_item_id, content_hash)
+                )
             )",
         )
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+    }
 
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_eng_memory_work_item_type_status
-             ON engineering_memories(
-                 work_item_id, memory_type, status, memory_id
-             )",
-        )
-        .execute(&mut *connection)
+    // 普通索引不承担内容去重语义。
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_eng_memory_work_item_type_status
+         ON engineering_memories(work_item_id, memory_type, status, memory_id)",
+    )
+    .execute(&mut *connection)
+    .await
+    .map_err(storage_error)?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_eng_memory_work_item_captured
+         ON engineering_memories(work_item_id, captured_at DESC, memory_id)",
+    )
+    .execute(&mut *connection)
+    .await
+    .map_err(storage_error)?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_eng_memory_supersedes
+         ON engineering_memories(work_item_id, supersedes)",
+    )
+    .execute(&mut *connection)
+    .await
+    .map_err(storage_error)?;
+
+    // 新回执身份：request_id 全局唯一；scope_key/request_id 复合唯一；
+    // memory_id 唯一；content_hash 明确不设唯一约束。
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS store_receipts (
+            request_id TEXT PRIMARY KEY NOT NULL,
+            request_digest TEXT NOT NULL,
+            scope_key TEXT NOT NULL,
+            memory_id TEXT NOT NULL UNIQUE,
+            work_item_id TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(scope_key, request_id),
+            FOREIGN KEY(memory_id)
+                REFERENCES engineering_memories(memory_id)
+        )",
+    )
+    .execute(&mut *connection)
+    .await
+    .map_err(storage_error)?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_store_receipts_scope_created
+         ON store_receipts(scope_key, created_at DESC)",
+    )
+    .execute(&mut *connection)
+    .await
+    .map_err(storage_error)?;
+
+    // 旧回执已明确 DROP。确认 DROP 后行数为零，防止迁移过程遗漏旧表。
+    let remaining_old_receipt_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'table' AND name = 'engineering_memory_receipts'",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(storage_error)?;
+
+    if remaining_old_receipt_rows != 0 {
+        return Err(AdapterError::Storage(
+            "legacy engineering_memory_receipts table still exists after migration".into(),
+        ));
+    }
+
+    // PRAGMA 自检：无旧内容唯一索引，新表唯一键及外键必须存在。
+    let memory_indexes = sqlx::query("PRAGMA index_list(engineering_memories)")
+        .fetch_all(&mut *connection)
         .await
         .map_err(storage_error)?;
 
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_eng_memory_work_item_captured
-             ON engineering_memories(
-                 work_item_id, captured_at DESC, memory_id
-             )",
-        )
-        .execute(&mut *connection)
-        .await
-        .map_err(storage_error)?;
+    for index in memory_indexes {
+        let name: String = index.try_get("name").map_err(storage_error)?;
+        let unique: i64 = index.try_get("unique").map_err(storage_error)?;
+        if unique == 1 {
+            let escaped = name.replace('"', "\"\"");
+            let info = sqlx::query(&format!("PRAGMA index_info(\"{escaped}\")"))
+                .fetch_all(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+            let mut columns = info
+                .iter()
+                .filter_map(|r| r.try_get::<String, _>("name").ok())
+                .collect::<Vec<_>>();
+            columns.sort();
+            if columns == vec!["content_hash".to_owned(), "work_item_id".to_owned()] {
+                return Err(AdapterError::Storage(
+                    "legacy UNIQUE(work_item_id, content_hash) remains".into(),
+                ));
+            }
+        }
+    }
 
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_eng_memory_supersedes
-             ON engineering_memories(work_item_id, supersedes)",
-        )
-        .execute(&mut *connection)
+    let receipt_columns = sqlx::query("PRAGMA table_info(store_receipts)")
+        .fetch_all(&mut *connection)
         .await
         .map_err(storage_error)?;
+    let required_receipt_columns = [
+        "request_id",
+        "request_digest",
+        "scope_key",
+        "memory_id",
+        "work_item_id",
+        "content_hash",
+        "created_at",
+    ];
+    for required in required_receipt_columns {
+        if !receipt_columns
+            .iter()
+            .any(|r| r.try_get::<String, _>("name").is_ok_and(|n| n == required))
+        {
+            return Err(AdapterError::Storage(format!(
+                "store_receipts missing required column {required}"
+            )));
+        }
+    }
 
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS engineering_memory_receipts (
-                receipt_id TEXT PRIMARY KEY NOT NULL,
-                work_item_id TEXT NOT NULL,
-                memory_id TEXT NOT NULL,
-                content_hash TEXT NOT NULL,
-                write_status TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                UNIQUE(work_item_id, content_hash),
-                FOREIGN KEY(memory_id)
-                    REFERENCES engineering_memories(memory_id)
-            )",
-        )
-        .execute(&mut *connection)
+    let foreign_keys = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&mut *connection)
         .await
         .map_err(storage_error)?;
+    if !foreign_keys.is_empty() {
+        return Err(AdapterError::Storage(
+            "foreign_key_check failed after typed-memory migration".into(),
+        ));
+    }
+
+    let _ = old_receipt_rows; // retained for migration diagnostics; legacy rows are intentionally retired.
 
         // Rotation state is authoritative and independent of memories.
         sqlx::query(

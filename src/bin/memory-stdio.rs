@@ -10,6 +10,10 @@
 
 use std::io::{BufRead, Cursor, Read, Write};
 
+use ai_memory_adapter::storage::typed_memory::{
+    compute_request_digest, compute_scope_key, EngineeringMemory, EngineeringMemoryError,
+    MemoryType,
+};
 use ai_memory_adapter::{
     adapter::{AdapterError, MemoryAdapter, MemoryEntry, Query},
     context::CharBudget,
@@ -529,6 +533,60 @@ async fn handle(
         );
     }
 
+    if let Some(capability_name) = payload.get("capability").and_then(Value::as_str) {
+        let result = match capability_name {
+            "get_store_receipt" => {
+                if operation != "retrieve" {
+                    Err(Failure::new(
+                        "INVALID_OPERATION",
+                        "get_store_receipt must use operation=retrieve",
+                    ))
+                } else {
+                    typed_get_store_receipt(payload, db_path, storage).await
+                }
+            }
+            "get_typed_record" => {
+                if operation != "retrieve" {
+                    Err(Failure::new(
+                        "INVALID_OPERATION",
+                        "get_typed_record must use operation=retrieve",
+                    ))
+                } else {
+                    typed_get_record(payload, db_path, storage).await
+                }
+            }
+            "list_typed_records" => {
+                if operation != "retrieve" {
+                    Err(Failure::new(
+                        "INVALID_OPERATION",
+                        "list_typed_records must use operation=retrieve",
+                    ))
+                } else {
+                    typed_list_records(payload, db_path, storage).await
+                }
+            }
+            "store_typed_record" => {
+                if operation != "store" {
+                    Err(Failure::new(
+                        "INVALID_OPERATION",
+                        "store_typed_record must use operation=store",
+                    ))
+                } else {
+                    typed_store_record(request_id, payload, db_path, storage).await
+                }
+            }
+            _ => Err(Failure::new(
+                "INVALID_CAPABILITY",
+                format!("unsupported typed-memory capability: {capability_name}"),
+            )),
+        };
+
+        return match result {
+            Ok(value) => ok_response(request_id, value),
+            Err(failure) => error_response(request_id, &failure),
+        };
+    }
+
     let result = if operation == "store" {
         store(payload, db_path, storage).await
     } else {
@@ -969,4 +1027,220 @@ mod json_depth_tests {
         assert!(json_depth_within(&at_limit, 1));
         assert!(!json_depth_within(&over_limit, 1));
     }
+}
+
+fn typed_failure(error: EngineeringMemoryError) -> Failure {
+    match error {
+        EngineeringMemoryError::IdempotencyConflict(message) => {
+            Failure::new("IDEMPOTENCY_CONFLICT", message)
+        }
+        EngineeringMemoryError::InvalidScope(message) => Failure::new("INVALID_SCOPE", message),
+        EngineeringMemoryError::ScopeViolation(message) => Failure::new("SCOPE_VIOLATION", message),
+        EngineeringMemoryError::InvalidMemoryType(message) => {
+            Failure::new("INVALID_MEMORY_TYPE", message)
+        }
+        EngineeringMemoryError::InvalidMemoryStatus(message) => {
+            Failure::new("INVALID_MEMORY_STATUS", message)
+        }
+        EngineeringMemoryError::InvalidMemory(message) => Failure::new("INVALID_MEMORY", message),
+        EngineeringMemoryError::InvalidAnchor(message) => Failure::new("INVALID_ANCHOR", message),
+        EngineeringMemoryError::MemoryConflict(message) => Failure::new("MEMORY_CONFLICT", message),
+        EngineeringMemoryError::Storage(message) => Failure::new("STORAGE_ERROR", message),
+        EngineeringMemoryError::Serialization(message) => {
+            Failure::new("SERIALIZATION_ERROR", message)
+        }
+    }
+}
+
+async fn typed_storage<'a>(
+    db_path: &str,
+    slot: &'a mut Option<SqliteStorage>,
+) -> Result<&'a mut SqliteStorage, Failure> {
+    if slot.is_none() {
+        *slot = Some(
+            SqliteStorage::open(db_path)
+                .await
+                .map_err(storage_failure)?,
+        );
+    }
+    Ok(slot.as_mut().expect("storage initialized"))
+}
+
+fn typed_scope(payload: &Map<String, Value>) -> Result<Value, Failure> {
+    let scope = payload
+        .get("scope")
+        .cloned()
+        .ok_or_else(|| Failure::new("INVALID_SCOPE", "scope is required"))?;
+
+    if !scope.is_object() {
+        return Err(Failure::new("INVALID_SCOPE", "scope must be an object"));
+    }
+
+    compute_scope_key(&scope).map_err(typed_failure)?;
+    Ok(scope)
+}
+
+async fn typed_get_store_receipt(
+    payload: &Map<String, Value>,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+) -> Result<Value, Failure> {
+    let request_id = payload
+        .get("target_request_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            Failure::new(
+                "INVALID_REQUEST",
+                "target_request_id is required and must be a non-empty string",
+            )
+        })?;
+
+    let storage = typed_storage(db_path, slot).await?;
+    let receipt = storage
+        .get_store_receipt(request_id)
+        .await
+        .map_err(typed_failure)?;
+
+    Ok(json!({ "receipt": receipt }))
+}
+
+async fn typed_get_record(
+    payload: &Map<String, Value>,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+) -> Result<Value, Failure> {
+    let work_item_id = work_item_scope(payload)?;
+    let memory_id = payload
+        .get("memory_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            Failure::new(
+                "INVALID_REQUEST",
+                "memory_id is required and must be a non-empty string",
+            )
+        })?;
+
+    let storage = typed_storage(db_path, slot).await?;
+    let record = storage
+        .get_typed_record(&work_item_id, memory_id)
+        .await
+        .map_err(typed_failure)?;
+
+    Ok(json!({ "record": record }))
+}
+
+async fn typed_list_records(
+    payload: &Map<String, Value>,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+) -> Result<Value, Failure> {
+    let work_item_id = work_item_scope(payload)?;
+
+    let memory_type = match payload.get("memory_type") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => {
+            let parsed = match value.as_str() {
+                "blocker" => MemoryType::Blocker,
+                "finding" => MemoryType::Finding,
+                "invariant" => MemoryType::Invariant,
+                "ruling" => MemoryType::Ruling,
+                "attempt" => MemoryType::Attempt,
+                "anti_pattern" => MemoryType::AntiPattern,
+                "anchor" => MemoryType::Anchor,
+                _ => return Err(Failure::new("INVALID_MEMORY_TYPE", "unknown memory_type")),
+            };
+            Some(parsed)
+        }
+        Some(_) => {
+            return Err(Failure::new(
+                "INVALID_REQUEST",
+                "memory_type must be a string",
+            ))
+        }
+    };
+
+    let status = match payload.get("status") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.trim().is_empty() => Some(value.as_str()),
+        Some(_) => {
+            return Err(Failure::new(
+                "INVALID_REQUEST",
+                "status must be a non-empty string",
+            ))
+        }
+    };
+
+    let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(10);
+    let offset = payload.get("offset").and_then(Value::as_u64).unwrap_or(0);
+
+    let limit = usize::try_from(limit)
+        .map_err(|_| Failure::new("INVALID_REQUEST", "limit is out of range"))?;
+    let offset = usize::try_from(offset)
+        .map_err(|_| Failure::new("INVALID_REQUEST", "offset is out of range"))?;
+
+    let storage = typed_storage(db_path, slot).await?;
+    let records = storage
+        .list_typed_records(&work_item_id, memory_type, status, limit, offset)
+        .await
+        .map_err(typed_failure)?;
+
+    Ok(json!({
+        "records": records,
+        "count": records.len(),
+        "limit": limit,
+        "offset": offset
+    }))
+}
+
+async fn typed_store_record(
+    request_id: &str,
+    payload: &Map<String, Value>,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+) -> Result<Value, Failure> {
+    let scope = typed_scope(payload)?;
+    let scope_key = compute_scope_key(&scope).map_err(typed_failure)?;
+
+    let memory_value = payload
+        .get("memory")
+        .cloned()
+        .ok_or_else(|| Failure::new("INVALID_MEMORY", "memory is required"))?;
+
+    if !memory_value.is_object() {
+        return Err(Failure::new("INVALID_MEMORY", "memory must be an object"));
+    }
+
+    let request_digest =
+        compute_request_digest(request_id, &scope, &memory_value).map_err(typed_failure)?;
+
+    let mut memory: EngineeringMemory = serde_json::from_value(memory_value).map_err(|e| {
+        Failure::new(
+            "INVALID_MEMORY",
+            format!("memory does not match EngineeringMemory: {e}"),
+        )
+    })?;
+
+    let work_item_id = work_item_scope(payload)?;
+    if memory.work_item_id != work_item_id {
+        return Err(Failure::new(
+            "SCOPE_VIOLATION",
+            "memory.work_item_id must match payload.work_item_id",
+        ));
+    }
+
+    // Store request 的 request_id 是协议外层 request_id；不得从 memory 内部覆盖。
+    // 现有 EngineeringMemory 仍沿用调用方提供的 memory_id。
+    let storage = typed_storage(db_path, slot).await?;
+    let (record, receipt, replay) = storage
+        .store_typed_record(request_id, &request_digest, &scope_key, memory)
+        .await
+        .map_err(typed_failure)?;
+
+    Ok(json!({
+        "record": record,
+        "receipt": receipt,
+        "replayed": replay
+    }))
 }

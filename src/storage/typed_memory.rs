@@ -4,10 +4,11 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, FixedOffset, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 use thiserror::Error;
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use crate::storage::SqliteStorage;
@@ -582,6 +583,17 @@ pub struct EngineeringMemoryReceipt {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreReceipt {
+    pub request_id: String,
+    pub request_digest: String,
+    pub scope_key: String,
+    pub memory_id: String,
+    pub work_item_id: String,
+    pub content_hash: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredEngineeringMemory {
     pub memory: EngineeringMemory,
@@ -1146,6 +1158,288 @@ impl SqliteStorage {
         Ok(result)
     }
 
+    /// request_id 是全局幂等身份。已有身份必须同时匹配 scope_key 和
+    /// request_digest；冲突时不写入任何 memory 或 receipt。
+    pub async fn store_typed_record(
+        &self,
+        request_id: &str,
+        request_digest: &str,
+        scope_key: &str,
+        memory: EngineeringMemory,
+    ) -> Result<(EngineeringMemory, StoreReceipt, bool), EngineeringMemoryError> {
+        if request_id.trim().is_empty() || request_id.len() > 128 {
+            return Err(EngineeringMemoryError::InvalidMemory(
+                "request_id must contain 1..=128 UTF-8 bytes".into(),
+            ));
+        }
+        for (name, value) in [("request_digest", request_digest), ("scope_key", scope_key)] {
+            if value.len() != 64
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(EngineeringMemoryError::InvalidMemory(format!(
+                    "{name} must be 64 lowercase hexadecimal characters"
+                )));
+            }
+        }
+
+        memory.validate_for_create()?;
+        let content_hash = memory.content_hash()?;
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+        // 先做只读身份检查。SQLite 写事务仍会在 INSERT 唯一键竞争后复核。
+        if let Some(receipt) = self.get_store_receipt(request_id).await? {
+            if receipt.scope_key != scope_key || receipt.request_digest != request_digest {
+                return Err(EngineeringMemoryError::IdempotencyConflict(
+                    "request_id already exists with a different scope_key or request_digest".into(),
+                ));
+            }
+            let existing = self
+                .get_typed_record(&receipt.work_item_id, &receipt.memory_id)
+                .await?
+                .ok_or_else(|| {
+                    EngineeringMemoryError::Storage(
+                        "receipt exists but its memory record is missing".into(),
+                    )
+                })?;
+            return Ok((existing, receipt, true));
+        }
+
+        let mut tx = self.pool().begin().await.map_err(storage_error)?;
+
+        let type_data_json = serde_json::to_string(&PersistedTypeData {
+            severity: memory.severity.clone(),
+            data: memory.data.clone(),
+        })
+        .map_err(|e| EngineeringMemoryError::Serialization(e.to_string()))?;
+        let metadata_json = serde_json::to_string(&memory.metadata)
+            .map_err(|e| EngineeringMemoryError::Serialization(e.to_string()))?;
+
+        let insert_memory = sqlx::query(
+            "INSERT INTO engineering_memories (
+                memory_id, work_item_id, memory_type, schema_version, content,
+                status, source_type, source_id, author_role, captured_at,
+                content_hash, supersedes, type_data_json, metadata_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&memory.memory_id)
+        .bind(&memory.work_item_id)
+        .bind(memory.memory_type().as_str())
+        .bind(i64::from(memory.schema_version))
+        .bind(&memory.content)
+        .bind(&memory.status)
+        .bind(memory.source_type.as_str())
+        .bind(&memory.source_id)
+        .bind(memory.author_role.as_str())
+        .bind(&memory.captured_at)
+        .bind(&content_hash)
+        .bind(&memory.supersedes)
+        .bind(type_data_json)
+        .bind(metadata_json)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await;
+
+        if let Err(error) = insert_memory {
+            let _ = tx.rollback().await;
+            return Err(storage_error(error));
+        }
+
+        if let Some(previous_id) = &memory.supersedes {
+            let previous = sqlx::query(
+                "SELECT work_item_id, memory_type FROM engineering_memories WHERE memory_id = ?",
+            )
+            .bind(previous_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage_error)?
+            .ok_or_else(|| {
+                EngineeringMemoryError::MemoryConflict("supersedes target does not exist".into())
+            })?;
+
+            let previous_work_item: String =
+                previous.try_get("work_item_id").map_err(storage_error)?;
+            let previous_type: String = previous.try_get("memory_type").map_err(storage_error)?;
+
+            if previous_work_item != memory.work_item_id
+                || previous_type != memory.memory_type().as_str()
+            {
+                return Err(EngineeringMemoryError::InvalidScope(
+                    "supersedes target must be the same type and WorkItem".into(),
+                ));
+            }
+
+            sqlx::query(
+                "UPDATE engineering_memories SET status = 'superseded' WHERE memory_id = ?",
+            )
+            .bind(previous_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        }
+
+        let receipt = StoreReceipt {
+            request_id: request_id.to_owned(),
+            request_digest: request_digest.to_owned(),
+            scope_key: scope_key.to_owned(),
+            memory_id: memory.memory_id.clone(),
+            work_item_id: memory.work_item_id.clone(),
+            content_hash: content_hash.clone(),
+            created_at: now,
+        };
+
+        let insert_receipt = sqlx::query(
+            "INSERT INTO store_receipts (
+                request_id, request_digest, scope_key, memory_id,
+                work_item_id, content_hash, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&receipt.request_id)
+        .bind(&receipt.request_digest)
+        .bind(&receipt.scope_key)
+        .bind(&receipt.memory_id)
+        .bind(&receipt.work_item_id)
+        .bind(&receipt.content_hash)
+        .bind(&receipt.created_at)
+        .execute(&mut *tx)
+        .await;
+
+        if let Err(error) = insert_receipt {
+            // 任何唯一键竞争都先回滚，再按 request_id 重读。
+            // 只有三元组完全相等才是 replay；其他唯一键错误不能伪装成 replay。
+            let _ = tx.rollback().await;
+
+            if let Some(existing) = self.get_store_receipt(request_id).await? {
+                if existing.scope_key == scope_key && existing.request_digest == request_digest {
+                    let existing_memory = self
+                        .get_typed_record(&existing.work_item_id, &existing.memory_id)
+                        .await?
+                        .ok_or_else(|| {
+                            EngineeringMemoryError::Storage(
+                                "receipt exists but its memory record is missing".into(),
+                            )
+                        })?;
+                    return Ok((existing_memory, existing, true));
+                }
+                return Err(EngineeringMemoryError::IdempotencyConflict(
+                    "request_id was concurrently committed with a different identity".into(),
+                ));
+            }
+
+            return Err(storage_error(error));
+        }
+
+        tx.commit().await.map_err(storage_error)?;
+
+        Ok((memory, receipt, false))
+    }
+
+    pub async fn get_store_receipt(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<StoreReceipt>, EngineeringMemoryError> {
+        let row = sqlx::query(
+            "SELECT request_id, request_digest, scope_key, memory_id,
+                    work_item_id, content_hash, created_at
+             FROM store_receipts WHERE request_id = ?",
+        )
+        .bind(request_id)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(storage_error)?;
+
+        row.map(decode_store_receipt).transpose()
+    }
+
+    pub async fn get_typed_record(
+        &self,
+        work_item_id: &str,
+        memory_id: &str,
+    ) -> Result<Option<EngineeringMemory>, EngineeringMemoryError> {
+        validate_identifier(work_item_id, "work_item_id", MAX_WORK_ITEM_ID_BYTES)?;
+        let row = sqlx::query(
+            "SELECT * FROM engineering_memories
+             WHERE work_item_id = ? AND memory_id = ?",
+        )
+        .bind(work_item_id)
+        .bind(memory_id)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(storage_error)?;
+
+        row.map(|r| decode_memory(&r)).transpose()
+    }
+
+    pub async fn list_typed_records(
+        &self,
+        work_item_id: &str,
+        memory_type: Option<MemoryType>,
+        status: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<EngineeringMemory>, EngineeringMemoryError> {
+        validate_identifier(work_item_id, "work_item_id", MAX_WORK_ITEM_ID_BYTES)?;
+        if limit == 0 || limit > MAX_PAGE_SIZE {
+            return Err(EngineeringMemoryError::InvalidMemory(format!(
+                "limit must be between 1 and {MAX_PAGE_SIZE}"
+            )));
+        }
+
+        let rows = match (memory_type, status) {
+            (Some(kind), Some(status)) => sqlx::query(
+                "SELECT * FROM engineering_memories
+                 WHERE work_item_id = ? AND memory_type = ? AND status = ?
+                 ORDER BY captured_at DESC, memory_id LIMIT ? OFFSET ?",
+            )
+            .bind(work_item_id)
+            .bind(kind.as_str())
+            .bind(status)
+            .bind(limit as i64)
+            .bind(offset as i64)
+            .fetch_all(self.pool())
+            .await
+            .map_err(storage_error)?,
+            (Some(kind), None) => sqlx::query(
+                "SELECT * FROM engineering_memories
+                 WHERE work_item_id = ? AND memory_type = ?
+                 ORDER BY captured_at DESC, memory_id LIMIT ? OFFSET ?",
+            )
+            .bind(work_item_id)
+            .bind(kind.as_str())
+            .bind(limit as i64)
+            .bind(offset as i64)
+            .fetch_all(self.pool())
+            .await
+            .map_err(storage_error)?,
+            (None, Some(status)) => sqlx::query(
+                "SELECT * FROM engineering_memories
+                 WHERE work_item_id = ? AND status = ?
+                 ORDER BY captured_at DESC, memory_id LIMIT ? OFFSET ?",
+            )
+            .bind(work_item_id)
+            .bind(status)
+            .bind(limit as i64)
+            .bind(offset as i64)
+            .fetch_all(self.pool())
+            .await
+            .map_err(storage_error)?,
+            (None, None) => sqlx::query(
+                "SELECT * FROM engineering_memories
+                 WHERE work_item_id = ?
+                 ORDER BY captured_at DESC, memory_id LIMIT ? OFFSET ?",
+            )
+            .bind(work_item_id)
+            .bind(limit as i64)
+            .bind(offset as i64)
+            .fetch_all(self.pool())
+            .await
+            .map_err(storage_error)?,
+        };
+
+        rows.iter().map(decode_memory).collect()
+    }
+
     /// Find the durable receipt for a WorkItem/content hash pair.
     pub async fn get_engineering_memory_receipt(
         &self,
@@ -1201,6 +1495,130 @@ fn decode_receipt(
         memory_id: row.try_get("memory_id").map_err(storage_error)?,
         content_hash: row.try_get("content_hash").map_err(storage_error)?,
         write_status: row.try_get("write_status").map_err(storage_error)?,
+        created_at: row.try_get("created_at").map_err(storage_error)?,
+    })
+}
+
+fn normalize_nfc(value: &Value) -> Result<Value, EngineeringMemoryError> {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(value.clone()),
+        Value::String(s) => Ok(Value::String(s.nfc().collect())),
+        Value::Array(items) => {
+            let normalized = items
+                .iter()
+                .map(normalize_nfc)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Value::Array(normalized))
+        }
+        Value::Object(object) => {
+            let mut normalized = Map::new();
+            let mut original_keys = HashSet::new();
+
+            for (key, item) in object {
+                let normalized_key: String = key.nfc().collect();
+                if !original_keys.insert(normalized_key.clone()) {
+                    return Err(EngineeringMemoryError::Serialization(format!(
+                        "NFC normalization produced duplicate object key: {normalized_key:?}"
+                    )));
+                }
+                normalized.insert(normalized_key, normalize_nfc(item)?);
+            }
+
+            Ok(Value::Object(normalized))
+        }
+    }
+}
+
+fn canonical_jcs(value: &Value) -> Result<Vec<u8>, EngineeringMemoryError> {
+    let normalized = normalize_nfc(value)?;
+    serde_jcs::to_vec(&normalized).map_err(|e| EngineeringMemoryError::Serialization(e.to_string()))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// scope 必须是经过调用方验证的完整 scope object，至少包含
+/// work_item_id 和 repository；不允许先删字段再计算摘要。
+pub fn compute_scope_key(scope: &Value) -> Result<String, EngineeringMemoryError> {
+    let object = scope.as_object().ok_or_else(|| {
+        EngineeringMemoryError::InvalidScope("scope must be a JSON object".into())
+    })?;
+
+    let work_item_id = object
+        .get("work_item_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| EngineeringMemoryError::InvalidScope("work_item_id is required".into()))?;
+    let repository = object
+        .get("repository")
+        .and_then(Value::as_str)
+        .ok_or_else(|| EngineeringMemoryError::InvalidScope("repository is required".into()))?;
+
+    let work_item_re = regex::Regex::new(
+        r"^wi_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+    )
+    .map_err(|e| EngineeringMemoryError::Serialization(e.to_string()))?;
+    let repository_re = regex::Regex::new(r"^[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-_.]*$")
+        .map_err(|e| EngineeringMemoryError::Serialization(e.to_string()))?;
+
+    if !work_item_re.is_match(work_item_id) {
+        return Err(EngineeringMemoryError::InvalidScope(
+            "work_item_id must match the wi_ UUIDv4 format".into(),
+        ));
+    }
+    if !repository_re.is_match(repository) {
+        return Err(EngineeringMemoryError::InvalidScope(
+            "repository must be a lowercase owner/repository identifier".into(),
+        ));
+    }
+
+    // V2-CANON scope identity is exactly these two members.
+    let exact_scope = serde_json::json!({
+        "work_item_id": work_item_id,
+        "repository": repository,
+    });
+    Ok(sha256_hex(&canonical_jcs(&exact_scope)?))
+}
+
+/// request memory 是完整、已校验的 Store memory 对象。
+/// request_id 必须与外层已校验的 request_id 完全一致。
+pub fn compute_request_digest(
+    request_id: &str,
+    scope: &Value,
+    memory: &Value,
+) -> Result<String, EngineeringMemoryError> {
+    if request_id.trim().is_empty() || request_id.len() > 128 {
+        return Err(EngineeringMemoryError::InvalidMemory(
+            "request_id must contain 1..=128 UTF-8 bytes".into(),
+        ));
+    }
+    if !scope.is_object() || !memory.is_object() {
+        return Err(EngineeringMemoryError::InvalidMemory(
+            "scope and memory must be JSON objects".into(),
+        ));
+    }
+
+    let digest_input = serde_json::json!({
+        "contract_version": "0.2",
+        "operation": "store",
+        "request_id": request_id,
+        "scope": scope,
+        "memory": memory,
+    });
+
+    Ok(sha256_hex(&canonical_jcs(&digest_input)?))
+}
+
+fn decode_store_receipt(
+    row: sqlx::sqlite::SqliteRow,
+) -> Result<StoreReceipt, EngineeringMemoryError> {
+    Ok(StoreReceipt {
+        request_id: row.try_get("request_id").map_err(storage_error)?,
+        request_digest: row.try_get("request_digest").map_err(storage_error)?,
+        scope_key: row.try_get("scope_key").map_err(storage_error)?,
+        memory_id: row.try_get("memory_id").map_err(storage_error)?,
+        work_item_id: row.try_get("work_item_id").map_err(storage_error)?,
+        content_hash: row.try_get("content_hash").map_err(storage_error)?,
         created_at: row.try_get("created_at").map_err(storage_error)?,
     })
 }
