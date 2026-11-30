@@ -40,8 +40,16 @@ Developed by ChatGPT on remote server `43.138.133.238` following AI-STD-001 spec
 ```bash
 cargo build --release --bin memory-stdio
 cargo test
-./target/release/memory-stdio --db /absolute/path/memory.sqlite3
+install -d -m 0700 "$HOME/.local/share/ai-memory-adapter"
+./target/release/memory-stdio --db "$HOME/.local/share/ai-memory-adapter/memory.sqlite3"
 ```
+
+The SQLite database parent directory must already exist, be owned by the
+service user, and have mode `0700` or stricter. Do not place the database in a
+shared directory such as `/tmp`; the adapter fails closed for shared or
+foreign-owned parents and for symlink/non-regular database artifacts. The
+database and SQLite sidecars (`-wal`, `-shm`, and `-journal`) are secured to
+mode `0600`.
 
 The v0.1 contract processes only the first complete JSON request line received
 on stdin. A newline terminates the request; EOF also terminates a final
@@ -49,6 +57,32 @@ non-empty request line. The process does not wait for stdin EOF after receiving
 a complete request line. Any subsequent input is never processed. The client
 does not have to close stdin. Each invocation writes exactly one JSON response
 line to stdout; diagnostics are written to stderr only.
+
+## Protocol compatibility
+
+`memory-stdio` supports the legacy `0.1` request envelope and the proposed
+`0.2` request envelope. Both versions use the same `store` and `retrieve`
+operation names; v0.2 does not introduce `store_typed`, `retrieve_typed`, or
+other additional protocol operations.
+
+The v0.1 request and response behavior remains unchanged. A v0.2 request
+places operation-specific fields inside the required top-level `payload`
+object. For typed Store requests, `payload.scope` and `payload.memory` are
+both nested inside that object.
+
+The current v0.2 implementation validates the common typed-memory envelope
+and returns `V2_STORAGE_NOT_READY` for a valid typed Store request. It does
+not persist the record and does not route typed records through the v0.1
+ordinary-text storage path. Type-specific validation, canonical content-hash
+verification, durable receipts, and transactional typed persistence remain
+subsequent implementation work.
+
+When capability enforcement is enabled with `--require-capability` or
+`MA_REQUIRE_CAPABILITY=1`, every request must carry a valid SO-issued
+capability. Capability-bearing requests are verified even when enforcement
+is not globally required. A v0.2 request is checked against the WorkItem scope
+and creator session in its nested typed-memory envelope; role labels supplied
+as ordinary request data are not authorization credentials.
 
 ## Work Item scoped retrieval
 

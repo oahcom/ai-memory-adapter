@@ -1,17 +1,23 @@
 """Offline integration tests for the WorkItem scheduler."""
 
+import hashlib
 import json
 import subprocess
 import tempfile
 import unittest
 
+from datetime import datetime, timezone
 from pathlib import Path
 
 from workitem_scheduler import (
     EXIT_BLOCKED,
+    EXIT_CONFIG,
+    EXIT_CONFLICT,
     GitRunner,
     Scheduler,
     SchedulerError,
+    deterministic_event_id,
+    empty_state,
     paths_overlap,
 )
 
@@ -232,6 +238,253 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(
             state["leases"]["AID-2026-402"]["token"],
             lease.token,
+        )
+
+    def make_merge_event(self, item_id, merge_sha=None):
+        return {
+            "schema_version": 1,
+            "event_id": deterministic_event_id(
+                item_id, "WORK_ITEM_MERGED"
+            ),
+            "event_type": "WORK_ITEM_MERGED",
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+            "work_item_id": item_id,
+            "payload": {
+                "merge_sha": merge_sha or "a" * 40,
+            },
+        }
+
+    def test_duplicate_event_is_idempotent(self):
+        self.configure([
+            self.item("AID-2026-501", ["src/core"]),
+            self.item(
+                "AID-2026-502",
+                ["src/adapter"],
+                ["AID-2026-501"],
+            ),
+        ])
+
+        event = self.make_merge_event("AID-2026-501")
+
+        first = self.scheduler.apply_event(event)
+        state_after_first = self.scheduler.load_state()
+        config_after_first = self.scheduler.load_config()
+
+        second = self.scheduler.apply_event(event)
+        state_after_second = self.scheduler.load_state()
+        config_after_second = self.scheduler.load_config()
+
+        self.assertEqual(first, second)
+        self.assertEqual(
+            state_after_first["revision"],
+            state_after_second["revision"],
+        )
+        self.assertEqual(config_after_first, config_after_second)
+        self.assertEqual(
+            config_after_second["items"][0]["status"],
+            "MERGED",
+        )
+        self.assertEqual(
+            config_after_second["items"][1]["status"],
+            "REBASE_REQUIRED",
+        )
+        self.assertEqual(
+            len(state_after_second["events"]["consumed"]),
+            1,
+        )
+
+    def test_out_of_order_event_is_rejected_or_converges(self):
+        self.configure([
+            self.item("AID-2026-601", ["src/core"])
+        ])
+
+        event = self.make_merge_event("AID-2026-601")
+        event["event_type"] = "WORK_ITEM_MIGRATED"
+
+        with self.assertRaises(SchedulerError) as caught:
+            self.scheduler.apply_event(event)
+
+        self.assertEqual(caught.exception.code, EXIT_CONFIG)
+        self.assertEqual(
+            self.scheduler.load_config()["items"][0]["status"],
+            "READY",
+        )
+        self.assertEqual(
+            self.scheduler.load_state()["events"]["consumed"],
+            {},
+        )
+        self.assertEqual(
+            len(self.scheduler.load_state()["events"]["dead_letters"]),
+            1,
+        )
+
+    def test_concurrent_ledger_write_conflict(self):
+        self.configure([
+            self.item("AID-2026-701", ["src/core"])
+        ])
+
+        self.scheduler.acquire("AID-2026-701")
+
+        writer_one = self.scheduler.load_state()
+        writer_two = self.scheduler.load_state()
+
+        self.assertEqual(
+            writer_one["revision"],
+            writer_two["revision"],
+        )
+
+        writer_one["reports"]["writer_one"] = {
+            "result": "PASS"
+        }
+        self.scheduler.save_state(
+            writer_one,
+            expected_revision=writer_one["revision"],
+        )
+
+        writer_two["reports"]["writer_two"] = {
+            "result": "PASS"
+        }
+
+        with self.assertRaises(SchedulerError) as caught:
+            self.scheduler.save_state(
+                writer_two,
+                expected_revision=writer_two["revision"],
+            )
+
+        self.assertEqual(caught.exception.code, EXIT_CONFLICT)
+
+        final_state = self.scheduler.load_state()
+        self.assertIn("writer_one", final_state["reports"])
+        self.assertNotIn("writer_two", final_state["reports"])
+
+    def test_crash_recovery_after_partial_commit(self):
+        self.configure([
+            self.item("AID-2026-801", ["src/core"]),
+            self.item(
+                "AID-2026-802",
+                ["src/adapter"],
+                ["AID-2026-801"],
+            ),
+        ])
+
+        event = self.make_merge_event("AID-2026-801")
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "simulated crash after config projection",
+        ):
+            self.scheduler.apply_event(
+                event,
+                crash_after_config=True,
+            )
+
+        interrupted_state = self.scheduler.load_state()
+        self.assertIsNotNone(
+            interrupted_state["events"]["pending"]
+        )
+        self.assertIn(
+            event["event_id"],
+            interrupted_state["events"]["consumed"],
+        )
+
+        config = self.scheduler.load_config()
+        self.assertEqual(config["items"][0]["status"], "MERGED")
+
+        orphan = (
+            self.root / "scheduler" / "state.json.orphan.tmp"
+        )
+        orphan.write_text("orphan", encoding="utf-8")
+        self.assertTrue(orphan.exists())
+
+        recovered = self.scheduler.show_event(event["event_id"])
+
+        self.assertEqual(recovered["kind"], "consumed")
+        self.assertFalse(orphan.exists())
+
+        final_state = self.scheduler.load_state()
+        final_config = self.scheduler.load_config()
+
+        self.assertIsNone(final_state["events"]["pending"])
+        self.assertEqual(
+            final_config["items"][0]["status"],
+            "MERGED",
+        )
+        self.assertEqual(
+            final_config["items"][1]["status"],
+            "REBASE_REQUIRED",
+        )
+
+        revision_before_duplicate = final_state["revision"]
+        result = self.scheduler.apply_event(event)
+        revision_after_duplicate = self.scheduler.load_state()["revision"]
+
+        self.assertEqual(result["status"], "APPLIED")
+        self.assertEqual(
+            revision_before_duplicate,
+            revision_after_duplicate,
+        )
+
+    def test_state_schema_migration_v1_to_v2(self):
+        self.configure([
+            self.item("AID-2026-901", ["src/core"])
+        ])
+
+        state_path = self.root / "scheduler" / "state.json"
+        legacy = {
+            "schema_version": 1,
+            "leases": {},
+            "events": {
+                "legacy-event": {
+                    "work_item_id": "AID-2026-901",
+                    "merge_sha": "b" * 40,
+                }
+            },
+            "reports": {
+                "AID-2026-901": {
+                    "result": "PASS"
+                }
+            },
+        }
+        state_path.write_text(
+            json.dumps(legacy),
+            encoding="utf-8",
+        )
+
+        migrated = self.scheduler.load_state()
+
+        self.assertEqual(migrated["schema_version"], 2)
+        self.assertEqual(migrated["revision"], 0)
+        self.assertEqual(
+            migrated["events"]["schema_version"],
+            1,
+        )
+        self.assertEqual(
+            migrated["events"]["dead_letters"],
+            [],
+        )
+        self.assertIsNone(migrated["events"]["pending"])
+        self.assertIn(
+            "legacy-event",
+            migrated["events"]["consumed"],
+        )
+        self.assertEqual(
+            migrated["reports"]["AID-2026-901"]["result"],
+            "PASS",
+        )
+
+        persisted = json.loads(
+            state_path.read_text(encoding="utf-8")
+        )
+        self.assertEqual(persisted["schema_version"], 2)
+
+        migrated_again = self.scheduler.load_state()
+        self.assertEqual(migrated_again, migrated)
+
+        lease = self.scheduler.acquire("AID-2026-901")
+        self.assertTrue(lease.token)
+        self.assertEqual(
+            self.scheduler.load_state()["schema_version"],
+            2,
         )
 
 

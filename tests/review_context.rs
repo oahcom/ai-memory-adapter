@@ -1,0 +1,407 @@
+use ai_memory_adapter::review_context::{
+    compile_context, independent_identity, verify_context_hash, Anchor, AnchorKind, AuthorRole,
+    CompileOptions, ContextRecord, DeterministicCheck, EvidenceDocument, EvidenceSource,
+    FindingState, IsolationAttestation, RecordKind, ReviewContextError, ReviewContextInput,
+    ReviewIdentity, REVIEWER_POLICY_VERSION,
+};
+
+const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn identity() -> ReviewIdentity {
+    ReviewIdentity {
+        reviewer_account_id: "reviewer-account".into(),
+        implementer_account_id: "implementer-account".into(),
+        reviewer_session_id: "reviewer-session".into(),
+        implementer_session_id: "implementer-session".into(),
+        independent_account_binding: true,
+        independent_session_created: true,
+    }
+}
+
+fn isolation() -> IsolationAttestation {
+    IsolationAttestation {
+        policy_version: Some(REVIEWER_POLICY_VERSION.into()),
+        isolation_proof_present: true,
+        precompiled: false,
+        precompiled_mixed_context: false,
+        source_provenance_complete: true,
+        filter_completed: true,
+        result_complete: true,
+    }
+}
+
+fn finding(id: &str, kind: RecordKind, role: AuthorRole, source: EvidenceSource) -> ContextRecord {
+    ContextRecord {
+        record_id: id.into(),
+        kind,
+        author_role: role,
+        source,
+        source_ref: format!("evidence/{id}"),
+        state: Some(FindingState::Open),
+        content: format!("Finding {id}"),
+        trusted: true,
+        visibility_verified: true,
+    }
+}
+
+fn input() -> ReviewContextInput {
+    ReviewContextInput {
+        identity: identity(),
+        repository_id: "oahcom/ai-memory-adapter".into(),
+        handoff_target_repository_id: None,
+        cross_repository_handoff_verified: false,
+        base_sha: BASE.into(),
+        head_sha: HEAD.into(),
+        frozen_spec: EvidenceDocument {
+            content: "Frozen reviewer specification".into(),
+            source: EvidenceSource::FrozenSpecification,
+            source_ref: "frozen-spec-v1".into(),
+            base_sha: None,
+            head_sha: None,
+        },
+        diff: EvidenceDocument {
+            content: "Base..Head diff".into(),
+            source: EvidenceSource::GitDiff,
+            source_ref: "git-diff".into(),
+            base_sha: Some(BASE.into()),
+            head_sha: Some(HEAD.into()),
+        },
+        checks: vec![DeterministicCheck {
+            check_id: "ci-001".into(),
+            kind: ai_memory_adapter::review_context::CheckKind::Ci,
+            command: "cargo test".into(),
+            result: "success".into(),
+            source_ref: "ci/run/001".into(),
+            head_sha: HEAD.into(),
+            trusted_executor: true,
+            completed: true,
+        }],
+        records: Vec::new(),
+        anchors: Vec::new(),
+        isolation: isolation(),
+    }
+}
+
+fn compile(
+    value: ReviewContextInput,
+) -> Result<ai_memory_adapter::review_context::ReviewerContext, ReviewContextError> {
+    compile_context(value, CompileOptions::default())
+}
+
+#[test]
+fn reviewer_context_excludes_implementer_attempts() {
+    let mut value = input();
+    value.records.push(finding(
+        "attempt-1",
+        RecordKind::Attempt,
+        AuthorRole::Implementer,
+        EvidenceSource::TrustedReviewer,
+    ));
+
+    let context = compile(value).unwrap();
+    assert!(context.findings.is_empty());
+}
+
+#[test]
+fn reviewer_context_excludes_implementer_anti_patterns() {
+    let mut value = input();
+    value.records.push(finding(
+        "anti-1",
+        RecordKind::AntiPattern,
+        AuthorRole::Implementer,
+        EvidenceSource::TrustedReviewer,
+    ));
+
+    let context = compile(value).unwrap();
+    assert!(context.findings.is_empty());
+}
+
+#[test]
+fn reviewer_context_excludes_conversation_records() {
+    let mut value = input();
+    value.records.push(finding(
+        "conversation-1",
+        RecordKind::Conversation,
+        AuthorRole::Implementer,
+        EvidenceSource::Untrusted,
+    ));
+
+    let context = compile(value).unwrap();
+    assert!(context.findings.is_empty());
+}
+
+#[test]
+fn reviewer_context_excludes_implementer_findings() {
+    let mut value = input();
+    value.records.push(finding(
+        "implementer-finding",
+        RecordKind::Finding,
+        AuthorRole::Implementer,
+        EvidenceSource::TrustedReviewer,
+    ));
+
+    let context = compile(value).unwrap();
+    assert!(context.findings.is_empty());
+}
+
+#[test]
+fn reviewer_context_accepts_trusted_reviewer_findings() {
+    let mut value = input();
+    value.records.push(finding(
+        "reviewer-finding",
+        RecordKind::Finding,
+        AuthorRole::Reviewer,
+        EvidenceSource::TrustedReviewer,
+    ));
+
+    let context = compile(value).unwrap();
+
+    assert_eq!(context.findings.len(), 1);
+    assert_eq!(context.findings[0].record_id, "reviewer-finding");
+}
+
+#[test]
+fn reviewer_context_accepts_validated_anchors() {
+    let mut value = input();
+    value.anchors.push(Anchor {
+        anchor_id: "git-anchor-1".into(),
+        kind: AnchorKind::GitCommit,
+        source: EvidenceSource::TrustedGit,
+        source_ref: "git/commit/head".into(),
+        base_sha: BASE.into(),
+        head_sha: HEAD.into(),
+        trusted_source: true,
+    });
+
+    let context = compile(value).unwrap();
+
+    assert_eq!(context.anchors.len(), 1);
+    assert_eq!(context.anchors_metadata.base_sha, BASE);
+    assert_eq!(context.anchors_metadata.head_sha, HEAD);
+    assert!(!context.anchors_metadata.anchor_set_hash.is_empty());
+}
+
+#[test]
+fn reviewer_cannot_override_visibility_with_include_attempts() {
+    let mut value = input();
+    value.records.push(finding(
+        "attempt-override",
+        RecordKind::Attempt,
+        AuthorRole::Implementer,
+        EvidenceSource::TrustedReviewer,
+    ));
+
+    let context = compile_context(
+        value,
+        CompileOptions {
+            max_chars: 100_000,
+            findings_open_only: false,
+            include_attempts: true,
+        },
+    )
+    .unwrap();
+
+    assert!(context.findings.is_empty());
+}
+
+#[test]
+fn unverified_author_role_fails_closed() {
+    let mut value = input();
+    value.records.push(finding(
+        "unknown-author-finding",
+        RecordKind::Finding,
+        AuthorRole::Unknown,
+        EvidenceSource::TrustedReviewer,
+    ));
+
+    assert_eq!(
+        compile(value).unwrap_err(),
+        ReviewContextError::UnverifiedAuthorRole
+    );
+}
+
+#[test]
+fn unverified_account_binding_fails_closed() {
+    let mut value = input();
+    value.identity.independent_account_binding = false;
+
+    assert_eq!(
+        compile(value).unwrap_err(),
+        ReviewContextError::UnverifiedAccountBinding
+    );
+}
+
+#[test]
+fn unverified_session_creation_fails_closed() {
+    let mut value = input();
+    value.identity.independent_session_created = false;
+
+    assert_eq!(
+        compile(value).unwrap_err(),
+        ReviewContextError::UnverifiedSessionCreation
+    );
+}
+
+#[test]
+fn isolation_failure_returns_error_not_partial_context() {
+    let mut value = input();
+    value.isolation.filter_completed = false;
+
+    let result = compile(value);
+
+    assert_eq!(
+        result.unwrap_err(),
+        ReviewContextError::FilterExecutionFailed
+    );
+}
+
+#[test]
+fn precompiled_mixed_context_is_rejected_for_reviewer() {
+    let mut value = input();
+    value.isolation.precompiled = true;
+    value.isolation.precompiled_mixed_context = true;
+
+    assert_eq!(
+        compile(value).unwrap_err(),
+        ReviewContextError::MixedPrecompiledContext
+    );
+}
+
+#[test]
+fn reviewer_context_isolation_survives_cross_repository_handoff() {
+    let mut value = input();
+    value.handoff_target_repository_id = Some("oahcom/AiMemoryBrainArchitecture".into());
+    value.cross_repository_handoff_verified = true;
+
+    let context = compile(value).unwrap();
+
+    assert_eq!(context.repository_id, "oahcom/ai-memory-adapter");
+    assert!(context.findings.is_empty());
+}
+
+#[test]
+fn reviewer_identity_is_bound_to_independent_account() {
+    let mut value = input();
+    value.identity.reviewer_account_id = value.identity.implementer_account_id.clone();
+
+    assert_eq!(
+        compile(value).unwrap_err(),
+        ReviewContextError::SharedAccount
+    );
+}
+
+#[test]
+fn shared_context_is_not_independent() {
+    let mut value = input();
+    value.identity.reviewer_session_id = value.identity.implementer_session_id.clone();
+
+    assert_eq!(
+        compile(value).unwrap_err(),
+        ReviewContextError::SharedSession
+    );
+}
+
+#[test]
+fn context_hash_is_stable_for_identical_inputs() {
+    let first = compile(input()).unwrap();
+    let second = compile(input()).unwrap();
+
+    assert_eq!(first.context_hash, second.context_hash);
+    assert_eq!(verify_context_hash(&first), Ok(()));
+    assert_eq!(verify_context_hash(&second), Ok(()));
+
+    let mut tampered = first.clone();
+    tampered.repository_id.push_str("-tampered");
+
+    assert_eq!(
+        verify_context_hash(&tampered),
+        Err(ReviewContextError::ContextHashMismatch)
+    );
+}
+
+#[test]
+fn context_hash_changes_when_review_evidence_changes() {
+    let first = compile(input()).unwrap();
+
+    let mut changed = input();
+    changed.diff.content = "Different diff".into();
+
+    let second = compile(changed).unwrap();
+
+    assert_ne!(first.context_hash, second.context_hash);
+}
+
+#[test]
+fn reviewer_context_rejects_stale_check_results() {
+    let mut value = input();
+    value.checks[0].head_sha = BASE.into();
+
+    assert_eq!(
+        compile(value).unwrap_err(),
+        ReviewContextError::HeadShaMismatch
+    );
+}
+
+#[test]
+fn reviewer_context_rejects_untrusted_anchors() {
+    let mut value = input();
+    value.anchors.push(Anchor {
+        anchor_id: "untrusted".into(),
+        kind: AnchorKind::GitCommit,
+        source: EvidenceSource::Untrusted,
+        source_ref: "unknown".into(),
+        base_sha: BASE.into(),
+        head_sha: HEAD.into(),
+        trusted_source: false,
+    });
+
+    assert_eq!(
+        compile(value).unwrap_err(),
+        ReviewContextError::UntrustedSource
+    );
+}
+
+#[test]
+fn reviewer_context_open_only_excludes_closed_findings() {
+    let mut value = input();
+    let mut record = finding(
+        "closed-1",
+        RecordKind::Finding,
+        AuthorRole::Reviewer,
+        EvidenceSource::TrustedReviewer,
+    );
+    record.state = Some(FindingState::Closed);
+    value.records.push(record);
+
+    let context = compile_context(
+        value,
+        CompileOptions {
+            max_chars: 100_000,
+            findings_open_only: true,
+            include_attempts: false,
+        },
+    )
+    .unwrap();
+
+    assert!(context.findings.is_empty());
+}
+
+#[test]
+fn cross_repository_handoff_without_proof_fails_closed() {
+    let mut value = input();
+    value.handoff_target_repository_id = Some("oahcom/AiMemoryBrainArchitecture".into());
+
+    assert_eq!(
+        compile(value).unwrap_err(),
+        ReviewContextError::UnverifiedRepositoryHandoff
+    );
+}
+
+#[test]
+fn independent_identity_requires_both_independent_bindings() {
+    let mut value = identity();
+    value.independent_session_created = false;
+
+    assert!(!independent_identity(&value));
+}
