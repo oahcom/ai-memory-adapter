@@ -205,6 +205,54 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .await
         .map_err(storage_error)?;
 
+        // Rotation state is authoritative and independent of memories.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS rotation_state_packs (
+                state_pack_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                head_sha TEXT NOT NULL,
+                open_findings_hash TEXT NOT NULL,
+                attempt_round INTEGER NOT NULL CHECK(attempt_round >= 0),
+                content_hash TEXT NOT NULL,
+                total_parts INTEGER NOT NULL CHECK(total_parts > 0),
+                completed_parts INTEGER NOT NULL DEFAULT 0
+                    CHECK(completed_parts >= 0),
+                status TEXT NOT NULL
+                    CHECK(status IN ('pending', 'complete')),
+                created_at TEXT NOT NULL,
+                UNIQUE(work_item_id, idempotency_key)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS rotation_state_pack_parts (
+                state_pack_id TEXT NOT NULL,
+                part INTEGER NOT NULL CHECK(part > 0),
+                total INTEGER NOT NULL CHECK(total > 0),
+                content_hash TEXT NOT NULL,
+                content TEXT NOT NULL,
+                PRIMARY KEY(state_pack_id, part),
+                FOREIGN KEY(state_pack_id)
+                    REFERENCES rotation_state_packs(state_pack_id)
+                    ON DELETE CASCADE
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_rotation_packs_work_item_status
+             ON rotation_state_packs(work_item_id, status, created_at)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
         Ok::<(), AdapterError>(())
     }
     .await;
