@@ -627,10 +627,42 @@ async fn store(
         last_accessed: now,
     };
 
-    let storage = open_storage(db_path, slot).await?;
-    let memory_id = storage.store(entry).await.map_err(storage_failure)?;
+    // request_id and payload_digest are an optional pair.
+    // A partial pair is rejected before opening or writing to storage.
+    let idempotency = match (payload.get("request_id"), payload.get("payload_digest")) {
+        (None, None) => None,
+        (Some(Value::String(request_id)), Some(Value::String(payload_digest))) => {
+            Some((request_id.as_str(), payload_digest.as_str()))
+        }
+        _ => {
+            return Err(Failure::new(
+                "INVALID_REQUEST",
+                "request_id and payload_digest must be supplied together as strings",
+            ))
+        }
+    };
 
-    Ok(json!({ "memory_id": memory_id.to_string() }))
+    let storage = open_storage(db_path, slot).await?;
+
+    let memory_id = match idempotency {
+        None => storage.store(entry).await.map_err(storage_failure)?,
+        Some((request_id, payload_digest)) => storage
+            .store_idempotent(entry, request_id, payload_digest)
+            .await
+            .map_err(|error| match error {
+                AdapterError::Validation(message) if message == "IDEMPOTENCY_CONFLICT" => {
+                    Failure::new(
+                        "IDEMPOTENCY_CONFLICT",
+                        "request_id is already bound to a different scope or payload_digest",
+                    )
+                }
+                other => storage_failure(other),
+            })?,
+    };
+
+    Ok(json!({
+        "memory_id": memory_id.to_string()
+    }))
 }
 
 async fn retrieve(
