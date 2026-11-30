@@ -2343,7 +2343,7 @@ Action Registry 是唯一 Action 定义来源。
 | `request_review` | Coordinator Controller 持久化唯一 Review Request Receipt，并产生 `review.requested` | PR、Head SHA、Review Scope、Reviewer Role 或 Capability 无效；授权拒绝；相同 `review_request_id` 对应不同 payload digest | 仅限 Reviewer 服务明确未接受请求时发生的注册暂时性错误，且 §5.3.1.1 的全部重试条件均满足；满足条件时重试原 Review Request | 请求可能已被 Reviewer 接受但无法查询 Review Request Receipt 时，以原 `review_request_id` 查询；无法确认时进入 Review Request Recovery | Success：`yielded`（Review Request 已持久化并交给 Reviewer 流程，不表示 Review 已完成）；Permanent Failure：`failed`；Retryable Failure：`blocked`；Unknown：`blocked` | `Retain`；本 Action 不转移 Lease | Success：`Settle`；Permanent Failure 且未接受：`Release`；Retryable Failure：`Retain`；Unknown：`Retain` | Review Request Receipt 或拒绝结果首次持久化时递增一次；重复查询不递增 | 沿用原 `review_request_id`；只有原请求确定终结后新的 Review Decision 才能创建新 ID |
 | `verdict` | Reviewer Controller 持久化唯一 Review Receipt，并产生 `review.completed`；Verdict 内容必须是封闭枚举中的一个值 | Review Request 不存在、Head SHA 不匹配、Reviewer 身份或 Capability 无效、证据越权、Verdict 格式非法或幂等身份冲突；产生 `review.rejected` | 仅限 Reviewer Receipt 尚未提交且能够证明没有 Verdict 持久化的注册暂时性错误，并且 §5.3.1.1 的全部重试条件均满足；满足条件时重试原 Verdict 请求 | Verdict 可能已持久化但 Receipt 查询不可用时，使用原 Review Request Identity 查询；不得再次生成不同 Verdict；无法确认时进入 Review Recovery | Success：`completed`；Permanent Failure：`failed`；Retryable Failure：`blocked`；Unknown：`blocked` | `Release` Reviewer Hop 所持有的临时 Lease；不存在 Lease 时不变 | Success：`Settle`；Permanent Failure：按已消耗量 `Settle`、未消耗预留 `Release`；Retryable Failure：`Retain`；Unknown：`Retain` | Review Receipt 或拒绝结果首次持久化时递增一次；重复提交同一 Verdict 不递增 | 沿用原 `review_request_id` 和 Verdict 幂等键；不得以新 ID 覆盖或替代未决 Verdict |
 | `escalate` | FSM Controller 持久化唯一 Escalation Receipt，并产生 `escalation.requested`；后续终态由 FSM Terminal Controller 单独决定 | Escalation 参数、理由、证据、角色或 Owner Authority 不符合要求；产生 `escalation.rejected` | 仅限 FSM Controller 明确未接受请求时发生的注册暂时性错误，且 §5.3.1.1 的全部重试条件均满足；满足条件时重试原 `escalation_id` | 请求可能已被 FSM Controller 接受但无法查询 Receipt 时，以原 `escalation_id` 查询；无法确认时进入 Escalation Recovery | Success：`yielded`（Escalation Request 已持久化并交给授权处理流程，不表示 WorkItem 已进入最终终态）；Permanent Failure：`failed`；Retryable Failure：`blocked`；Unknown：`blocked` | `Transfer` 仅当权威 Escalation Receipt 明确指定新 Holder 且新 Holder 已接受；否则 `Retain` | Success：`Settle`；Permanent Failure 且未接受：`Release`；Retryable Failure：`Retain`；Unknown：`Retain` | Escalation Receipt 或拒绝结果首次持久化时递增一次；后续 `work_item.escalated` 由其权威 Controller 单独递增 | 沿用原 `escalation_id`；新 Escalation 必须在原请求确定终结后使用新 ID |
-| `stop` | Hop Controller 持久化唯一 Hop Close Receipt，并产生 `hop.closed`，`hop_result=stopped` | Hop 已终结、调用者无权停止、停止条件不成立或 Decision 身份冲突；产生 `stop.rejected` | 仅限 Hop Controller 明确未接受停止请求时发生的注册暂时性错误，且 §5.3.1.1 的全部重试条件均满足；满足条件时重试原 Stop Identity | 停止请求可能已提交但无法查询 Hop Close Receipt 时，以原 Stop Identity 查询；不得重新执行其他动作；无法确认时进入 Hop Close Recovery | Success：由经过校验的 `requested_hop_result` 决定；Permanent Failure：`failed`；Retryable Failure：`blocked`；Unknown：`blocked` | Success：`Release` Hop 持有的 Lease；Permanent Failure：`Retain`；Retryable Failure：`Retain`；Unknown：`Retain` 直至关闭事实确认 | Success：`Settle`；Permanent Failure 且未执行：`Release`；Retryable Failure：`Retain`；Unknown：`Retain` | Hop Close Receipt 或拒绝结果首次持久化时递增一次；重复停止请求不递增 | 沿用原 Stop Identity；关闭事实确认后不得以新 ID 重复停止同一 Hop |
+| `stop` | Hop Controller 持久化唯一 Hop Close Receipt，并产生 `hop.closed`，`hop_result=stopped` | Hop 已终结、调用者无权停止、停止条件不成立或 Decision 身份冲突；产生 `stop.rejected` | 仅限 Hop Controller 明确未接受停止请求时发生的注册暂时性错误，且 §5.3.1.1 的全部重试条件均满足；满足条件时重试原 Stop Identity | 停止请求可能已提交但无法查询 Hop Close Receipt 时，以原 Stop Identity 查询；不得重新执行其他动作；无法确认时进入 Hop Close Recovery | Success：`stopped`；Permanent Failure：`failed`；Retryable Failure：`blocked`；Unknown：`blocked` | Success：`Release` Hop 持有的 Lease；Permanent Failure：`Retain`；Retryable Failure：`Retain`；Unknown：`Retain` 直至关闭事实确认 | Success：`Settle`；Permanent Failure 且未执行：`Release`；Retryable Failure：`Retain`；Unknown：`Retain` | Hop Close Receipt 或拒绝结果首次持久化时递增一次；重复停止请求不递增 | 沿用原 Stop Identity；关闭事实确认后不得以新 ID 重复停止同一 Hop |
 | `record_progress` | FSM Controller 持久化唯一 Progress Receipt，并产生 `work_item.progressed` | Progress 内容、Evidence、Scope 或 `expected_state_version` 不合法；证据缺失或身份冲突；产生 `progress.rejected` | 仅限 FSM Controller 明确未提交 Progress Receipt 时发生的注册暂时性错误，且 §5.3.1.1 的全部重试条件均满足；满足条件时重试原 `progress_id` | Progress 可能已提交但 Receipt 无法查询时，以原 `progress_id` 查询；不得创建新的 Progress 记录；无法确认时进入 Progress Recovery | Success：`completed`；Permanent Failure：`failed`；Retryable Failure：`blocked`；Unknown：`blocked` | `Retain`；本 Action 不转移 Lease | Success：`Settle`；Permanent Failure 且未提交：`Release`；Retryable Failure：`Retain`；Unknown：`Retain` | Progress Receipt 或拒绝结果首次持久化时递增一次；重复提交同一 Progress 不递增 | 沿用原 `progress_id`；仅在原 Progress 确定终结后，新的 Progress Decision 才能使用新 ID |
 | `wait_for_event` | Hop Controller 持久化唯一 Yield Receipt，并产生 `hop.yielded`，其中 `resume_filter` 已验证并持久化 | Resume Filter 非法、等待条件越权、Hop 已终结或身份冲突；产生 `wait.rejected` | 仅限 Hop Controller 明确未接受 Yield 请求时发生的注册暂时性错误，且 §5.3.1.1 的全部重试条件均满足；满足条件时重试原 Yield Identity | Yield 可能已提交但 Receipt 无法查询时，以原 Yield Identity 查询；不得再次创建等待实例；无法确认时进入 Yield Recovery | Success：`yielded`；Permanent Failure：`failed`；Retryable Failure：`blocked`；Unknown：`blocked` | Success：按已持久化的等待策略 `Release` 可释放 Lease；若等待策略要求保留则 `Retain`；Permanent Failure、Retryable Failure、Unknown：`Retain` | Success：`Settle`；Permanent Failure 且未接受：`Release`；Retryable Failure：`Retain`；Unknown：`Retain` | Yield Receipt 或拒绝结果首次持久化时递增一次；重复提交不递增 | 沿用原 Yield Identity；唤醒后恢复执行是新的 Action Decision，不得复用已终结的 Yield Identity |
 | `request_replan` | Coordinator Controller 持久化唯一 Replan Receipt，并产生 `replan.requested` | Replan Scope 扩大未获 Owner 批准、缺少必要 Blocker Evidence、参数非法或身份冲突；产生 `replan.rejected` | 仅限 Coordinator Controller 明确未接受请求时发生的注册暂时性错误，且 §5.3.1.1 的全部重试条件均满足；满足条件时重试原 `replan_id` | 请求可能已被接受但 Receipt 无法查询时，以原 `replan_id` 查询；不得重复创建 Replan；无法确认时进入 Replan Recovery | Success：`yielded`（Replan Request 已持久化并交给 Replan 流程，不表示 Replan 已获批准或执行）；Permanent Failure：`failed`；Retryable Failure：`blocked`；Unknown：`blocked` | `Retain`；只有 Replan Receipt 明确转移 Lease 且新 Holder 已接受时才 `Transfer` | Success：`Settle`；Permanent Failure 且未接受：`Release`；Retryable Failure：`Retain`；Unknown：`Retain` | Replan Receipt 或拒绝结果首次持久化时递增一次；后续 Owner Ruling 由其权威 Controller 单独递增 | 沿用原 `replan_id`；原请求确定终结后新的 Replan Decision 必须使用新 ID |
@@ -2368,7 +2368,7 @@ Hop Result 是独立于 Action Result 的状态结果。本协议在 Action Resu
 4. **Unknown**：映射为 `blocked`，进入 Recovery；在权威恢复结果确定前，Hop 保持未关闭状态，不得重新派发或创建新的逻辑请求。
 5. **重试资格耗尽**：重试次数达到上限或预算不足时，不得继续归类为 Retryable Failure。执行事实明确且当前逻辑请求不再具备自动重试资格时，归类为 Permanent Failure 并映射为 `failed`；执行事实仍不确定时，归类为 Unknown 并映射为 `blocked`。
 
-`stop` 的 `requested_hop_result` 必须是本协议允许的 Hop Result，且必须满足对应关闭条件；不得将 `blocked` 作为关闭结果。FSM Terminal Controller 必须独立验证关闭条件后提交。对于 `escalate`，不得使用 `escalated` 作为 `requested_hop_result` 或 Action Success 映射。
+`stop` 的 Success 固定映射为 `stopped`，不得将 `blocked` 作为关闭结果。FSM Terminal Controller 必须独立验证停止条件后提交。对于 `escalate`，不得使用 `escalated` 作为 Hop Result 或 Action Success 映射。
 
 Action Result、Hop Result 和 WorkItem Terminal State 是不同层次的状态。Action 成功不自动表示 Hop 成功；Hop 结果也不自动表示 WorkItem 已进入终态。
 
@@ -3707,27 +3707,30 @@ ContextPack 编译失败时不得向模型提交部分 Context。
 
 ## 6.2 Hop Result 枚举
 
-每个 Hop 只能具有以下一个终结结果：
+本协议的 Hop Result 是以下五个值构成的封闭枚举，与 §5.3.1.3 完全一致：
 
-- `completed`
-- `yielded`
 - `blocked`
+- `completed`
 - `failed`
-- `budget_exhausted`
+- `yielded`
+- `stopped`
 
-定义：
+其中，`blocked` 是非终结结果，表示 Hop 尚未关闭，当前 Action 不能继续推进；仅适用于满足全部重试条件的 Retryable Failure，以及执行结果尚未确定、正在等待 Recovery 的 Unknown。`blocked` 不得作为 Hop 关闭结果写入关闭事件或终结摘要。
+
+其余四个值是 Hop 关闭结果：
 
 | 结果 | 条件 |
 |---|---|
-| `completed` | 当前 Hop 的动作已完成且结果持久化 |
-| `yielded` | 已交付下一责任人或等待外部事件 |
-| `blocked` | 存在尚未解决的权限、证据或执行阻塞 |
-| `failed` | 存在确定的不可恢复执行失败 |
-| `budget_exhausted` | 任一强制预算耗尽 |
+| `completed` | 当前 Hop 已按对应 Action 的成功条件完成，且结果已持久化 |
+| `yielded` | 当前 Hop 已成功让出控制权，后续流程由对应 Controller 接管；不表示 WorkItem 已进入终态 |
+| `failed` | 当前 Hop 因 Permanent Failure 确定失败而关闭 |
+| `stopped` | 当前 Hop 已按经过校验的停止请求关闭 |
 
-Hop Result 不等于 WorkItem Terminal State。
+预算耗尽、Execution Actions 超限或其他重试资格不满足的情况，不得产生独立的 Hop Result。必须依据 §5.3.1.1 判定 Action Result：执行事实明确且当前逻辑请求已不具备自动重试资格时，归类为 `permanent_failure` 并映射为 `failed`；执行事实或副作用仍不确定时，归类为 `unknown` 并映射为非终结的 `blocked`。
 
-Hop Result 不得包含 `MERGED`、`ESCALATED` 或 `ABANDONED`。
+Hop Result 不等于 WorkItem Terminal State。Hop 关闭结果不得直接推导 WorkItem 已进入终态；是否进入 WorkItem Terminal State 必须遵循对应的 FSM 终态条件。
+
+Hop Result 不得包含 `MERGED`、`ESCALATED` 或 `ABANDONED`。`none` 和 `escalated` 也不是合法的 Hop Result。
 
 ## 6.3 Hop 状态转移表
 
@@ -4814,7 +4817,7 @@ Fingerprint 输入至少包括：
 | Input Token 超限 | 拒绝新的模型调用或重新编译受限 ContextPack |
 | Output Token 超限 | 截止本次输出；不得接受不完整 Decision |
 | Tool Calls 超限 | 拒绝新增工具调用 |
-| Execution Actions 超限 | 当前 Hop 进入 `budget_exhausted` |
+| Execution Actions 超限 | 按 §5.3.1.1 判定 Action Result：执行事实明确且当前逻辑请求已不具备自动重试资格时，归类为 `permanent_failure` 并映射为 `failed`；执行事实或副作用仍不确定时，归类为 `unknown` 并映射为 `blocked`；不得产生独立的预算超限 Hop Result。 |
 | 单工具超时 | 查询原 Job 或原 Request |
 | Hop 总时长超限 | 停止新增动作并结算 |
 | 修复轮数超限 | 熔断并升级 |
@@ -6521,7 +6524,7 @@ Event Type 共 44 项。§3.1.3 中“以上表格共登记 42 个 Event Type”
       "required": ["hop_id", "hop_result", "result_receipt_id"],
       "properties": {
         "hop_id": {"type": "string", "minLength": 1},
-        "hop_result": {"enum": ["completed", "yielded", "blocked", "failed", "budget_exhausted"]},
+        "hop_result": {"enum": ["completed", "yielded", "failed", "stopped"]},
         "result_receipt_id": {"type": "string", "minLength": 1}
       }
     },
@@ -7249,7 +7252,7 @@ Schema 不能单独表达的跨字段约束由 §15.1 规定的确定性语义�
       "properties": {
         "previous_hop_id": {"type": "string", "minLength": 1},
         "terminal_result": {
-          "enum": ["completed", "yielded", "blocked", "failed", "budget_exhausted"]
+          "enum": ["completed", "yielded", "failed", "stopped"]
         },
         "result_ref": {"type": "string", "minLength": 1}
       }
