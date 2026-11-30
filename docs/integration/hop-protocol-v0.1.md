@@ -3743,8 +3743,8 @@ Hop Result 不得包含 `MERGED`、`ESCALATED` 或 `ABANDONED`。`none` 和 `esc
 | `context_compiled` | `decision_proposed` | Driver 收到 ContextPack | Session Receipt |
 | `decision_proposed` | `action_authorized` | Decision 验证成功 | Decision Authorization Receipt |
 | `action_authorized` | `action_executed` | 执行请求已提交 | Execution Request Receipt |
-| `action_executed` | `hop_closed` | Action Result 已确认 | Action Result Receipt |
-| `action_executed` | `hop_closed` | 结果未知且 Recovery Record 已建立 | Recovery Record |
+| `action_executed` | `hop_closed` | Action Result 已确认，且依据 §5.3.1.2 确定了允许关闭 Hop 的 Hop Result | Action Result Receipt |
+| `action_executed` | `action_executed` | Action Result 为 Unknown，Hop Result 为 `blocked`；Hop 保持未关闭并进入 Recovery，等待权威恢复结果 | Recovery Record |
 | `hop_claimed` | `hop_closed` | 权限或预算拒绝且未产生副作用 | Rejection Receipt |
 | `context_compiled` | `hop_closed` | ContextPack 失效或编译拒绝 | Compile Rejection Receipt |
 | `decision_proposed` | `hop_closed` | Decision Schema 或权限拒绝 | Decision Rejection Receipt |
