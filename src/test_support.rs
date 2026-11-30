@@ -5,9 +5,9 @@
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-type SchemaMigrationHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+pub type SchemaMigrationHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 static SCHEMA_MIGRATION_TEST_HOOK: Mutex<Option<SchemaMigrationHook>> = Mutex::new(None);
-type SchemaMigrationIndexHook = Arc<dyn Fn(&str, bool) -> Result<(), String> + Send + Sync>;
+pub type SchemaMigrationIndexHook = Arc<dyn Fn(&str, bool) -> Result<(), String> + Send + Sync>;
 static SCHEMA_MIGRATION_INDEX_TEST_HOOK: Mutex<Option<SchemaMigrationIndexHook>> = Mutex::new(None);
 
 /// Get the schema migration hook that observes in-transaction index visibility.
@@ -16,14 +16,14 @@ pub(crate) fn schema_migration_index_hook() -> Option<SchemaMigrationIndexHook> 
 }
 
 /// Set the schema migration index hook. Returns a guard that clears it on drop.
-pub(crate) fn set_schema_migration_index_hook(
+pub fn set_schema_migration_index_hook(
     hook: SchemaMigrationIndexHook,
 ) -> SchemaMigrationIndexHookGuard {
     *SCHEMA_MIGRATION_INDEX_TEST_HOOK.lock().unwrap() = Some(hook);
     SchemaMigrationIndexHookGuard
 }
 
-pub(crate) struct SchemaMigrationIndexHookGuard;
+pub struct SchemaMigrationIndexHookGuard;
 
 impl Drop for SchemaMigrationIndexHookGuard {
     fn drop(&mut self) {
@@ -37,12 +37,12 @@ pub(crate) fn schema_migration_hook() -> Option<SchemaMigrationHook> {
 }
 
 /// Set the schema migration hook. Returns a guard that clears it on drop.
-pub(crate) fn set_schema_migration_hook(hook: SchemaMigrationHook) -> SchemaMigrationHookGuard {
+pub fn set_schema_migration_hook(hook: SchemaMigrationHook) -> SchemaMigrationHookGuard {
     *SCHEMA_MIGRATION_TEST_HOOK.lock().unwrap() = Some(hook);
     SchemaMigrationHookGuard
 }
 
-pub(crate) struct SchemaMigrationHookGuard;
+pub struct SchemaMigrationHookGuard;
 
 impl Drop for SchemaMigrationHookGuard {
     fn drop(&mut self) {

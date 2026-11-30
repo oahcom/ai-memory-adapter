@@ -18,7 +18,7 @@ pub mod sandbox_broker;
 pub mod storage;
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) mod test_support;
+pub mod test_support;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]

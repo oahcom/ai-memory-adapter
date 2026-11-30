@@ -1,11 +1,10 @@
-//! JSON-over-stdio entrypoint for the MA contract v0.1 (T154-18).
+//! JSON-over-stdio entrypoint for MA contract v0.1 and v0.2.
 //!
 //! Invocation: `memory-stdio --db <path>`; `MA_SQLITE_PATH` is the fallback.
 //!
-//! Framing: the first complete JSON request line is the only request processed
-//! by this invocation. A newline terminates the request; EOF also terminates a
-//! final non-empty request line. The process responds without waiting for EOF.
-//! Subsequent input is never processed. The client does not have to close stdin.
+//! Framing: exactly the first complete request line is processed. EOF also
+//! terminates a final non-empty request line. The process never waits for EOF
+//! after a newline-terminated request and never processes subsequent input.
 //! Exactly one JSON response line is written to stdout; diagnostics go to stderr.
 
 use std::io::{BufRead, Cursor, Read, Write};
@@ -22,7 +21,8 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-const CONTRACT_VERSION: &str = "0.1";
+const CONTRACT_VERSION_V01: &str = "0.1";
+const CONTRACT_VERSION_V02: &str = "0.2";
 /// Reserved metadata key that carries SO provenance (contract §7).
 const PROVENANCE_KEY: &str = "_so_contract";
 const SOURCE_TYPES: [&str; 4] = [
@@ -30,6 +30,14 @@ const SOURCE_TYPES: [&str; 4] = [
     "user_instruction",
     "execution_result",
     "external_reference",
+];
+const V02_RECORD_TYPES: [&str; 6] = [
+    "Invariant",
+    "Ruling",
+    "Finding",
+    "AttemptRecord",
+    "AntiPattern",
+    "EngineeringAnchor",
 ];
 const DEFAULT_LIMIT: usize = 10;
 const DEFAULT_THRESHOLD: f32 = 0.34;
@@ -79,8 +87,7 @@ async fn main() {
     let mut stdout = std::io::stdout().lock();
     let mut storage = None;
 
-    // Contract v0.1 is deliberately one request per process invocation: only the
-    // first request frame is read, and a second request is never executed.
+    // Both protocol versions preserve the one-request-per-invocation framing.
     let line = match read_request() {
         Ok(line) => line,
         Err(error) => {
@@ -91,6 +98,7 @@ async fn main() {
 
     let response = if line == "{\"__frame_too_large\":true}" {
         error_response(
+            CONTRACT_VERSION_V01,
             "",
             &Failure::new(
                 "INVALID_REQUEST",
@@ -99,23 +107,29 @@ async fn main() {
         )
     } else if line == "{\"__invalid_utf8\":true}" {
         error_response(
+            CONTRACT_VERSION_V01,
             "",
             &Failure::new("INVALID_REQUEST", "request frame must be valid UTF-8"),
         )
     } else if line.trim().is_empty() {
         error_response(
+            CONTRACT_VERSION_V01,
             "",
             &Failure::new("INVALID_REQUEST", "one request line is required"),
         )
     } else {
         match serde_json::from_str::<Value>(&line) {
-            Ok(request) if !json_depth_within(&request, 1) => error_response(
-                "",
-                &Failure::new(
-                    "INVALID_REQUEST",
-                    format!("JSON nesting exceeds {MAX_JSON_DEPTH} levels"),
-                ),
-            ),
+            Ok(request) if !json_depth_within(&request, 1) => {
+                let version = response_version(&request);
+                error_response(
+                    version,
+                    "",
+                    &Failure::new(
+                        "INVALID_REQUEST",
+                        format!("JSON nesting exceeds {MAX_JSON_DEPTH} levels"),
+                    ),
+                )
+            }
             Ok(request) => {
                 handle(
                     request,
@@ -127,6 +141,7 @@ async fn main() {
                 .await
             }
             Err(error) => error_response(
+                CONTRACT_VERSION_V01,
                 "",
                 &Failure::new(
                     "INVALID_REQUEST",
@@ -143,7 +158,9 @@ async fn main() {
             .get("request_id")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let version = response_version(&response);
         error_response(
+            version,
             request_id,
             &Failure::new(
                 "SERIALIZATION_ERROR",
@@ -166,7 +183,9 @@ async fn main() {
                 .get("request_id")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            let version = response_version(&response);
             let fallback = error_response(
+                version,
                 request_id,
                 &Failure::new(
                     "SERIALIZATION_ERROR",
@@ -188,6 +207,16 @@ async fn main() {
     }
 }
 
+/// Return the exact version for supported requests. Unknown/missing versions
+/// retain the legacy v0.1 error-envelope version for backward compatibility.
+fn response_version(request: &Value) -> &'static str {
+    match request.get("contract_version").and_then(Value::as_str) {
+        Some(CONTRACT_VERSION_V02) => CONTRACT_VERSION_V02,
+        Some(CONTRACT_VERSION_V01) => CONTRACT_VERSION_V01,
+        _ => CONTRACT_VERSION_V01,
+    }
+}
+
 /// Enforce the shared SO/MA JSON structural depth ceiling before handling or
 /// serializing a Value. The root container is depth one, matching the SO client.
 fn json_depth_within(value: &Value, depth: usize) -> bool {
@@ -205,9 +234,9 @@ fn json_depth_within(value: &Value, depth: usize) -> bool {
 
 /// Reads exactly one request frame.
 ///
-/// A newline terminates the request. EOF also terminates a
-/// final non-empty line. This function deliberately does not
-/// wait for EOF after a complete newline-terminated request.
+/// A newline terminates the request. EOF also terminates a final non-empty
+/// line. This function deliberately does not wait for EOF after a complete
+/// newline-terminated request.
 fn read_request() -> std::io::Result<String> {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
@@ -309,18 +338,18 @@ fn database_path() -> Result<String, String> {
     Ok(path)
 }
 
-fn ok_response(request_id: &str, result: Value) -> Value {
+fn ok_response(contract_version: &str, request_id: &str, result: Value) -> Value {
     json!({
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": contract_version,
         "request_id": request_id,
         "ok": true,
         "result": result,
     })
 }
 
-fn error_response(request_id: &str, failure: &Failure) -> Value {
+fn error_response(contract_version: &str, request_id: &str, failure: &Failure) -> Value {
     json!({
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": contract_version,
         "request_id": request_id,
         "ok": false,
         "error": {
@@ -347,6 +376,7 @@ async fn handle(
 ) -> Value {
     let Some(object) = request.as_object() else {
         return error_response(
+            CONTRACT_VERSION_V01,
             "",
             &Failure::new("INVALID_REQUEST", "request must be a JSON object"),
         );
@@ -358,6 +388,7 @@ async fn handle(
 
     let Some(version) = object.get("contract_version").and_then(Value::as_str) else {
         return error_response(
+            CONTRACT_VERSION_V01,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -366,9 +397,11 @@ async fn handle(
         );
     };
 
-    // Contract support is independent of capability-key configuration.
-    if version != CONTRACT_VERSION {
+    // Preserve the v0.1 unsupported-version response envelope while allowing
+    // exact-version response echo for both supported protocol versions.
+    if version != CONTRACT_VERSION_V01 && version != CONTRACT_VERSION_V02 {
         return error_response(
+            CONTRACT_VERSION_V01,
             request_id,
             &Failure::new(
                 "UNSUPPORTED_VERSION",
@@ -376,9 +409,12 @@ async fn handle(
             ),
         );
     }
+    let response_version = version;
 
+    // Keep the original v0.1 validation order from this point onward.
     if request_id.trim().is_empty() {
         return error_response(
+            response_version,
             "",
             &Failure::new(
                 "INVALID_REQUEST",
@@ -388,6 +424,7 @@ async fn handle(
     }
     if request_id.len() > MAX_REQUEST_ID_BYTES {
         return error_response(
+            response_version,
             "",
             &Failure::new("INVALID_REQUEST", "request_id exceeds the 128-byte limit"),
         );
@@ -397,6 +434,7 @@ async fn handle(
 
     if require_capability && !has_capability {
         return error_response(
+            response_version,
             request_id,
             &Failure::new(
                 "CAPABILITY_MISSING",
@@ -411,6 +449,7 @@ async fn handle(
     if has_capability {
         let Some(key_path) = capability_key_path else {
             return error_response(
+                response_version,
                 request_id,
                 &Failure::new(
                     "CAPABILITY_KEY_UNAVAILABLE",
@@ -421,6 +460,7 @@ async fn handle(
 
         if !std::path::Path::new(key_path).is_absolute() {
             return error_response(
+                response_version,
                 request_id,
                 &Failure::new(
                     "CAPABILITY_KEY_UNAVAILABLE",
@@ -433,6 +473,7 @@ async fn handle(
             Ok(key) => key,
             Err(_) => {
                 return error_response(
+                    response_version,
                     request_id,
                     &Failure::new(
                         "CAPABILITY_KEY_UNAVAILABLE",
@@ -443,12 +484,17 @@ async fn handle(
         };
 
         if let Err(failure) = ai_memory_adapter::capability::authorize_request(&request, &key) {
-            return error_response(request_id, &Failure::new(failure.code, failure.message));
+            return error_response(
+                response_version,
+                request_id,
+                &Failure::new(failure.code, failure.message),
+            );
         }
     }
 
     let Some(operation) = object.get("operation").and_then(Value::as_str) else {
         return error_response(
+            response_version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -458,6 +504,7 @@ async fn handle(
     };
     if operation != "store" && operation != "retrieve" {
         return error_response(
+            response_version,
             request_id,
             &Failure::new(
                 "INVALID_OPERATION",
@@ -468,6 +515,7 @@ async fn handle(
 
     let Some(payload) = object.get("payload").and_then(Value::as_object) else {
         return error_response(
+            response_version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -476,12 +524,59 @@ async fn handle(
         );
     };
 
+    if version == CONTRACT_VERSION_V02 {
+        if object.contains_key("scope") || object.contains_key("memory") {
+            return error_response(
+                response_version,
+                request_id,
+                &Failure::new(
+                    "INVALID_REQUEST",
+                    "v0.2 scope and memory fields must be nested inside payload",
+                ),
+            );
+        }
+
+        if let Err(failure) = validate_v02_request(operation, payload) {
+            return error_response(response_version, request_id, &failure);
+        }
+
+        // WI-01 deliberately stops at protocol validation. Reporting success
+        // here would falsely claim a typed record was committed or retrieved.
+        // WI-02 supplies typed persistence and retrieval.
+        return error_response(
+            response_version,
+            request_id,
+            &Failure::new(
+                "STORAGE_ERROR",
+                "v0.2 typed storage is not available in the WI-01 protocol slice",
+            ),
+        );
+    }
+
+    // v0.1 must never reinterpret a v0.2 typed request as a legacy text memory.
+    if object.contains_key("scope")
+        || object.contains_key("memory")
+        || payload.contains_key("scope")
+        || payload.contains_key("memory")
+        || payload.contains_key("filter")
+    {
+        return error_response(
+            response_version,
+            request_id,
+            &Failure::new(
+                "INVALID_REQUEST",
+                "v0.2-only fields and typed-record semantics are not valid in contract 0.1",
+            ),
+        );
+    }
+
     if payload
         .get("metadata")
         .and_then(Value::as_object)
         .is_some_and(|m| m.len() > MAX_METADATA_PROPERTIES)
     {
         return error_response(
+            response_version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -496,6 +591,7 @@ async fn handle(
             .is_some_and(|v| v.len() > MAX_CONTENT_BYTES)
     {
         return error_response(
+            response_version,
             request_id,
             &Failure::new(
                 "INVALID_CONTENT",
@@ -510,6 +606,7 @@ async fn handle(
             .is_some_and(|v| v.len() > MAX_QUERY_BYTES)
     {
         return error_response(
+            response_version,
             request_id,
             &Failure::new("INVALID_REQUEST", "query exceeds the 8192-byte UTF-8 limit"),
         );
@@ -521,6 +618,7 @@ async fn handle(
             .is_some_and(|v| v > MAX_RESULTS as u64)
     {
         return error_response(
+            response_version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -536,9 +634,199 @@ async fn handle(
     };
 
     match result {
-        Ok(result) => ok_response(request_id, result),
-        Err(failure) => error_response(request_id, &failure),
+        Ok(result) => ok_response(response_version, request_id, result),
+        Err(failure) => error_response(response_version, request_id, &failure),
     }
+}
+
+/// Validate only the v0.2 structure frozen by §2.2, §3 and §9.2.
+///
+/// This is intentionally not a substitute for the complete type-specific
+/// schemas, authority rules, canonical hashing or persistence transaction
+/// required by WI-02 and later work items.
+fn validate_v02_request(operation: &str, payload: &Map<String, Value>) -> Result<(), Failure> {
+    let scope = payload
+        .get("scope")
+        .and_then(Value::as_object)
+        .ok_or_else(|| Failure::new("INVALID_SCOPE", "payload.scope must be a JSON object"))?;
+
+    let work_item_id = match scope.get("work_item_id").and_then(Value::as_str) {
+        Some(value) if is_work_item_id(value) => value,
+        Some(value) => {
+            return Err(Failure::new(
+                "INVALID_ID",
+                format!("scope.work_item_id must match wi_<uuidv4>: {value}"),
+            ))
+        }
+        None => {
+            return Err(Failure::new(
+                "INVALID_SCOPE",
+                "scope.work_item_id is required and must be a string",
+            ))
+        }
+    };
+    match scope.get("repository").and_then(Value::as_str) {
+        Some(value) if !value.trim().is_empty() && value.len() <= 256 => {}
+        _ => {
+            return Err(Failure::new(
+                "INVALID_SCOPE",
+                "scope.repository is required and must be a non-empty string of at most 256 bytes",
+            ))
+        }
+    }
+
+    match operation {
+        "store" => validate_v02_store(payload, work_item_id),
+        "retrieve" => validate_v02_retrieve(payload),
+        _ => Err(Failure::new(
+            "INVALID_OPERATION",
+            format!("unsupported operation: {operation}"),
+        )),
+    }
+}
+
+fn validate_v02_store(payload: &Map<String, Value>, work_item_id: &str) -> Result<(), Failure> {
+    let memory = payload
+        .get("memory")
+        .and_then(Value::as_object)
+        .ok_or_else(|| Failure::new("INVALID_TYPED_MEMORY", "payload.memory must be an object"))?;
+
+    for field in ["memory_id", "record_id"] {
+        match memory.get(field).and_then(Value::as_str) {
+            Some(value) if !value.trim().is_empty() && value.len() <= 128 => {}
+            _ => {
+                return Err(Failure::new(
+                    "INVALID_TYPED_MEMORY",
+                    format!("memory.{field} is required and must be a non-empty string of at most 128 bytes"),
+                ))
+            }
+        }
+    }
+
+    match memory.get("record_type").and_then(Value::as_str) {
+        Some(record_type) if V02_RECORD_TYPES.contains(&record_type) => {}
+        Some(record_type) => {
+            return Err(Failure::new(
+                "UNKNOWN_MEMORY_KIND",
+                format!("unsupported typed record kind: {record_type}"),
+            ))
+        }
+        None => {
+            return Err(Failure::new(
+                "INVALID_TYPED_MEMORY",
+                "memory.record_type is required and must be a string",
+            ))
+        }
+    }
+
+    match memory.get("content_hash").and_then(Value::as_str) {
+        Some(value) if is_v02_content_hash(value) => {}
+        _ => return Err(Failure::new(
+            "INVALID_TYPED_MEMORY",
+            "memory.content_hash must be sha256: followed by 64 lowercase hexadecimal characters",
+        )),
+    }
+
+    if !memory.get("payload").is_some_and(Value::is_object) {
+        return Err(Failure::new(
+            "INVALID_TYPED_MEMORY",
+            "memory.payload is required and must be a JSON object",
+        ));
+    }
+
+    let provenance = memory
+        .get("provenance")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            Failure::new(
+                "INVALID_TYPED_MEMORY",
+                "memory.provenance is required and must be a JSON object",
+            )
+        })?;
+
+    match provenance.get("source").and_then(Value::as_str) {
+        Some(source) if !source.trim().is_empty() && source.len() <= 128 => {}
+        _ => {
+            return Err(Failure::new(
+                "INVALID_TYPED_MEMORY",
+                "memory.provenance.source is required and must be a non-empty string",
+            ))
+        }
+    }
+    match provenance.get("work_item_id").and_then(Value::as_str) {
+        Some(value) if value == work_item_id => {}
+        Some(_) => {
+            return Err(Failure::new(
+                "AUTHORITY_VIOLATION",
+                "memory.provenance.work_item_id must match payload.scope.work_item_id",
+            ))
+        }
+        None => {
+            return Err(Failure::new(
+                "INVALID_TYPED_MEMORY",
+                "memory.provenance.work_item_id is required and must be a string",
+            ))
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_v02_retrieve(payload: &Map<String, Value>) -> Result<(), Failure> {
+    if let Some(filter) = payload.get("filter") {
+        let filter = filter.as_object().ok_or_else(|| {
+            Failure::new("INVALID_REQUEST", "payload.filter must be a JSON object")
+        })?;
+
+        if let Some(record_types) = filter.get("record_types") {
+            let record_types = record_types.as_array().ok_or_else(|| {
+                Failure::new("INVALID_REQUEST", "filter.record_types must be an array")
+            })?;
+            for record_type in record_types {
+                let Some(record_type) = record_type.as_str() else {
+                    return Err(Failure::new(
+                        "INVALID_REQUEST",
+                        "every filter.record_types item must be a string",
+                    ));
+                };
+                if !V02_RECORD_TYPES.contains(&record_type) {
+                    return Err(Failure::new(
+                        "UNKNOWN_MEMORY_KIND",
+                        format!("unsupported typed record kind: {record_type}"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_v02_content_hash(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Contract §3 fixes the canonical v0.1/v0.2 WorkItem form:
+/// `wi_<UUIDv4>` in lowercase hyphenated 8-4-4-4-12 notation.
+fn is_work_item_id(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("wi_") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '-' || c.is_ascii_lowercase())
+        && Uuid::parse_str(rest).is_ok_and(|id| id.get_version_num() == 4)
 }
 
 async fn store(
@@ -613,10 +901,8 @@ async fn retrieve(
         Some(_) => return Err(Failure::new("INVALID_REQUEST", "query must be a string")),
     };
     // Contract §9: session_id is optional, and an absent session_id means
-    // cross-Session retrieval inside the WorkItem. A present session_id therefore
-    // narrows retrieval to that Session. (The §10 example is internally
-    // inconsistent on this point; §9 prose, the SO client template and the
-    // required "Session filter" test all agree on narrowing.)
+    // cross-Session retrieval inside the WorkItem. A present session_id narrows
+    // retrieval to that Session.
     let session_id = match payload.get("session_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
@@ -658,9 +944,7 @@ async fn retrieve(
         },
     };
 
-    // Optional output budget. Absent means "no truncation", which is exactly the
-    // pre-budget behaviour, so existing callers keep their results. Charging goes
-    // through the same `CharBudget` as context assembly so both agree on what fits.
+    // Absent max_chars retains the original unbounded v0.1 behavior.
     let max_chars = match payload.get("max_chars") {
         None | Some(Value::Null) => usize::MAX,
         Some(value) => match value
@@ -713,7 +997,6 @@ async fn retrieve(
             created_at,
             ..
         } = entry;
-        // Budget is measured on returned content characters, not on JSON bytes.
         if !budget.admit(content.chars().count()) {
             entries_omitted += 1;
             continue;
@@ -727,9 +1010,6 @@ async fn retrieve(
                 .pointer("/_so_contract/provenance")
                 .filter(|value| value.is_object())
                 .cloned()
-                // Contract §10: `provenance` is an object. A record written
-                // outside this binary carries no SO provenance; `{}` keeps the
-                // field's shape instead of leaking a `null`.
                 .unwrap_or_else(|| json!({})),
             "created_at": created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
             "score": score,
@@ -758,25 +1038,6 @@ fn work_item_scope(payload: &Map<String, Value>) -> Result<String, Failure> {
         )),
         Some(_) => Err(Failure::new("INVALID_ID", "work_item_id must be a string")),
     }
-}
-
-/// Contract §3 fixes one canonical form: `wi_<UUIDv4>` in lowercase hyphenated
-/// 8-4-4-4-12 notation. `Uuid::parse_str` alone is too permissive — it also
-/// accepts braced, `urn:uuid:`-prefixed, uppercase and unhyphenated input.
-fn is_work_item_id(value: &str) -> bool {
-    let Some(rest) = value.strip_prefix("wi_") else {
-        return false;
-    };
-    let bytes = rest.as_bytes();
-    bytes.len() == 36
-        && bytes[8] == b'-'
-        && bytes[13] == b'-'
-        && bytes[18] == b'-'
-        && bytes[23] == b'-'
-        && rest
-            .chars()
-            .all(|c| c.is_ascii_digit() || c == '-' || c.is_ascii_lowercase())
-        && Uuid::parse_str(rest).is_ok_and(|id| id.get_version_num() == 4)
 }
 
 fn required_str(payload: &Map<String, Value>, field: &str) -> Result<String, Failure> {
@@ -811,8 +1072,6 @@ fn is_utc_rfc3339_timestamp(value: &str) -> bool {
             return false;
         }
     }
-    // Python datetime (the SO client representation) supports years 1..9999
-    // and seconds 00..59, but not year zero or leap-second 60.
     if &bytes[0..4] == b"0000" || bytes[17] > b'5' {
         return false;
     }
@@ -922,10 +1181,39 @@ mod tests {
 
     #[test]
     fn error_envelope_carries_condition_derived_retryable() {
-        let transient = error_response("r1", &Failure::new("ADAPTER_TIMEOUT", "slow"));
+        let transient = error_response(
+            CONTRACT_VERSION_V01,
+            "r1",
+            &Failure::new("ADAPTER_TIMEOUT", "slow"),
+        );
         assert_eq!(transient["error"]["retryable"], Value::Bool(true));
-        let permanent = error_response("r1", &Failure::new("STORAGE_ERROR", "disk"));
+        let permanent = error_response(
+            CONTRACT_VERSION_V01,
+            "r1",
+            &Failure::new("STORAGE_ERROR", "disk"),
+        );
         assert_eq!(permanent["error"]["retryable"], Value::Bool(false));
+    }
+
+    #[test]
+    fn v02_hash_requires_sha256_prefix_and_lowercase_hex() {
+        assert!(is_v02_content_hash(&format!("sha256:{}", "a".repeat(64))));
+        assert!(!is_v02_content_hash(&"a".repeat(64)));
+        assert!(!is_v02_content_hash(&format!("sha256:{}", "A".repeat(64))));
+        assert!(!is_v02_content_hash(&format!("sha256:{}", "a".repeat(63))));
+    }
+
+    #[test]
+    fn supported_response_versions_are_echoed() {
+        let v01 = ok_response(CONTRACT_VERSION_V01, "r1", json!({}));
+        let v02 = error_response(
+            CONTRACT_VERSION_V02,
+            "r2",
+            &Failure::new("STORAGE_ERROR", "staged"),
+        );
+        assert_eq!(v01["contract_version"], "0.1");
+        assert_eq!(v02["contract_version"], "0.2");
+        assert_eq!(v02["request_id"], "r2");
     }
 }
 
