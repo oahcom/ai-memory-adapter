@@ -4,7 +4,7 @@ pub mod error;
 pub mod models;
 
 pub use error::{AdapterError, AdapterResult};
-pub use models::{MemoryEntry, Query};
+pub use models::*;
 
 use async_trait::async_trait;
 use uuid::Uuid;

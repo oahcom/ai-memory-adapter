@@ -538,19 +538,6 @@ pub struct ExactAnchorFields {
     pub checked_at: DateTime<Utc>,
 }
 
-/// Diff artifact produced by a deterministic runner.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiffArtifactFields {
-    pub artifact_id: String,
-    pub work_item_id: String,
-    pub base_sha: String,
-    pub head_sha: String,
-    pub anchor_sha: String,
-    pub diff_sha256: String,
-    pub diff_ref: String,
-    pub generated_by: String,
-    pub generated_at: String,
-}
 
 /// Structured deterministic check result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -577,22 +564,6 @@ impl DeterministicCheckResult {
     }
 }
 
-/// Check artifact produced by a deterministic runner.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CheckArtifactFields {
-    pub artifact_id: String,
-    pub work_item_id: String,
-    pub anchor_sha: String,
-    pub subject_sha: String,
-    pub check_id: String,
-    pub command_digest: String,
-    pub result: DeterministicCheckResult,
-    pub exit_code: i32,
-    pub log_sha256: String,
-    pub log_ref: String,
-    pub generated_by: String,
-    pub generated_at: String,
-}
 
 /// Exactly one kind-specific payload per typed memory record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1308,53 +1279,9 @@ impl CompiledItem {
     }
 }
 
-/// Why a required typed-memory item is absent from a compiled context.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MissingReason {
-    NotFound,
-    AnchorMismatch,
-    InvalidArtifact,
-    BudgetExceeded,
-    NotDeterministic,
-    NotAvailable,
-}
 
-impl MissingReason {
-    pub fn sort_order(self) -> u8 {
-        match self {
-            Self::NotFound => 0,
-            Self::AnchorMismatch => 1,
-            Self::InvalidArtifact => 2,
-            Self::BudgetExceeded => 3,
-            Self::NotDeterministic => 4,
-            Self::NotAvailable => 5,
-        }
-    }
-}
 
-/// A missing requirement in a compiled context.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MissingItem {
-    pub kind: TypedMemoryKind,
-    pub item_id: Option<String>,
-    pub requirement: String,
-    pub reason: MissingReason,
-}
 
-impl MissingItem {
-    pub fn sort_key(
-        &self,
-    ) -> (u8, bool, String, u8, Vec<u8>) {
-        (
-            self.kind.sort_order(),
-            self.item_id.is_some(),
-            self.item_id.clone().unwrap_or_default(),
-            self.reason.sort_order(),
-            self.requirement.as_bytes().to_vec(),
-        )
-    }
-}
 
 /// Result of deterministic context compilation.
 ///
@@ -1972,5 +1899,78 @@ mod tests {
         });
 
         assert!(fields.validate().is_err());
+    }
+}
+
+/// Diff artifact produced by a deterministic runner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffArtifactFields {
+    pub artifact_id: String,
+    pub finding_id: String,
+    pub work_item_id: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub anchor_sha: String,
+    pub diff_sha256: String,
+    pub diff_ref: String,
+    pub generated_by: String,
+    pub generated_at: String,
+}
+
+/// Check artifact produced by a deterministic runner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckArtifactFields {
+    pub artifact_id: String,
+    pub finding_id: String,
+    pub work_item_id: String,
+    pub anchor_sha: String,
+    pub subject_sha: String,
+    pub check_id: String,
+    pub command_digest: String,
+    pub result: DeterministicCheckResult,
+    pub exit_code: i32,
+    pub log_sha256: String,
+    pub log_ref: String,
+    pub generated_by: String,
+    pub generated_at: String,
+}
+
+/// Why a required typed-memory item is absent from a compiled context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingReason {
+    NotFound,
+    RequiredTypeAbsent,
+    AnchorMismatch,
+    InvalidArtifact,
+    BudgetExceeded,
+    NotDeterministic,
+    NotAvailable,
+}
+
+impl MissingReason {
+    pub fn sort_order(self) -> u8 {
+        match self {
+            Self::NotFound => 0,
+            Self::RequiredTypeAbsent => 1,
+            Self::AnchorMismatch => 2,
+            Self::InvalidArtifact => 3,
+            Self::BudgetExceeded => 4,
+            Self::NotDeterministic => 5,
+            Self::NotAvailable => 6,
+        }
+    }
+}
+
+/// A missing requirement in a compiled context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingItem {
+    pub memory_type: TypedMemoryKind,
+    pub reason: MissingReason,
+}
+
+impl MissingItem {
+    pub fn sort_key(&self) -> (u8, u8) {
+        (self.memory_type.sort_order(), self.reason.sort_order())
     }
 }

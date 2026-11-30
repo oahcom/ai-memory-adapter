@@ -658,26 +658,6 @@ fn role_allows_record(role: &str, record: &TypedMemoryRecord) -> bool {
     }
 }
 
-fn record_matches_anchor(
-    record: &TypedMemoryRecord,
-    anchor_sha: &str,
-) -> AdapterResult<bool> {
-    let content = serde_json::to_value(&record.content)?;
-    let candidates = [
-        content.get("base_sha").and_then(serde_json::Value::as_str),
-        content.get("head_sha").and_then(serde_json::Value::as_str),
-        content
-            .get("fields")
-            .and_then(|fields| fields.get("base_sha"))
-            .and_then(serde_json::Value::as_str),
-        content
-            .get("fields")
-            .and_then(|fields| fields.get("head_sha"))
-            .and_then(serde_json::Value::as_str),
-    ];
-
-    Ok(candidates.into_iter().flatten().any(|sha| sha == anchor_sha))
-}
 
 fn kind_order(kind: &TypedMemoryKind) -> u8 {
     match kind {
@@ -692,38 +672,6 @@ fn kind_order(kind: &TypedMemoryKind) -> u8 {
     }
 }
 
-fn calculate_missing_items(
-    records: &[TypedMemoryRecord],
-    request: &serde_json::Value,
-) -> AdapterResult<Vec<MissingItem>> {
-    let mut missing = Vec::new();
-    let required = request
-        .get("required_types")
-        .and_then(serde_json::Value::as_array);
-
-    if let Some(required) = required {
-        for kind_value in required {
-            let kind: TypedMemoryKind = serde_json::from_value(kind_value.clone())?;
-            if !records.iter().any(|record| record.memory_type == kind) {
-                let reason = MissingReason::RequiredTypeAbsent;
-                missing.push(MissingItem {
-                    memory_type: kind,
-                    reason,
-                });
-            }
-        }
-    }
-
-    missing.sort_by(|left, right| {
-        kind_order(&left.memory_type)
-            .cmp(&kind_order(&right.memory_type))
-    });
-    missing.dedup_by(|left, right| {
-        left.memory_type == right.memory_type && left.reason == right.reason
-    });
-
-    Ok(missing)
-}
 
 fn validate_finding_transition(
     from: &FindingState,
@@ -867,4 +815,65 @@ async fn verify_transition_evidence(
 
 fn storage_error(error: impl std::fmt::Display) -> AdapterError {
     AdapterError::Storage(error.to_string())
+}
+
+fn record_matches_anchor(
+    record: &TypedMemoryRecord,
+    anchor_sha: &str,
+) -> AdapterResult<bool> {
+    let content = serde_json::to_value(&record.content)?;
+
+    let matches = [
+        content.get("base_sha").and_then(serde_json::Value::as_str),
+        content.get("head_sha").and_then(serde_json::Value::as_str),
+        content
+            .get("fields")
+            .and_then(|fields| fields.get("base_sha"))
+            .and_then(serde_json::Value::as_str),
+        content
+            .get("fields")
+            .and_then(|fields| fields.get("head_sha"))
+            .and_then(serde_json::Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|sha| sha == anchor_sha);
+
+    Ok(matches)
+}
+
+fn calculate_missing_items(
+    records: &[TypedMemoryRecord],
+    request: &serde_json::Value,
+) -> AdapterResult<Vec<MissingItem>> {
+    let mut missing = Vec::new();
+    let required = request
+        .get("required_types")
+        .and_then(serde_json::Value::as_array);
+
+    if let Some(required) = required {
+        for kind_value in required {
+            let memory_type: TypedMemoryKind =
+                serde_json::from_value(kind_value.clone())?;
+
+            if !records
+                .iter()
+                .any(|record| record.memory_type == memory_type)
+            {
+                missing.push(MissingItem {
+                    memory_type,
+                    reason: MissingReason::RequiredTypeAbsent,
+                });
+            }
+        }
+    }
+
+    missing.sort_by(|left, right| {
+        left.sort_key().cmp(&right.sort_key())
+    });
+    missing.dedup_by(|left, right| {
+        left.memory_type == right.memory_type && left.reason == right.reason
+    });
+
+    Ok(missing)
 }

@@ -8,6 +8,10 @@ pub enum AdapterError {
     Validation(String),
     #[error("Storage error: {0}")]
     Storage(String),
+    #[error("Conflict: {0}")]
+    Conflict(String),
+    #[error("Not found: {0}")]
+    NotFound(String),
     #[error("Vector backend error: {0}")]
     Vector(String),
     #[error("Serialization error: {0}")]
