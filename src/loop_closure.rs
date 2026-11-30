@@ -65,6 +65,7 @@ pub enum ArtifactKind {
     IndependentReviewRecorded,
     BoundedFixRecorded,
     BrokerPlanApproved,
+    MergeReceiptObserved,
 }
 
 /// A deterministic artifact bound to one exact repository HEAD.
@@ -134,6 +135,187 @@ pub struct HeadAuthority {
     pub head_sha: String,
 }
 
+/// An immutable, explicitly injected observation of an external merge.
+///
+/// The two target-branch observations must agree with each other and with
+/// the expected branch supplied independently by the caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeReceipt {
+    pub observed: bool,
+    pub merge_commit_sha: String,
+    pub merged_at: i64,
+    pub target_branch: String,
+    pub observed_target_branch: String,
+    pub expected_target_branch: String,
+    pub merged_head_sha: String,
+}
+
+/// Stable error codes returned by the read-only session_ops boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SessionOpsErrorCode {
+    Unauthenticated,
+    PermissionDenied,
+    ResourceExhausted,
+    Timeout,
+    Internal,
+    InvalidArgument,
+    NotFound,
+    Conflict,
+    QuarantinedSession,
+    DependencyUnavailable,
+}
+
+/// Minimal work-item data required for read-side identity and drift checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOpsWorkItem {
+    pub work_item_id: String,
+    pub status: String,
+    pub updated_at: String,
+}
+
+/// Minimal session association returned by session.list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOpsSessionLink {
+    pub session_id: String,
+    pub work_item_id: String,
+}
+
+/// Minimal context returned by session.context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOpsContext {
+    pub session_id: String,
+    pub context: String,
+}
+
+/// Observable calls made through the read-only port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionOpsCall {
+    WorkItemGet(String),
+    WorkItemList,
+    SessionList(String),
+    SessionContext(String, String),
+}
+
+/// Read-only session_ops boundary.
+///
+/// No write or association-mutation operation is expressible through this
+/// trait. Production adapters must implement only these four operations.
+///
+/// Write operations are intentionally absent:
+///
+/// ```compile_fail
+/// use ai_memory_adapter::loop_closure::SessionOpsReadPort;
+///
+/// fn forbidden(port: &mut dyn SessionOpsReadPort) {
+///     let _ = port.work_item_update("wi_123", "completed");
+/// }
+/// ```
+pub trait SessionOpsReadPort {
+    fn work_item_get(
+        &mut self,
+        work_item_id: &str,
+    ) -> Result<SessionOpsWorkItem, SessionOpsErrorCode>;
+
+    fn work_item_list(
+        &mut self,
+        status: Option<&str>,
+        page_size: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<Vec<SessionOpsWorkItem>, SessionOpsErrorCode>;
+
+    fn session_list(
+        &mut self,
+        work_item_id: &str,
+        include_unlinked: bool,
+        page_size: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<Vec<SessionOpsSessionLink>, SessionOpsErrorCode>;
+
+    fn session_context(
+        &mut self,
+        session_id: &str,
+        query: &str,
+        limit: Option<u32>,
+    ) -> Result<SessionOpsContext, SessionOpsErrorCode>;
+}
+
+/// Deterministic in-memory implementation of the read-only port.
+///
+/// The fake exposes call order and counts but has no write-side methods.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MemorySessionOpsReadPort {
+    pub work_item: Option<SessionOpsWorkItem>,
+    pub sessions: Vec<SessionOpsSessionLink>,
+    pub context: Option<SessionOpsContext>,
+    pub failure: Option<SessionOpsErrorCode>,
+    pub calls: Vec<SessionOpsCall>,
+}
+
+impl MemorySessionOpsReadPort {
+    pub fn call_count(&self) -> usize {
+        self.calls.len()
+    }
+}
+
+impl SessionOpsReadPort for MemorySessionOpsReadPort {
+    fn work_item_get(
+        &mut self,
+        work_item_id: &str,
+    ) -> Result<SessionOpsWorkItem, SessionOpsErrorCode> {
+        self.calls
+            .push(SessionOpsCall::WorkItemGet(work_item_id.to_owned()));
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        self.work_item.clone().ok_or(SessionOpsErrorCode::NotFound)
+    }
+
+    fn work_item_list(
+        &mut self,
+        _status: Option<&str>,
+        _page_size: Option<u32>,
+        _cursor: Option<&str>,
+    ) -> Result<Vec<SessionOpsWorkItem>, SessionOpsErrorCode> {
+        self.calls.push(SessionOpsCall::WorkItemList);
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        Ok(self.work_item.clone().into_iter().collect())
+    }
+
+    fn session_list(
+        &mut self,
+        work_item_id: &str,
+        _include_unlinked: bool,
+        _page_size: Option<u32>,
+        _cursor: Option<&str>,
+    ) -> Result<Vec<SessionOpsSessionLink>, SessionOpsErrorCode> {
+        self.calls
+            .push(SessionOpsCall::SessionList(work_item_id.to_owned()));
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        Ok(self.sessions.clone())
+    }
+
+    fn session_context(
+        &mut self,
+        session_id: &str,
+        query: &str,
+        _limit: Option<u32>,
+    ) -> Result<SessionOpsContext, SessionOpsErrorCode> {
+        self.calls.push(SessionOpsCall::SessionContext(
+            session_id.to_owned(),
+            query.to_owned(),
+        ));
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        self.context.clone().ok_or(SessionOpsErrorCode::NotFound)
+    }
+}
+
 /// Stable failure codes for the loop lifecycle.
 ///
 /// Broker failures are represented by their original broker code in
@@ -184,6 +366,36 @@ pub enum LoopError {
 
     #[error("deterministic serialization failed")]
     SerializationFailure,
+
+    #[error("merge receipt is incomplete or has not been observed")]
+    MergeReceiptIncomplete,
+
+    #[error("merge receipt target branch does not match the expected branch")]
+    MergeReceiptTargetBranchMismatch,
+
+    #[error("merge receipt contains contradictory observations")]
+    MergeReceiptInconsistent,
+
+    #[error("merge receipt head differs from authoritative HEAD")]
+    MergeReceiptHeadMismatch,
+
+    #[error("merge receipt contains an invalid required field")]
+    MergeReceiptInvalid,
+
+    #[error("session_ops returned an error: {0:?}")]
+    SessionOpsFailure(SessionOpsErrorCode),
+
+    #[error("session_ops returned a mismatched work-item identity")]
+    SessionOpsWorkItemMismatch,
+
+    #[error("session_ops returned changed work-item authority")]
+    SessionOpsAuthorityChanged,
+
+    #[error("session_ops returned no linked session")]
+    SessionOpsNoLinkedSession,
+
+    #[error("session_ops returned invalid session evidence")]
+    SessionOpsInvalidEvidence,
 }
 
 /// A stable explanation of the state reached by the executor.
@@ -325,6 +537,66 @@ fn blocked(
         broker_plan: None,
         autonomous_publication: false,
     }
+}
+
+fn fail_read_side(mut result: LoopRun, state: LoopState, error: LoopError) -> LoopRun {
+    result.terminal_state = LoopState::Blocked;
+    result.failure = Some(LoopFailure {
+        code: error,
+        blocked_at: state,
+    });
+    result.broker_plan = None;
+    result
+}
+
+fn incomplete_merge_receipt(mut result: LoopRun) -> LoopRun {
+    result.failure = Some(LoopFailure {
+        code: LoopError::MergeReceiptIncomplete,
+        blocked_at: LoopState::MergeGated,
+    });
+    result
+}
+
+fn validate_merge_receipt(
+    receipt: &MergeReceipt,
+    expected_target_branch: &str,
+    authority: &HeadAuthority,
+) -> Result<(), LoopError> {
+    if !receipt.observed {
+        return Err(LoopError::MergeReceiptIncomplete);
+    }
+
+    if receipt.expected_target_branch != expected_target_branch {
+        return Err(LoopError::MergeReceiptTargetBranchMismatch);
+    }
+
+    if receipt.target_branch != receipt.observed_target_branch {
+        return Err(LoopError::MergeReceiptInconsistent);
+    }
+
+    if receipt.target_branch != expected_target_branch {
+        return Err(LoopError::MergeReceiptTargetBranchMismatch);
+    }
+
+    if receipt.merged_head_sha != authority.head_sha {
+        return Err(LoopError::MergeReceiptHeadMismatch);
+    }
+
+    if !non_empty(&receipt.merge_commit_sha)
+        || !non_empty(&receipt.target_branch)
+        || !non_empty(&receipt.observed_target_branch)
+        || !non_empty(&receipt.expected_target_branch)
+        || !non_empty(&receipt.merged_head_sha)
+        || receipt.merged_at <= 0
+    {
+        return Err(LoopError::MergeReceiptInvalid);
+    }
+
+    Ok(())
+}
+
+fn session_ops_error(error: SessionOpsErrorCode) -> LoopError {
+    LoopError::SessionOpsFailure(error)
 }
 
 fn broker_error_mapping(code: BrokerErrorCode) -> LoopError {
@@ -547,6 +819,234 @@ pub fn run_dry_run(
         broker_plan: Some(plan),
         autonomous_publication: false,
     })
+}
+
+/// Executes the deterministic loop and observes session_ops through a
+/// read-only port. This function performs no publication operation.
+///
+/// A missing merge receipt remains at MERGE_GATED and is reported as
+/// INCOMPLETE. A contradictory receipt or failed read terminates BLOCKED.
+pub fn run_dry_run_with_read_side(
+    input: &LoopInput,
+    authority: &HeadAuthority,
+    remote: &FakeRemote,
+    read_port: &mut dyn SessionOpsReadPort,
+    expected_target_branch: &str,
+    receipt: Option<&MergeReceipt>,
+) -> Result<LoopRun, LoopError> {
+    validate_input(input)?;
+
+    let initial_work_item = match read_port.work_item_get(&input.work_item_id) {
+        Ok(item) => item,
+        Err(error) => {
+            return Ok(blocked(
+                input,
+                Vec::new(),
+                LoopState::Intake,
+                session_ops_error(error),
+            ));
+        }
+    };
+
+    if initial_work_item.work_item_id != input.work_item_id {
+        return Ok(blocked(
+            input,
+            Vec::new(),
+            LoopState::Intake,
+            LoopError::SessionOpsWorkItemMismatch,
+        ));
+    }
+
+    if !non_empty(&initial_work_item.status) || !non_empty(&initial_work_item.updated_at) {
+        return Ok(blocked(
+            input,
+            Vec::new(),
+            LoopState::Intake,
+            LoopError::SessionOpsInvalidEvidence,
+        ));
+    }
+
+    let sessions = match read_port.session_list(&input.work_item_id, false, Some(100), None) {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            return Ok(blocked(
+                input,
+                Vec::new(),
+                LoopState::Intake,
+                session_ops_error(error),
+            ));
+        }
+    };
+
+    if sessions.iter().any(|session| {
+        session.work_item_id != input.work_item_id || !non_empty(&session.session_id)
+    }) {
+        return Ok(blocked(
+            input,
+            Vec::new(),
+            LoopState::Intake,
+            LoopError::SessionOpsInvalidEvidence,
+        ));
+    }
+
+    let session = match sessions.first() {
+        Some(session) => session,
+        None => {
+            return Ok(blocked(
+                input,
+                Vec::new(),
+                LoopState::Intake,
+                LoopError::SessionOpsNoLinkedSession,
+            ));
+        }
+    };
+
+    if !input.specification_frozen {
+        return run_dry_run(input, authority, remote);
+    }
+
+    let intake_artifact = artifact(
+        input,
+        0,
+        ArtifactKind::IntakeAccepted,
+        LoopState::Intake,
+        "work_item_binding_validated",
+    );
+
+    let specification_context = match read_port.session_context(
+        &session.session_id,
+        "approved specification context",
+        Some(20),
+    ) {
+        Ok(context) => context,
+        Err(error) => {
+            return Ok(blocked(
+                input,
+                vec![intake_artifact],
+                LoopState::SpecFrozen,
+                session_ops_error(error),
+            ));
+        }
+    };
+
+    if specification_context.session_id != session.session_id
+        || !non_empty(&specification_context.context)
+    {
+        return Ok(blocked(
+            input,
+            vec![intake_artifact],
+            LoopState::SpecFrozen,
+            LoopError::SessionOpsInvalidEvidence,
+        ));
+    }
+
+    if !input.implementation_recorded {
+        return run_dry_run(input, authority, remote);
+    }
+
+    let implementation_prefix = vec![
+        intake_artifact,
+        artifact(
+            input,
+            1,
+            ArtifactKind::SpecificationFrozen,
+            LoopState::SpecFrozen,
+            "specification_frozen",
+        ),
+    ];
+
+    let implementation_context = match read_port.session_context(
+        &session.session_id,
+        "approved implementation context",
+        Some(20),
+    ) {
+        Ok(context) => context,
+        Err(error) => {
+            return Ok(blocked(
+                input,
+                implementation_prefix,
+                LoopState::Implementing,
+                session_ops_error(error),
+            ));
+        }
+    };
+
+    if implementation_context.session_id != session.session_id
+        || !non_empty(&implementation_context.context)
+    {
+        return Ok(blocked(
+            input,
+            implementation_prefix,
+            LoopState::Implementing,
+            LoopError::SessionOpsInvalidEvidence,
+        ));
+    }
+
+    let mut result = run_dry_run(input, authority, remote)?;
+
+    if result.terminal_state != LoopState::MergeGated {
+        return Ok(result);
+    }
+
+    if !non_empty(expected_target_branch) {
+        return Ok(fail_read_side(
+            result,
+            LoopState::MergeGated,
+            LoopError::MergeReceiptInvalid,
+        ));
+    }
+
+    let final_work_item = match read_port.work_item_get(&input.work_item_id) {
+        Ok(item) => item,
+        Err(error) => {
+            return Ok(fail_read_side(
+                result,
+                LoopState::MergeGated,
+                session_ops_error(error),
+            ));
+        }
+    };
+
+    if final_work_item.work_item_id != initial_work_item.work_item_id {
+        return Ok(fail_read_side(
+            result,
+            LoopState::MergeGated,
+            LoopError::SessionOpsWorkItemMismatch,
+        ));
+    }
+
+    if final_work_item != initial_work_item {
+        return Ok(fail_read_side(
+            result,
+            LoopState::MergeGated,
+            LoopError::SessionOpsAuthorityChanged,
+        ));
+    }
+
+    let receipt = match receipt {
+        Some(receipt) => receipt,
+        None => return Ok(incomplete_merge_receipt(result)),
+    };
+
+    if let Err(error) = validate_merge_receipt(receipt, expected_target_branch, authority) {
+        if error == LoopError::MergeReceiptIncomplete {
+            return Ok(incomplete_merge_receipt(result));
+        }
+        return Ok(fail_read_side(result, LoopState::MergeGated, error));
+    }
+
+    let payload = serde_json::to_string(receipt).map_err(|_| LoopError::SerializationFailure)?;
+    result.artifacts.push(artifact(
+        input,
+        7,
+        ArtifactKind::MergeReceiptObserved,
+        LoopState::Merged,
+        &payload,
+    ));
+    result.terminal_state = LoopState::Merged;
+    result.failure = None;
+
+    Ok(result)
 }
 
 /// Maps every broker rejection code into the FSM's stable rejection form.

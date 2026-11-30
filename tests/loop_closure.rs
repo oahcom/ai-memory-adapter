@@ -1,6 +1,8 @@
 use ai_memory_adapter::loop_closure::{
-    map_broker_rejection, run_dry_run, ArtifactKind, FakeRemote, HeadAuthority, LoopError,
-    LoopInput, LoopState, ReviewEvidence,
+    map_broker_rejection, run_dry_run, run_dry_run_with_read_side, ArtifactKind, FakeRemote,
+    HeadAuthority, LoopError, LoopInput, LoopState, MemorySessionOpsReadPort, MergeReceipt,
+    ReviewEvidence, SessionOpsCall, SessionOpsContext, SessionOpsErrorCode, SessionOpsReadPort,
+    SessionOpsSessionLink, SessionOpsWorkItem,
 };
 use ai_memory_adapter::loop_driver::Role;
 use ai_memory_adapter::sandbox_broker::BrokerErrorCode;
@@ -323,4 +325,297 @@ fn loop_lifecycle_does_not_claim_that_merge_occurred() {
     assert_eq!(result.terminal_state, LoopState::MergeGated);
     assert_ne!(result.terminal_state, LoopState::Merged);
     assert!(!result.autonomous_publication);
+}
+
+fn valid_read_port() -> MemorySessionOpsReadPort {
+    MemorySessionOpsReadPort {
+        work_item: Some(SessionOpsWorkItem {
+            work_item_id: "wi-001".to_owned(),
+            status: "active".to_owned(),
+            updated_at: "2026-11-30T00:00:00Z".to_owned(),
+        }),
+        sessions: vec![SessionOpsSessionLink {
+            session_id: "session-implementer".to_owned(),
+            work_item_id: "wi-001".to_owned(),
+        }],
+        context: Some(SessionOpsContext {
+            session_id: "session-implementer".to_owned(),
+            context: "approved context".to_owned(),
+        }),
+        failure: None,
+        calls: Vec::new(),
+    }
+}
+
+fn valid_merge_receipt() -> MergeReceipt {
+    MergeReceipt {
+        observed: true,
+        merge_commit_sha: "merge-commit-123".to_owned(),
+        merged_at: 1_795_000_000,
+        target_branch: "main".to_owned(),
+        observed_target_branch: "main".to_owned(),
+        expected_target_branch: "main".to_owned(),
+        merged_head_sha: "head-def".to_owned(),
+    }
+}
+
+fn execute_with_read_side(
+    port: &mut MemorySessionOpsReadPort,
+    receipt: Option<&MergeReceipt>,
+) -> ai_memory_adapter::loop_closure::LoopRun {
+    run_dry_run_with_read_side(
+        &valid_input(),
+        &authority(),
+        &FakeRemote::default(),
+        port,
+        "main",
+        receipt,
+    )
+    .unwrap()
+}
+
+#[test]
+fn observed_merge_receipt_produces_a_distinct_merged_artifact() {
+    let mut port = valid_read_port();
+    let receipt = valid_merge_receipt();
+    let remote = FakeRemote::default();
+
+    let result = run_dry_run_with_read_side(
+        &valid_input(),
+        &authority(),
+        &remote,
+        &mut port,
+        "main",
+        Some(&receipt),
+    )
+    .unwrap();
+
+    assert_eq!(result.terminal_state, LoopState::Merged);
+    assert!(result.failure.is_none());
+    assert_eq!(result.artifacts.len(), 8);
+    assert_eq!(result.artifacts[6].kind, ArtifactKind::BrokerPlanApproved);
+    assert_eq!(result.artifacts[7].kind, ArtifactKind::MergeReceiptObserved);
+    assert_eq!(result.artifacts[7].state, LoopState::Merged);
+    assert!(result.broker_plan.is_some());
+
+    assert_eq!(
+        port.calls,
+        vec![
+            SessionOpsCall::WorkItemGet("wi-001".to_owned()),
+            SessionOpsCall::SessionList("wi-001".to_owned()),
+            SessionOpsCall::SessionContext(
+                "session-implementer".to_owned(),
+                "approved specification context".to_owned(),
+            ),
+            SessionOpsCall::SessionContext(
+                "session-implementer".to_owned(),
+                "approved implementation context".to_owned(),
+            ),
+            SessionOpsCall::WorkItemGet("wi-001".to_owned()),
+        ]
+    );
+
+    assert_eq!(port.call_count(), 5);
+    assert_eq!(remote.total_calls(), 0);
+    assert_eq!(remote.push_calls, 0);
+    assert_eq!(remote.pull_request_calls, 0);
+    assert_eq!(remote.merge_calls, 0);
+    assert!(!result.autonomous_publication);
+}
+
+#[test]
+fn missing_merge_receipt_is_incomplete_not_merged_or_blocked() {
+    let mut port = valid_read_port();
+
+    let result = execute_with_read_side(&mut port, None);
+
+    assert_eq!(result.terminal_state, LoopState::MergeGated);
+    assert_eq!(
+        result.failure.as_ref().unwrap().code,
+        LoopError::MergeReceiptIncomplete
+    );
+    assert_eq!(result.artifacts.len(), 7);
+    assert!(result.broker_plan.is_some());
+    assert!(!result.merge_gate_authorized());
+}
+
+#[test]
+fn unobserved_merge_receipt_is_incomplete() {
+    let mut port = valid_read_port();
+    let mut receipt = valid_merge_receipt();
+    receipt.observed = false;
+
+    let result = execute_with_read_side(&mut port, Some(&receipt));
+
+    assert_eq!(result.terminal_state, LoopState::MergeGated);
+    assert_eq!(
+        result.failure.as_ref().unwrap().code,
+        LoopError::MergeReceiptIncomplete
+    );
+    assert!(result.broker_plan.is_some());
+    assert_eq!(result.artifacts.len(), 7);
+}
+
+#[test]
+fn merge_receipt_head_mismatch_is_a_violation() {
+    let mut port = valid_read_port();
+    let mut receipt = valid_merge_receipt();
+    receipt.merged_head_sha = "different-head".to_owned();
+
+    let result = execute_with_read_side(&mut port, Some(&receipt));
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.as_ref().unwrap().code,
+        LoopError::MergeReceiptHeadMismatch
+    );
+    assert!(result.broker_plan.is_none());
+    assert_eq!(result.artifacts.len(), 7);
+}
+
+#[test]
+fn merge_receipt_target_branch_mismatch_is_a_violation() {
+    let mut port = valid_read_port();
+    let mut receipt = valid_merge_receipt();
+    receipt.target_branch = "release".to_owned();
+    receipt.observed_target_branch = "release".to_owned();
+    receipt.expected_target_branch = "release".to_owned();
+
+    let result = execute_with_read_side(&mut port, Some(&receipt));
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.as_ref().unwrap().code,
+        LoopError::MergeReceiptTargetBranchMismatch
+    );
+    assert!(result.broker_plan.is_none());
+}
+
+#[test]
+fn contradictory_merge_receipt_branches_are_a_violation() {
+    let mut port = valid_read_port();
+    let mut receipt = valid_merge_receipt();
+    receipt.observed_target_branch = "release".to_owned();
+
+    let result = execute_with_read_side(&mut port, Some(&receipt));
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.as_ref().unwrap().code,
+        LoopError::MergeReceiptInconsistent
+    );
+    assert!(result.broker_plan.is_none());
+}
+
+#[test]
+fn invalid_merge_timestamp_is_rejected() {
+    let mut port = valid_read_port();
+    let mut receipt = valid_merge_receipt();
+    receipt.merged_at = 0;
+
+    let result = execute_with_read_side(&mut port, Some(&receipt));
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.as_ref().unwrap().code,
+        LoopError::MergeReceiptInvalid
+    );
+    assert!(result.broker_plan.is_none());
+}
+
+#[test]
+fn every_session_ops_read_error_fails_closed_without_a_broker_plan() {
+    let errors = [
+        SessionOpsErrorCode::Unauthenticated,
+        SessionOpsErrorCode::PermissionDenied,
+        SessionOpsErrorCode::ResourceExhausted,
+        SessionOpsErrorCode::Timeout,
+        SessionOpsErrorCode::Internal,
+        SessionOpsErrorCode::InvalidArgument,
+        SessionOpsErrorCode::NotFound,
+        SessionOpsErrorCode::Conflict,
+        SessionOpsErrorCode::QuarantinedSession,
+        SessionOpsErrorCode::DependencyUnavailable,
+    ];
+
+    for error in errors {
+        let mut port = valid_read_port();
+        port.failure = Some(error);
+
+        let result = execute_with_read_side(&mut port, Some(&valid_merge_receipt()));
+
+        assert_eq!(result.terminal_state, LoopState::Blocked);
+        assert_eq!(
+            result.failure.as_ref().unwrap().code,
+            LoopError::SessionOpsFailure(error)
+        );
+        assert!(result.broker_plan.is_none());
+        assert_eq!(port.call_count(), 1);
+        assert_eq!(
+            port.calls[0],
+            SessionOpsCall::WorkItemGet("wi-001".to_owned())
+        );
+    }
+}
+
+#[test]
+fn missing_linked_session_fails_closed_before_context_reads() {
+    let mut port = valid_read_port();
+    port.sessions.clear();
+
+    let result = execute_with_read_side(&mut port, Some(&valid_merge_receipt()));
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.as_ref().unwrap().code,
+        LoopError::SessionOpsNoLinkedSession
+    );
+    assert!(result.broker_plan.is_none());
+    assert_eq!(port.call_count(), 2);
+}
+
+#[test]
+fn work_item_identity_mismatch_fails_closed_at_intake() {
+    let mut port = valid_read_port();
+    port.work_item.as_mut().unwrap().work_item_id = "wi-other".to_owned();
+
+    let result = execute_with_read_side(&mut port, Some(&valid_merge_receipt()));
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.as_ref().unwrap().code,
+        LoopError::SessionOpsWorkItemMismatch
+    );
+    assert!(result.broker_plan.is_none());
+    assert_eq!(port.call_count(), 1);
+}
+
+#[test]
+fn work_item_list_is_exposed_as_read_only_discovery() {
+    let mut port = valid_read_port();
+
+    let items = port.work_item_list(Some("active"), Some(10), None).unwrap();
+
+    assert_eq!(items.len(), 1);
+    assert_eq!(port.calls, vec![SessionOpsCall::WorkItemList]);
+}
+
+#[test]
+fn read_side_failure_does_not_invoke_fake_remote_publication() {
+    let mut port = valid_read_port();
+    port.failure = Some(SessionOpsErrorCode::Timeout);
+    let remote = FakeRemote::default();
+
+    let result = run_dry_run_with_read_side(
+        &valid_input(),
+        &authority(),
+        &remote,
+        &mut port,
+        "main",
+        Some(&valid_merge_receipt()),
+    )
+    .unwrap();
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(remote.total_calls(), 0);
 }
