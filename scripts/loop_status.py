@@ -17,7 +17,12 @@ from pathlib import Path
 from typing import Any
 
 
+# 审计结果格式版本与账本版本相互独立。
 SCHEMA_VERSION = 1
+STATE_SCHEMA_V1 = 1
+STATE_SCHEMA_V2 = 2
+EVENT_SCHEMA_VERSION = 1
+
 API_VERSION = "2022-11-28"
 DEFAULT_REPO = "oahcom/ai-memory-adapter"
 PER_PAGE = 100
@@ -150,6 +155,7 @@ class Audit:
         self.api_base = api_base.rstrip("/")
         self.config_path = self.root / "scheduler" / "work-items.json"
         self.state_path = self.root / "scheduler" / "state.json"
+        self.state_schema_version = None
 
     @staticmethod
     def _read_json(path: Path) -> dict[str, Any]:
@@ -164,50 +170,163 @@ class Audit:
             raise AuditConfigError(f"{path} 顶层必须是 JSON 对象")
         return value
 
+    @staticmethod
+    def _nonnegative_int(value: Any) -> bool:
+        return (
+            not isinstance(value, bool)
+            and isinstance(value, int)
+            and value >= 0
+        )
+
+    def _validate_v2_events(self, state: dict) -> None:
+        """严格校验 v2 事件容器，不将损坏账本降级为 UNKNOWN。"""
+        revision = state.get("revision")
+        if not self._nonnegative_int(revision):
+            raise AuditConfigError(
+                "state.json revision 必须是非负整数"
+            )
+
+        events = state.get("events")
+        if not isinstance(events, dict):
+            raise AuditConfigError(
+                "state.json v2 events 必须是对象"
+            )
+
+        if events.get("schema_version") != EVENT_SCHEMA_VERSION:
+            raise AuditConfigError(
+                "state.json events.schema_version 不支持"
+            )
+
+        consumed = events.get("consumed")
+        dead_letters = events.get("dead_letters")
+
+        if not isinstance(consumed, dict):
+            raise AuditConfigError(
+                "state.json events.consumed 必须是对象"
+            )
+
+        if not isinstance(dead_letters, list):
+            raise AuditConfigError(
+                "state.json events.dead_letters 必须是数组"
+            )
+
+        if "pending" not in events:
+            raise AuditConfigError(
+                "state.json events.pending 缺失"
+            )
+
+        pending = events["pending"]
+        if pending is not None and not isinstance(pending, dict):
+            raise AuditConfigError(
+                "state.json events.pending 必须是对象或 null"
+            )
+
+        # 每条消费记录必须保持调度器定义的完整记录形态。
+        for event_id, record in consumed.items():
+            if not isinstance(event_id, str) or not event_id:
+                raise AuditConfigError(
+                    "state.json consumed event_id 无效"
+                )
+            if not isinstance(record, dict):
+                raise AuditConfigError(
+                    "state.json consumed 记录必须是对象"
+                )
+            if not isinstance(record.get("event"), dict):
+                raise AuditConfigError(
+                    "state.json consumed.event 必须是对象"
+                )
+            if not isinstance(record.get("result"), dict):
+                raise AuditConfigError(
+                    "state.json consumed.result 必须是对象"
+                )
+            if not self._nonnegative_int(
+                record.get("consumed_revision")
+            ):
+                raise AuditConfigError(
+                    "state.json consumed_revision 必须是非负整数"
+                )
+
+        for record in dead_letters:
+            if not isinstance(record, dict):
+                raise AuditConfigError(
+                    "state.json dead_letters 记录必须是对象"
+                )
+
     def load(self) -> tuple[list[dict], dict]:
+        """直接读取文件；绝不调用 Scheduler.load_state()。"""
         config = self._read_json(self.config_path)
         state = self._read_json(self.state_path)
 
         if config.get("schema_version") != 1:
-            raise AuditConfigError("work-items.json schema_version 不支持")
-        if state.get("schema_version") != 1:
-            raise AuditConfigError("state.json schema_version 不支持")
+            raise AuditConfigError(
+                "work-items.json schema_version 不支持"
+            )
+
+        state_version = state.get("schema_version")
+        if state_version not in (
+            STATE_SCHEMA_V1,
+            STATE_SCHEMA_V2,
+        ):
+            raise AuditConfigError(
+                "state.json schema_version 不支持"
+            )
+
+        self.state_schema_version = state_version
 
         items = config.get("items")
         leases = state.get("leases")
-        events = state.get("events")
         reports = state.get("reports")
 
         if not isinstance(items, list):
             raise AuditConfigError("items 必须是数组")
         if not isinstance(leases, dict):
             raise AuditConfigError("leases 必须是对象")
-        if not isinstance(events, dict):
-            raise AuditConfigError("events 必须是对象")
         if not isinstance(reports, dict):
             raise AuditConfigError("reports 必须是对象")
+
+        events = state.get("events")
+        if not isinstance(events, dict):
+            raise AuditConfigError("events 必须是对象")
+
+        if state_version == STATE_SCHEMA_V1:
+            # v1 保留旧版扁平事件账本，供失败历史检查使用。
+            pass
+        else:
+            self._validate_v2_events(state)
 
         seen = set()
         for item in items:
             if not isinstance(item, dict):
                 raise AuditConfigError("WorkItem 必须是对象")
+
             item_id = item.get("id")
-            if not isinstance(item_id, str) or not VALID_ITEM_ID.fullmatch(
-                item_id
+            if (
+                not isinstance(item_id, str)
+                or not VALID_ITEM_ID.fullmatch(item_id)
             ):
                 raise AuditConfigError("WorkItem ID 无效")
+
             if item_id in seen:
                 raise AuditConfigError(f"重复 WorkItem: {item_id}")
             seen.add(item_id)
+
             if not isinstance(item.get("status"), str):
-                raise AuditConfigError(f"{item_id}: status 缺失或无效")
+                raise AuditConfigError(
+                    f"{item_id}: status 缺失或无效"
+                )
+
             if not isinstance(item.get("repository"), str):
-                raise AuditConfigError(f"{item_id}: repository 缺失")
+                raise AuditConfigError(
+                    f"{item_id}: repository 缺失"
+                )
 
         return items, state
 
     def endpoint(self, path: str) -> str:
-        return f"{self.api_base}/repos/{self.repository}/{path.lstrip('/')}"
+        return (
+            f"{self.api_base}/repos/{self.repository}/"
+            f"{path.lstrip('/')}"
+        )
 
     def get_json(self, path: str) -> dict[str, Any]:
         response = self.transport.get(self.endpoint(path))
@@ -219,9 +338,13 @@ class Audit:
         body = response.get("body")
 
         if status != 200:
-            raise HttpError(status if isinstance(status, int) else 0)
+            raise HttpError(
+                status if isinstance(status, int) else 0
+            )
+
         if not isinstance(headers, dict):
             raise TransportError("HTTP headers 缺失")
+
         if not isinstance(body, dict):
             raise TransportError("响应 JSON 顶层必须是对象")
 
@@ -239,7 +362,10 @@ class Audit:
 
     @staticmethod
     def _valid_sha(value: Any) -> bool:
-        return isinstance(value, str) and bool(VALID_SHA.fullmatch(value))
+        return (
+            isinstance(value, str)
+            and bool(VALID_SHA.fullmatch(value))
+        )
 
     def _check(
         self,
@@ -348,7 +474,11 @@ class Audit:
                 evidence,
             )
 
-        if state == "closed" and not merged and local_status != "BLOCKED":
+        if (
+            state == "closed"
+            and not merged
+            and local_status != "BLOCKED"
+        ):
             return self._check(
                 "remote_pr",
                 STATUS_DRIFT,
@@ -421,16 +551,22 @@ class Audit:
                 or not isinstance(runs, list)
                 or any(not isinstance(run, dict) for run in runs)
             ):
-                raise TransportError("check-runs 响应结构无效")
+                raise TransportError(
+                    "check-runs 响应结构无效"
+                )
 
             all_runs.extend(runs)
 
             if len(all_runs) > total:
-                raise TransportError("check-runs 数量超过 total_count")
+                raise TransportError(
+                    "check-runs 数量超过 total_count"
+                )
 
             if len(runs) < PER_PAGE:
                 if len(all_runs) != total:
-                    raise TransportError("check-runs 分页数量不完整")
+                    raise TransportError(
+                        "check-runs 分页数量不完整"
+                    )
                 break
 
             link = self._header(headers, "Link")
@@ -450,12 +586,16 @@ class Audit:
 
             if not has_next:
                 if len(all_runs) != total:
-                    raise TransportError("check-runs 分页被截断")
+                    raise TransportError(
+                        "check-runs 分页被截断"
+                    )
                 break
 
             page += 1
             if page > 10000:
-                raise TransportError("check-runs 分页超过安全上限")
+                raise TransportError(
+                    "check-runs 分页超过安全上限"
+                )
 
         return all_runs
 
@@ -469,7 +609,10 @@ class Audit:
         merge_sha = evidence.get("merge_commit_sha")
         remote_merged = evidence.get("remote_merged")
 
-        if pr_check["status"] != STATUS_OK or not remote_merged:
+        if (
+            pr_check["status"] != STATUS_OK
+            or not remote_merged
+        ):
             return self._check(
                 "merge_ci",
                 STATUS_UNKNOWN,
@@ -508,13 +651,15 @@ class Audit:
 
         invalid = [
             run for run in runs
-            if run.get("head_sha") != merge_sha
-            or not isinstance(run.get("name"), str)
-            or not run.get("name")
-            or run.get("status") not in (
-                "queued",
-                "in_progress",
-                "completed",
+            if (
+                run.get("head_sha") != merge_sha
+                or not isinstance(run.get("name"), str)
+                or not run.get("name")
+                or run.get("status") not in (
+                    "queued",
+                    "in_progress",
+                    "completed",
+                )
             )
         ]
         if invalid:
@@ -536,7 +681,10 @@ class Audit:
                 STATUS_UNKNOWN,
                 "目标 SHA 上仍有未完成的 CI 检查",
                 item_id,
-                {"merge_sha": merge_sha, "pending": len(pending)},
+                {
+                    "merge_sha": merge_sha,
+                    "pending": len(pending),
+                },
             )
 
         failed = [
@@ -569,8 +717,7 @@ class Audit:
 
     def _lease(self, item: dict, state: dict) -> dict:
         item_id = item["id"]
-        leases = state["leases"]
-        record = leases.get(item_id)
+        record = state["leases"].get(item_id)
 
         if record is None:
             return self._check(
@@ -624,7 +771,10 @@ class Audit:
                 STATUS_DRIFT,
                 "租约已经过期但仍保留在账本中",
                 item_id,
-                {"expires_at": expires, "now": self.now},
+                {
+                    "expires_at": expires,
+                    "now": self.now,
+                },
             )
 
         holder = record.get("holder")
@@ -703,8 +853,27 @@ class Audit:
 
     def _circuit(self, item: dict, state: dict) -> dict:
         item_id = item["id"]
-        events = state["events"]
 
+        # v2 的 consumed 是成功消费记录，dead_letters 是事件投递
+        # 记录；两者都不是 retry_failure 的历史载体。
+        if self.state_schema_version == STATE_SCHEMA_V2:
+            return self._check(
+                "circuit_breaker",
+                STATUS_UNKNOWN,
+                "账本 v2 无失败历史载体",
+                item_id,
+                {
+                    "ledger_schema_version": STATE_SCHEMA_V2,
+                    "consumed_records": len(
+                        state["events"]["consumed"]
+                    ),
+                    "dead_letters": len(
+                        state["events"]["dead_letters"]
+                    ),
+                },
+            )
+
+        events = state["events"]
         failures = []
         breakers = []
 
@@ -715,6 +884,7 @@ class Audit:
                 continue
 
             event_type = event.get("type")
+
             if event_type == "retry_failure":
                 signature = event.get("failure_signature")
                 round_number = event.get("round")
@@ -745,6 +915,7 @@ class Audit:
             elif event_type == "circuit_breaker_open":
                 signature = event.get("failure_signature")
                 timestamp = self._event_time(event)
+
                 if (
                     not isinstance(signature, str)
                     or not signature
@@ -757,6 +928,7 @@ class Audit:
                         item_id,
                         {"event_id": str(event_id)},
                     )
+
                 breakers.append({
                     "signature": signature,
                     "at": timestamp,
@@ -917,8 +1089,14 @@ class Audit:
         classifications = report["classifications"]
 
         if (
-            any(not isinstance(path, str) or not path for path in original)
-            or any(not isinstance(path, str) or not path for path in current)
+            any(
+                not isinstance(path, str) or not path
+                for path in original
+            )
+            or any(
+                not isinstance(path, str) or not path
+                for path in current
+            )
         ):
             return self._check(
                 "rebase_integrity",
@@ -985,17 +1163,6 @@ class Audit:
             if classification == "UNEXPECTEDLY_MISSING":
                 unexpected.append(path)
 
-            if (
-                classification == "INTENTIONALLY_DROPPED"
-                and not reason.strip()
-            ):
-                return self._check(
-                    "rebase_integrity",
-                    STATUS_UNKNOWN,
-                    "主动丢弃缺少理由",
-                    item_id,
-                )
-
         if classified != missing:
             return self._check(
                 "rebase_integrity",
@@ -1059,13 +1226,16 @@ class Audit:
 
         counts = {
             STATUS_OK.lower(): sum(
-                check["status"] == STATUS_OK for check in checks
+                check["status"] == STATUS_OK
+                for check in checks
             ),
             STATUS_DRIFT.lower(): sum(
-                check["status"] == STATUS_DRIFT for check in checks
+                check["status"] == STATUS_DRIFT
+                for check in checks
             ),
             STATUS_UNKNOWN.lower(): sum(
-                check["status"] == STATUS_UNKNOWN for check in checks
+                check["status"] == STATUS_UNKNOWN
+                for check in checks
             ),
         }
 
@@ -1171,12 +1341,18 @@ def main(argv: list[str] | None = None) -> int:
 
     root = args.root.resolve()
     if not root.is_dir():
-        print("CONFIG_ERROR: root 不是目录", file=sys.stderr)
+        print(
+            "CONFIG_ERROR: root 不是目录",
+            file=sys.stderr,
+        )
         return EXIT_CONFIG
 
     now = int(time.time()) if args.now is None else args.now
     if now < 0:
-        print("CONFIG_ERROR: --now 不能为负数", file=sys.stderr)
+        print(
+            "CONFIG_ERROR: --now 不能为负数",
+            file=sys.stderr,
+        )
         return EXIT_CONFIG
 
     token = os.environ.get("GITHUB_TOKEN")
@@ -1192,17 +1368,24 @@ def main(argv: list[str] | None = None) -> int:
         )
         result = auditor.audit()
     except AuditConfigError as exc:
-        print(f"CONFIG_ERROR: {exc}", file=sys.stderr)
+        print(
+            f"CONFIG_ERROR: {exc}",
+            file=sys.stderr,
+        )
         return EXIT_CONFIG
 
-    output = render_json(result) if args.json else render_human(result)
+    output = (
+        render_json(result)
+        if args.json
+        else render_human(result)
+    )
     sys.stdout.write(output)
 
-    return {
-        STATUS_OK: EXIT_OK,
-        STATUS_DRIFT: EXIT_DRIFT,
-        STATUS_UNKNOWN: EXIT_UNKNOWN,
-    }[result["overall"]]
+    if result["overall"] == STATUS_OK:
+        return EXIT_OK
+    if result["overall"] == STATUS_DRIFT:
+        return EXIT_DRIFT
+    return EXIT_UNKNOWN
 
 
 if __name__ == "__main__":

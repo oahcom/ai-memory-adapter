@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from urllib.parse import urlparse
 
 from loop_status import (
     Audit,
+    AuditConfigError,
     EXIT_DRIFT,
     EXIT_OK,
     EXIT_UNKNOWN,
@@ -27,17 +29,7 @@ NOW = 1_800_000_000
 
 
 class FixtureTransport:
-    """内存 HTTP 响应适配器，不访问网络。
-
-    普通 dict 仍表示 HTTP 200 响应体。
-    需要表达非 200 时，使用以下完整响应结构：
-
-    {
-        "status": 404,
-        "headers": {},
-        "body": {"message": "Not Found"},
-    }
-    """
+    """内存 HTTP 响应适配器，不访问网络。"""
 
     def __init__(self, responses=None):
         self.responses = responses or {}
@@ -51,7 +43,9 @@ class FixtureTransport:
         self.calls.append(key)
 
         if key not in self.responses:
-            raise AssertionError(f"未配置 Fixture 响应: {key}")
+            raise AssertionError(
+                f"未配置 Fixture 响应: {key}"
+            )
 
         value = self.responses[key]
 
@@ -123,7 +117,8 @@ class LoopStatusTests(unittest.TestCase):
         }
 
         self.commit_path = (
-            f"/repos/oahcom/ai-memory-adapter/commits/{SHA_MERGE}"
+            f"/repos/oahcom/ai-memory-adapter/commits/"
+            f"{SHA_MERGE}"
         )
 
         self.check_runs_path = (
@@ -175,6 +170,21 @@ class LoopStatusTests(unittest.TestCase):
             check for check in result["checks"]
             if check["id"] == check_id
         )
+
+    @staticmethod
+    def make_v2_state():
+        return {
+            "schema_version": 2,
+            "revision": 0,
+            "leases": {},
+            "events": {
+                "schema_version": 1,
+                "consumed": {},
+                "dead_letters": [],
+                "pending": None,
+            },
+            "reports": {},
+        }
 
     def test_remote_merged_but_local_active_is_drift(self):
         item = dict(self.item, status="ACTIVE")
@@ -499,7 +509,10 @@ class LoopStatusTests(unittest.TestCase):
         self.assertIn("MA LOOP STATUS:", human)
 
         for check in result["checks"]:
-            self.assertIn(f"[{check['status']}]", human)
+            self.assertIn(
+                f"[{check['status']}]",
+                human,
+            )
 
     def test_check_runs_pagination_truncation_is_unknown(self):
         responses = dict(self.responses)
@@ -533,6 +546,120 @@ class LoopStatusTests(unittest.TestCase):
         self.assertEqual(EXIT_OK, 0)
         self.assertEqual(EXIT_DRIFT, 1)
         self.assertEqual(EXIT_UNKNOWN, 2)
+
+    # 以下四个测试覆盖 schema 2 的兼容与边界。
+
+    def test_v2_empty_ledger_is_unknown_not_config_error(self):
+        state = self.make_v2_state()
+
+        result = self.auditor(state=state).audit()
+        check = self.by_id(result, "circuit_breaker")
+
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertIn(
+            "账本 v2 无失败历史载体",
+            check["reason"],
+        )
+        self.assertEqual(result["overall"], STATUS_UNKNOWN)
+
+    def test_v2_consumed_work_item_merged_is_readable(self):
+        state = self.make_v2_state()
+
+        event_id = "evt-" + hashlib.sha256(
+            (
+                self.item["id"] + ":WORK_ITEM_MERGED"
+            ).encode("utf-8")
+        ).hexdigest()
+
+        event = {
+            "schema_version": 1,
+            "event_id": event_id,
+            "event_type": "WORK_ITEM_MERGED",
+            "occurred_at": "2026-11-30T10:00:00+00:00",
+            "work_item_id": self.item["id"],
+            "payload": {
+                "merge_sha": SHA_MERGE,
+            },
+        }
+
+        state["revision"] = 1
+        state["events"]["consumed"][event_id] = {
+            "event": event,
+            "result": {
+                "status": "APPLIED",
+                "event_id": event_id,
+                "work_item_id": self.item["id"],
+                "merge_sha": SHA_MERGE,
+                "revision": 1,
+            },
+            "consumed_revision": 1,
+        }
+
+        result = self.auditor(state=state).audit()
+        check = self.by_id(result, "circuit_breaker")
+
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertIn(
+            "账本 v2 无失败历史载体",
+            check["reason"],
+        )
+        self.assertEqual(
+            check["evidence"]["consumed_records"],
+            1,
+        )
+
+    def test_v2_corrupt_structure_is_config_error(self):
+        corruptions = []
+
+        state = self.make_v2_state()
+        state["revision"] = True
+        corruptions.append(state)
+
+        state = self.make_v2_state()
+        state["events"]["schema_version"] = 2
+        corruptions.append(state)
+
+        state = self.make_v2_state()
+        state["events"]["consumed"] = []
+        corruptions.append(state)
+
+        state = self.make_v2_state()
+        state["events"]["dead_letters"] = {}
+        corruptions.append(state)
+
+        state = self.make_v2_state()
+        state["events"]["pending"] = []
+        corruptions.append(state)
+
+        for damaged in corruptions:
+            with self.subTest(state=damaged):
+                auditor = self.auditor(state=damaged)
+                with self.assertRaises(AuditConfigError):
+                    auditor.load()
+
+    def test_v2_circuit_breaker_is_always_unknown(self):
+        state = self.make_v2_state()
+
+        state["events"]["dead_letters"] = [
+            {
+                "received_at": "2026-11-30T10:00:00+00:00",
+                "work_item_id": self.item["id"],
+                "event_id": "evt-invalid",
+                "reason": "fixture rejection",
+                "event": {
+                    "event_type": "WORK_ITEM_MERGED",
+                },
+            },
+        ]
+
+        result = self.auditor(state=state).audit()
+        check = self.by_id(result, "circuit_breaker")
+
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertIn(
+            "账本 v2 无失败历史载体",
+            check["reason"],
+        )
 
 
 if __name__ == "__main__":
