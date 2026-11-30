@@ -1581,14 +1581,16 @@ The capability-to-wire-operation mapping and current implementation status are:
 
 | 标识符 | 承载 wire operation | 实现状态 |
 |---|---|---|
-| `store_typed_record` | `store` | 存储层已实现但不符合 v0.2.1 回执身份（`store_engineering_memory`）；现有回执身份尚未满足本节 §9.4。 |
-| `get_typed_record` | `retrieve` | 已实现（存储层方法 `get_engineering_memory`）；未通过 wire 暴露。 |
-| `list_typed_records` | `retrieve` | 已实现（存储层方法 `list_engineering_memories`）；未通过 wire 暴露。 |
-| `get_store_receipt` | `retrieve` | 存储层已实现但不符合 v0.2.1 回执身份（`get_engineering_memory_receipt`）；未通过 wire 暴露。 |
-| `compile_context` | `retrieve` | 未实现。 |
-| `validate_anchor` | `retrieve` | 未实现。 |
-| `get_work_item_state` | `retrieve` | 未实现。 |
-| `record_supersession` | `store` | 未实现。 |
+| `store_typed_record` | `store` | 已实现；同一事务写入 `engineering_memories` 与 `store_receipts`，由 MA 生成 UUIDv4 `memory_id`，拒绝调用方提供的 `memory_id`；同身份重放返回原记录与原回执，身份冲突返回 `IDEMPOTENCY_CONFLICT`。 |
+| `get_typed_record` | `retrieve` | 已实现；按 `work_item_id` 查询，返回 `receipt: None`。已通过请求体中的 `capability` 字段分派并由 wire 暴露。 |
+| `list_typed_records` | `retrieve` | 已实现；按 `work_item_id` 查询，返回 `receipt: None`。已通过请求体中的 `capability` 字段分派并由 wire 暴露。 |
+| `get_store_receipt` | `retrieve` | 已实现；按 `request_id`、`request_digest`、`scope_key` 三元组全量校验回执身份。已通过请求体中的 `capability` 字段分派并由 wire 暴露。 |
+| `compile_context` | `retrieve` | 未实现；`src/` 中无实现、无 wire 分派分支。 |
+| `validate_anchor` | `retrieve` | 未实现；`src/` 中无实现、无 wire 分派分支。 |
+| `get_work_item_state` | `retrieve` | 未实现；`src/` 中无实现、无 wire 分派分支。 |
+| `record_supersession` | `store` | 未实现；`src/` 中无实现、无 wire 分派分支。 |
+
+状态列为源码检视结果，非运行时验证。wire operation 仍仅为 `store` / `retrieve`，具体能力由请求体中的 `capability` 字段分派。
 
 The implementation status above describes the measured implementation state, not a relaxation of the normative requirements in this contract.
 
@@ -1631,48 +1633,61 @@ The following idempotency rules are mandatory:
 
 7. **Digest and scope validation:** MA MUST calculate or validate `request_digest` and `scope_key` according to their v0.2.1 definitions before accepting a write. A request MUST NOT bypass conflict detection by changing scope or request content while reusing an existing `request_id`.
 
-### 9.5 Known implementation deviations
+### 9.5 Implementation Deviations — Source Inspection
 
-The following deviations are confirmed by implementation inspection and MUST be resolved before the corresponding v0.2.1 capabilities can be considered fully implemented.
+#### V2-OPS-23 — MA receipt production boundary
 
-**V2-OPS-23 — Receipt identity mismatch**
+- status: partially implemented
+- evidence: source_inspection
+- runtime_verified: false
 
-The current storage implementation uses `work_item_id` plus `content_hash` as the receipt lookup identity. In particular, the existing receipt query uses:
+The typed storage path `store_typed_record` creates an MA receipt as part of the typed-record storage operation. The legacy `store_engineering_memory` path still writes to `engineering_memories`, but does not create an MA receipt; its returned `StoredEngineeringMemory.receipt` is always `None`. Legacy writes therefore MUST NOT be treated as satisfying the §9.4 MA receipt requirement.
 
-`WHERE work_item_id = ? AND content_hash = ?`
+#### V2-OPS-24 — Typed-memory wire exposure
 
-This does not satisfy the v0.2.1 write identity.
+- status: partially implemented
+- evidence: source_inspection
+- runtime_verified: false
 
-The implementation MUST replace this receipt identity with the `request_id` + `request_digest` + `scope_key` identity defined in §9.4. The `store_receipts` schema, persistence path, lookup path and conflict-detection path MUST consistently enforce the same three-field identity.
+The `memory-stdio` request path exposes wire dispatch branches for the following four typed-memory capabilities:
 
-The existing content-based receipt lookup MUST NOT remain an alternative idempotency mechanism.
+1. `store_typed_record`
+2. `get_typed_record`
+3. `list_typed_records`
+4. `get_store_receipt`
 
-**V2-OPS-24 — Typed-memory wire exposure incomplete**
+The following four typed-memory capabilities do not currently have wire dispatch branches:
 
-The memory-stdio operation allowlist currently permits only `store` and `retrieve`. This is consistent with §9.1 and MUST remain unchanged.
+1. `compile_context`
+2. `validate_anchor`
+3. `get_work_item_state`
+4. `record_supersession`
 
-However, none of the eight frozen typed-memory capability identifiers is currently exposed through the wire request path. The existing storage-layer methods for storing, retrieving and listing engineering-memory records and retrieving their receipts do not constitute wire-level exposure.
+#### V2-OPS-25 — Complete three-part identity for receipt lookup
 
-The implementation MUST expose the eight capabilities through the existing `store` and `retrieve` operations according to §9.3, without introducing additional wire operations.
+- status: implemented
+- evidence: source_inspection
+- runtime_verified: false
 
-**V2-OPS-25 — Missing typed-memory capabilities**
+`get_store_receipt(request_id, request_digest, scope_key)` MUST validate the complete receipt identity tuple: `request_id`, `request_digest`, and `scope_key`. A receipt may be returned only when all three supplied values match the stored receipt. Missing identity fields MUST produce `INVALID_REQUEST`; a mismatched `request_digest` or `scope_key` MUST produce a conflict error and MUST NOT return the receipt.
 
-The following capabilities have no corresponding implementation in `src/`:
+The `store_receipts` table enforces global uniqueness of `request_id`; the composite `UNIQUE(scope_key, request_id)` constraint has been removed.
 
-- `compile_context`
-- `validate_anchor`
-- `get_work_item_state`
-- `record_supersession`
+The test `get_store_receipt_requires_complete_identity_and_is_read_only` covers missing identity fields, an incorrect digest, an incorrect scope, and read-only behavior after a successful lookup.
 
-These capabilities MUST be implemented according to their responsibilities in §9.3 and MUST be exposed through their designated existing wire operations.
+Legacy receipt lookup functions (`get_receipt`, `get_receipt_in_tx`, `get_engineering_memory_receipt`, and `decode_receipt`) have been deleted. Legacy rows do not participate in receipt lookup.
 
-**V2-OPS-26 — Receipt persistence alignment**
+#### V2-OPS-26 — Legacy receipt archival boundary
 
-A successful v0.2 typed Store request MUST persist exactly one typed-memory record in `typed_memories` and exactly one corresponding receipt in `store_receipts`, in the same SQLite transaction.
+- status: implemented with archival boundary
+- evidence: source_inspection
+- runtime_verified: false
 
-The current implementation's engineering-memory receipt mechanism does not establish compliance with this requirement merely because a typed-memory record and a receipt can both be persisted. Compliance requires the complete v0.2.1 write identity, replay behavior, conflict rejection and original `memory_id` preservation specified in §9.4.
+The former `engineering_memory_receipts` table has been renamed to `engineering_memory_receipts_legacy`, and `engineering_memory_receipts_legacy_meta` records the archival audit metadata, including the archived row count.
 
-**Deprecated terminology:** `payload_digest`, `idempotency_key`, `memory_idempotency` and `engineering_memory_receipts` are deprecated and superseded by the v0.2.1 terminology and identity defined in this section; they MUST NOT be treated as parallel contract concepts.
+The migration self-check covers four states: a fresh database, the first migration, reopening an already migrated database, and invalid table/metadata combinations. The legacy archive is retained for migration audit only and is not used as a source for V2 receipt lookup.
+
+Legacy rows without their original request body and repository scope MUST NOT be assigned synthesized V2 receipt identities, request digests, or scope keys. The archive preserves legacy data for audit; it does not establish V2 receipt identity or prove that a legacy write produced a valid MA receipt.
 
 ## 10. Error codes
 
