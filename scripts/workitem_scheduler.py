@@ -135,10 +135,20 @@ def normalize_path(value: str) -> str:
 def paths_overlap(left: str, right: str) -> bool:
     a = normalize_path(left)
     b = normalize_path(right)
+    # Compare canonical filesystem identities while preserving the original
+    # normalized paths in leases and diagnostic messages.
+    #
+    # NFC handles canonically equivalent Unicode spellings. casefold()
+    # prevents case-sensitive CI from approving collisions that can occur
+    # on case-insensitive development filesystems.
+    import unicodedata
+
+    a_key = unicodedata.normalize("NFC", a).casefold()
+    b_key = unicodedata.normalize("NFC", b).casefold()
     return (
-        a == b
-        or a.startswith(b + "/")
-        or b.startswith(a + "/")
+        a_key == b_key
+        or a_key.startswith(b_key + "/")
+        or b_key.startswith(a_key + "/")
     )
 
 
