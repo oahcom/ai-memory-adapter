@@ -76,9 +76,7 @@ pub struct TypedProvenance {
 impl TypedProvenance {
     pub fn validate(&self) -> AdapterResult<()> {
         if self.source_id.trim().is_empty() {
-            return Err(validation_error(
-                "provenance.source_id must not be empty",
-            ));
+            return Err(validation_error("provenance.source_id must not be empty"));
         }
         Ok(())
     }
@@ -181,9 +179,7 @@ impl TypedMemoryRecord {
         }
 
         if !self.structured_data.is_object() {
-            return Err(validation_error(
-                "structured_data must be a JSON object",
-            ));
+            return Err(validation_error("structured_data must be a JSON object"));
         }
 
         if structured_data_contains_anchor_authority(&self.structured_data) {
@@ -390,9 +386,10 @@ impl Finding {
                 }
             }
             FindingStatus::Closed => {
-                let closing_head_sha = self.closing_head_sha.as_deref().ok_or_else(|| {
-                    validation_error("closed finding requires closing_head_sha")
-                })?;
+                let closing_head_sha = self
+                    .closing_head_sha
+                    .as_deref()
+                    .ok_or_else(|| validation_error("closed finding requires closing_head_sha"))?;
 
                 validate_git_sha(closing_head_sha, "closing_head_sha")?;
 
@@ -407,9 +404,7 @@ impl Finding {
                 }
 
                 if self.closed_at.is_none() {
-                    return Err(validation_error(
-                        "closed finding requires closed_at",
-                    ));
+                    return Err(validation_error("closed finding requires closed_at"));
                 }
             }
         }
@@ -511,9 +506,7 @@ impl CompileContextResult {
         validate_work_item_id(&self.work_item_id)?;
 
         if self.entries.len() > requested_budget.max_entries {
-            return Err(validation_error(
-                "compiled context exceeds max_entries",
-            ));
+            return Err(validation_error("compiled context exceeds max_entries"));
         }
 
         if self.budget.max_output_bytes != requested_budget.max_output_bytes
@@ -546,9 +539,7 @@ impl CompileContextResult {
         }
 
         if self.truncated != (self.budget.entries_omitted > 0) {
-            return Err(validation_error(
-                "truncated must match entries_omitted",
-            ));
+            return Err(validation_error("truncated must match entries_omitted"));
         }
 
         if !self.truncated && self.truncation_reason != TruncationReason::None {
@@ -564,9 +555,7 @@ impl CompileContextResult {
         }
 
         for entry in &self.entries {
-            if self.role == CompileRole::Reviewer
-                && !entry.record_type.is_reviewer_visible()
-            {
+            if self.role == CompileRole::Reviewer && !entry.record_type.is_reviewer_visible() {
                 return Err(validation_error(
                     "REVIEWER_SCOPE_VIOLATION: prohibited record in reviewer result",
                 ));
@@ -594,9 +583,7 @@ impl CompileContextResult {
 /// Validate the canonical v0.1 WorkItem identifier form.
 pub fn validate_work_item_id(value: &str) -> AdapterResult<()> {
     let Some(uuid_text) = value.strip_prefix("wi_") else {
-        return Err(validation_error(
-            "work_item_id must use wi_<UUIDv4> format",
-        ));
+        return Err(validation_error("work_item_id must use wi_<UUIDv4> format"));
     };
 
     if uuid_text.len() != 36 {
@@ -620,9 +607,9 @@ pub fn validate_work_item_id(value: &str) -> AdapterResult<()> {
 /// Validate a lowercase 40- or 64-character Git object SHA.
 pub fn validate_git_sha(value: &str, field: &str) -> AdapterResult<()> {
     if !matches!(value.len(), 40 | 64)
-        || value.bytes().any(|byte| {
-            !byte.is_ascii_digit() && !(b'a'..=b'f').contains(&byte)
-        })
+        || value
+            .bytes()
+            .any(|byte| !byte.is_ascii_digit() && !(b'a'..=b'f').contains(&byte))
     {
         return Err(validation_error(format!(
             "{field} must be a lowercase 40- or 64-character hexadecimal SHA"
@@ -651,13 +638,7 @@ fn structured_data_contains_anchor_authority(value: &Value) -> bool {
         return true;
     };
 
-    const RESERVED_KEYS: [&str; 5] = [
-        "repo",
-        "pr",
-        "base_sha",
-        "head_sha",
-        "ci_state",
-    ];
+    const RESERVED_KEYS: [&str; 5] = ["repo", "pr", "base_sha", "head_sha", "ci_state"];
 
     RESERVED_KEYS.iter().any(|key| object.contains_key(*key))
 }
@@ -720,9 +701,7 @@ mod tests {
     fn work_item_id_requires_canonical_uuid_v4() {
         assert!(validate_work_item_id(&valid_work_item_id()).is_ok());
         assert!(validate_work_item_id("wi_not-a-uuid").is_err());
-        assert!(
-            validate_work_item_id("wi_550E8400-E29B-41D4-A716-446655440000").is_err()
-        );
+        assert!(validate_work_item_id("wi_550E8400-E29B-41D4-A716-446655440000").is_err());
     }
 
     #[test]
@@ -774,18 +753,12 @@ mod tests {
     #[test]
     fn reviewer_allowlist_excludes_implementer_narrative() {
         let frozen_spec = valid_record(RecordType::FrozenSpec);
-        assert!(
-            frozen_spec
-                .validate_for_role(CompileRole::Reviewer)
-                .is_ok()
-        );
+        assert!(frozen_spec.validate_for_role(CompileRole::Reviewer).is_ok());
 
         let implementation_note = valid_record(RecordType::ImplementationNote);
-        assert!(
-            implementation_note
-                .validate_for_role(CompileRole::Reviewer)
-                .is_err()
-        );
+        assert!(implementation_note
+            .validate_for_role(CompileRole::Reviewer)
+            .is_err());
     }
 
     #[test]
@@ -802,46 +775,33 @@ mod tests {
 
     #[test]
     fn context_budget_enforces_absolute_limits() {
-        assert!(
-            ContextBudget {
-                max_output_bytes: 8192,
-                max_entries: 50,
-            }
-            .validate()
-            .is_ok()
-        );
+        assert!(ContextBudget {
+            max_output_bytes: 8192,
+            max_entries: 50,
+        }
+        .validate()
+        .is_ok());
 
-        assert!(
-            ContextBudget {
-                max_output_bytes: 8193,
-                max_entries: 50,
-            }
-            .validate()
-            .is_err()
-        );
+        assert!(ContextBudget {
+            max_output_bytes: 8193,
+            max_entries: 50,
+        }
+        .validate()
+        .is_err());
 
-        assert!(
-            ContextBudget {
-                max_output_bytes: 8192,
-                max_entries: 51,
-            }
-            .validate()
-            .is_err()
-        );
+        assert!(ContextBudget {
+            max_output_bytes: 8192,
+            max_entries: 51,
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
     fn context_priority_is_deterministic() {
-        assert!(
-            ContextPriority::Charter < ContextPriority::FrozenSpec
-        );
-        assert!(
-            ContextPriority::FrozenSpec < ContextPriority::DeterministicCheck
-        );
-        assert!(
-            ContextPriority::DeterministicCheck
-                < ContextPriority::ImplementationNote
-        );
+        assert!(ContextPriority::Charter < ContextPriority::FrozenSpec);
+        assert!(ContextPriority::FrozenSpec < ContextPriority::DeterministicCheck);
+        assert!(ContextPriority::DeterministicCheck < ContextPriority::ImplementationNote);
     }
 
     #[test]
@@ -869,9 +829,7 @@ mod tests {
         let valid = FindingCloseAction {
             finding_id: Uuid::new_v4(),
             closing_head_sha: valid_sha(),
-            close_evidence_refs: vec![
-                "repo://checks/test-report.json".to_owned(),
-            ],
+            close_evidence_refs: vec!["repo://checks/test-report.json".to_owned()],
             closed_at: Utc::now(),
         };
 
@@ -892,9 +850,7 @@ mod tests {
         let invalid = FindingCloseAction {
             finding_id: Uuid::new_v4(),
             closing_head_sha: "not-a-sha".to_owned(),
-            close_evidence_refs: vec![
-                "repo://checks/test-report.json".to_owned(),
-            ],
+            close_evidence_refs: vec!["repo://checks/test-report.json".to_owned()],
             closed_at: Utc::now(),
         };
 

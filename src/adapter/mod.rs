@@ -1,5 +1,6 @@
 //! Memory adapter contracts and models.
 
+pub mod attempt_memory;
 pub mod error;
 pub mod models;
 pub mod typed;
