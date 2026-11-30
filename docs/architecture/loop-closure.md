@@ -1,7 +1,7 @@
 # Loop Closure FSM and Dry-Run Contract
 
-**Version:** 0.1  
-**Status:** Implemented skeleton; production integration pending  
+**Version:** 0.2
+**Status:** Read-side adapter and merge-receipt observation implemented; production integration pending
 **Publication authority:** Sandbox Broker  
 **Autonomous publication:** DISABLED
 
@@ -19,7 +19,7 @@
 | INDEPENDENT_REVIEW | Independent SHA-bound approval accepted | No automatic mapping |
 | BOUNDED_FIX | Bounded-fix evidence accepted | No automatic mapping |
 | MERGE_GATED | Broker approved an inert Merge plan | Broker request uses Eligible |
-| MERGED | External merge has been independently observed | Not implemented |
+| MERGED | A consistent, explicitly injected external merge receipt has been observed | Receipt-gated transition |
 | BLOCKED | Fail-closed terminal state | No automatic mapping |
 
 `ProcessingState::Eligible` is used only as the broker's eligibility
@@ -35,7 +35,9 @@ input. It does not imply that the loop has reached MERGE_GATED.
 | CI_VERIFYING | INDEPENDENT_REVIEW | CI evidence accepted | CI passed | CiVerificationRecorded | BLOCKED |
 | INDEPENDENT_REVIEW | BOUNDED_FIX | Review accepted | Independent reviewer; exact reviewed HEAD; approval | IndependentReviewRecorded | BLOCKED |
 | BOUNDED_FIX | MERGE_GATED | Broker plan approved | Bounded-fix evidence; unchanged HEAD; valid fencing plan | BoundedFixRecorded; BrokerPlanApproved | BLOCKED |
-| MERGE_GATED | MERGED | External merge observed | Future authoritative merge receipt | Not implemented | Not implemented |
+| MERGE_GATED | MERGED | Consistent merge receipt observed | Receipt observed; valid merge SHA and time; target-branch observations agree; merged head equals authoritative HEAD | MergeReceiptObserved | BLOCKED |
+| MERGE_GATED | MERGE_GATED | Merge receipt absent or not observed | No affirmative external observation | No new artifact; MergeReceiptIncomplete | INCOMPLETE |
+| MERGE_GATED | BLOCKED | Receipt contradicts expected authority | Target branch, receipt consistency, merged head or required fields invalid | No merge-success artifact | VIOLATION |
 | Any active state | BLOCKED | Validation failure or HEAD drift | Any failed precondition | No success artifact for failed step | Terminal |
 
 The executor returns `LoopState::Blocked` with a stable `LoopError`
@@ -124,6 +126,7 @@ Every `LoopArtifact` contains:
 | 4 | IndependentReviewRecorded | INDEPENDENT_REVIEW |
 | 5 | BoundedFixRecorded | BOUNDED_FIX |
 | 6 | BrokerPlanApproved | MERGE_GATED |
+| 7 | MergeReceiptObserved | MERGED |
 
 Failed steps do not produce their success artifact.
 
@@ -159,6 +162,49 @@ A reviewer identity or session collision fails closed.
 This implementation validates declared identifiers. It does not
 authenticate external principals or prove that two sessions belong
 to distinct humans.
+
+## 6.1 Merge receipt contract
+
+`MergeReceipt` is immutable input supplied by the caller. It is not
+retrieved by the executor and does not cause a GitHub or network call.
+
+| Field | Purpose |
+|---|---|
+| observed | Explicit affirmative observation flag |
+| merge_commit_sha | External merge commit SHA |
+| merged_at | Injected merge timestamp |
+| target_branch | Target branch reported by the receipt |
+| observed_target_branch | Independently read-back target branch |
+| expected_target_branch | Expected branch recorded with the receipt |
+| merged_head_sha | Head SHA reported as merged |
+
+The caller separately supplies `expected_target_branch`. All three
+branch values must agree with that independent expectation.
+
+Validation order:
+
+1. Missing receipt or `observed = false` produces INCOMPLETE.
+2. Receipt expected branch differing from caller expectation produces
+   `MergeReceiptTargetBranchMismatch`.
+3. Contradictory target-branch observations produce
+   `MergeReceiptInconsistent`.
+4. Target branch differing from caller expectation produces
+   `MergeReceiptTargetBranchMismatch`.
+5. Merged head differing from authoritative HEAD produces
+   `MergeReceiptHeadMismatch`.
+6. Empty required fields or a non-positive merge timestamp produce
+   `MergeReceiptInvalid`.
+
+INCOMPLETE remains at MERGE_GATED with a stable failure code and does
+not create a success artifact. VIOLATION terminates BLOCKED and clears
+the broker plan from the returned result.
+
+An accepted receipt appends sequence 7 `MergeReceiptObserved`.
+`LoopRun.head_sha` retains its original implementation-HEAD meaning.
+The merge commit SHA is recorded in the receipt artifact payload.
+
+No wall-clock API, random generator, process execution or network
+operation is used to construct or validate a receipt.
 
 ## 7. Broker authorization contract
 
@@ -207,30 +253,19 @@ Broker port failures map to `BrokerPortFailure`.
 The mapping preserves the original broker error code. Adding a new
 broker error requires updating the exhaustive mapping tests.
 
-## 8. MCP integration points
+## 8. session_ops read-side integration
 
-The following table describes future wiring, not implemented
-network integration.
+The FSM exposes a deliberately restricted `SessionOpsReadPort`.
+It contains exactly four read operations:
 
 | FSM step | MCP tool | Intended operation | Status |
 |---|---|---|---|
-| INTAKE | work_item.get | Read work-item authority | Future wiring |
-| INTAKE | work_item.list | Discover eligible work items | Future wiring |
-| INTAKE | session.list | Read linked session evidence | Future wiring |
-| SPEC_FROZEN | session.context | Retrieve relevant session context | Future wiring |
-| SPEC_FROZEN | session.link | Associate execution session | Future wiring |
-| IMPLEMENTING | session.context | Retrieve approved execution context | Future wiring |
-| IMPLEMENTING | session.link | Associate implementation attempt | Future wiring |
-| CI_VERIFYING | session.context | Retrieve verification context | Future wiring |
-| INDEPENDENT_REVIEW | session.link | Associate independent reviewer session | Future wiring |
-| INDEPENDENT_REVIEW | session.list | Inspect session associations | Future wiring |
-| BOUNDED_FIX | session.context | Retrieve bounded-fix context | Future wiring |
-| MERGE_GATED | work_item.get | Re-read work-item authority | Future wiring |
-| MERGE_GATED | work_item.update | Record authorized lifecycle change | Future wiring |
-| Any active state | work_item.grant | Grant scoped access | Future wiring |
-| Any active state | work_item.revoke | Revoke scoped access | Future wiring |
-| Session lifecycle | session.unlink | Remove an obsolete session association | Future wiring |
-| New work item | work_item.create | Create work-item record | Future wiring |
+| INTAKE | work_item.get | Read and bind the requested work item | Implemented |
+| INTAKE | session.list | Read existing linked sessions | Implemented |
+| SPEC_FROZEN | session.context | Read specification context | Implemented |
+| IMPLEMENTING | session.context | Read implementation context | Implemented |
+| MERGE_GATED | work_item.get | Re-read and compare work-item authority | Implemented |
+| Discovery | work_item.list | Read-only work-item discovery | Port exposed; not called by this FSM |
 
 The MCP contract contains exactly ten tools:
 
@@ -247,7 +282,32 @@ The MCP contract contains exactly ten tools:
 
 No `chatgpt.job.*` or `chatgpt.session.*` API is assumed.
 
-No MCP call is made by this implementation.
+The following six operations are explicitly excluded from
+`SessionOpsReadPort`:
+
+| Tool | Reason |
+|---|---|
+| work_item.create | Creates a resource |
+| work_item.update | Mutates work-item state |
+| work_item.grant | Mutates authorization |
+| work_item.revoke | Mutates authorization |
+| session.link | Creates an association |
+| session.unlink | Removes an association |
+
+These operations are not merely disabled by a runtime flag. They have
+no method in the port trait and cannot be called through this interface.
+
+The in-memory adapter records the exact read-call order. It does not
+implement write operations. A future production adapter must preserve
+the same four-method boundary and map the actual session_ops error
+envelope into the stable `SessionOpsErrorCode` vocabulary.
+
+Read failures are fail-closed. The FSM never substitutes an empty
+successful result for NOT_FOUND, PERMISSION_DENIED,
+DEPENDENCY_UNAVAILABLE, TIMEOUT or QUARANTINED_SESSION.
+
+The current implementation uses an in-memory read adapter for tests.
+No MCP network call is made by this implementation.
 
 ## 9. Dry-run contract
 
@@ -256,6 +316,7 @@ Dry-run execution stops at the publication boundary.
 | Boundary | Dry-run implementation | Production implementation |
 |---|---|---|
 | Work-item authority | MemoryWorkItemPort | Future authoritative port |
+| session_ops reads | MemorySessionOpsReadPort | Future read-only adapter |
 | Fencing | Existing Broker evaluator | Existing Broker evaluator |
 | Plan recording | MemoryGitHubPort | Future durable plan record |
 | Push | No operation | Not implemented |
@@ -303,7 +364,8 @@ mechanism.
 |---|---|
 | Real GitHub event ingestion | Not implemented |
 | Real GitHub state retrieval | Not implemented |
-| MCP integration | Not implemented |
+| Production MCP integration | Not implemented |
+| External merge retrieval | Not implemented; receipt is injected |
 | LLM invocation | Not implemented |
 | Code generation | Not implemented |
 | Actual CI execution | Not implemented |
@@ -314,7 +376,7 @@ mechanism.
 | Real push | Not implemented |
 | Real PR creation/update | Not implemented |
 | Real merge | Not implemented |
-| MERGED transition | Not implemented |
+| MERGED transition | Implemented only with a valid explicit merge receipt |
 | Autonomous publication | DISABLED |
 
 ## 12. Implementation boundaries
