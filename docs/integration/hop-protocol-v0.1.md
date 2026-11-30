@@ -534,7 +534,7 @@ Appendix A 的 `event_type` enum 必须与本节逐项完全一致，不能缺�
 | `execution.started` | Sandbox Broker | Coordinator / Recovery Controller | `execution_id`, `request_id`, `started_at` | Execution start |
 | `execution.completed` | Sandbox Broker | Coordinator / Hop Controller | `execution_id`, `request_id`, `base_sha`, `result_tree_sha`, `receipt_id` | Execution result |
 | `execution.failed` | Sandbox Broker | Coordinator / Hop Controller | `execution_id`, `request_id`, `error_code`, `receipt_id` | Execution result |
-| `execution.unknown` | SO Execution Gateway / Sandbox Broker | Execution Recovery Controller | `execution_id`, `request_id`, `unknown_since`, `receipt_ref` | Execution uncertainty |
+| `execution.unknown` | SO Execution Gateway | Execution Recovery Controller | `execution_id`, `request_id`, `unknown_since`, `receipt_ref` | Execution uncertainty |
 | `execution.reconciled` | Execution Recovery Controller | Hop Controller | `request_id`, `recovery_record_id`, `resolution` | Recovery resolution |
 | `execution.recovery.due` | Execution Recovery Controller | Recovery Worker | `request_id`, `recovery_record_id`, `due_at` | Recovery schedule |
 | `execution.recovery.failed` | Execution Recovery Controller | Recovery Worker / Coordinator | `request_id`, `recovery_record_id`, `error_code` | Recovery attempt |
@@ -569,7 +569,7 @@ Appendix A 的 `event_type` enum 必须与本节逐项完全一致，不能缺�
 | `budget.exceeded` | Hop Controller | Coordinator | `budget_id`, `budget_dimension`, `limit`, `observed` | Budget breach |
 | `circuit_breaker.tripped` | FSM Controller | Coordinator | `fingerprint`, `reason_code` | Circuit breaker event |
 
-以上表格共登记 42 个 Event Type。
+以上表格共登记 44 个 Event Type。Appendix A 必须包含与本表逐项对应的 44 个 `allOf` 分支；该 44 个分支是本协议 Event Type Schema 的权威封闭清单。
 
 未列出的 Event Type 均为未知 Event Type。
 
@@ -578,6 +578,8 @@ Appendix A 的 `event_type` enum 必须与本节逐项完全一致，不能缺�
 生产者必须先确认自身被授权产生指定 Event Type。
 
 消费者必须根据 Event Registry 选择唯一处理路径。
+
+对于 `execution.unknown`，Sandbox Broker 只负责持久化执行状态与 Execution Receipt，不是该 Event Type 的 producer。SO Execution Gateway 读取 Broker 持久化的执行事实后，原子登记权威 Unknown 事实并产生唯一的 `execution.unknown` Event。Gateway 必须使用 `request_id` 与 `payload_digest` 将该 Event 关联到原始执行请求；同一 `request_id` 与 `payload_digest` 组合最多只能登记一个权威 Event。若同一 `request_id` 对应的 `payload_digest` 不一致，必须视为请求身份冲突并失败关闭，不得覆盖原绑定或产生第二个权威 Event。
 
 ## 3.1.4 Payload 字段定义
 
@@ -1071,10 +1073,9 @@ Recovery Record 必须至少包含：
 
 ### 3.4.3 Recovery 起始时间
 
-`unknown_since` 必须取以下两个持久化事实中较早的、且能够证明未知状态已被确认的时间：
+`unknown_since` 必须取权威 `execution.unknown` Event 的持久化时间，即 SO Execution Gateway 原子登记 Unknown 并持久化该 Event 的事务提交时间。
 
-- SO Execution Gateway 将原始请求标记为 `unknown` 的事务提交时间；
-- Sandbox Broker 将原始执行状态标记为 `unknown` 的事务提交时间。
+Sandbox Broker 只持久化执行状态与 Execution Receipt，不是 `execution.unknown` 的生产者；其执行状态标记时间不得作为 `unknown_since` 的候选时间。
 
 不得使用：
 
@@ -1675,11 +1676,33 @@ MA、Driver 和 SO 必须对相同的规范化 ContextPack 计算出完全相同
 
 不得采用“第一个值生效”的解析策略。
 
+**数字词法保留是输入数据模型验证的强制要求。** JSON 解析器必须在解析阶段保留每个 Number Token 的原始文本，或者使用能够提供等价词法信息的解析器。禁止先将 Number Token 转换为 IEEE-754 binary64 / JavaScript `Number`，再尝试从转换后的数值判断原始输入是否精确。
+
+精确性检查必须在任何可能造成精度损失的数值转换之前完成。无法取得原始 Number Token，且无法证明输入数值无损的解析器必须拒绝该输入，错误码为 `JCS_NUMBER_TOKEN_UNAVAILABLE`。
+
 ### 4.11.2 数字规范化
 
 RFC 8785 JCS 的数字序列化规则是唯一规范。
 
-整数和浮点数必须按照 ECMAScript Number 的可序列化语义处理。
+整数和浮点数必须按照 ECMAScript Number 的可序列化语义处理，但输入解析阶段必须先依据原始 Number Token 完成精确性检查，不得以 IEEE-754 转换后的值替代原始输入进行检查。
+
+数字解析必须按以下顺序执行：
+
+1. 从 JSON 输入中提取 Number Token 的原始文本。
+2. 判断 Token 属于整数形式还是含小数点或指数的数值形式。
+3. 对整数形式，在转换为 IEEE-754 之前，以任意精度整数或等价的无损词法算法检查其精确值。
+4. 整数绝对值大于 `9007199254740991`（`2^53 - 1`）时必须拒绝，错误码为 `JCS_INTEGER_NOT_SAFE`。
+5. 对含小数点或指数的数值形式，必须在转换之前验证其数值可以无损映射到目标 ECMAScript Number，并且能够通过规定的往返检查恢复相同的数值语义；无法证明无损时必须拒绝，错误码为 `JCS_NUMBER_NOT_EXACT`。
+6. 只有通过上述检查的数值才能转换为 JCS 所需的 ECMAScript Number 表示。
+7. 最终序列化必须遵循 RFC 8785 的数字序列化规则。
+
+对含小数点或指数的 Token，往返检查必须使用保留原始 Token 的高精度十进制解析结果作为比较依据，不得仅将已舍入的 binary64 值重新格式化后与其自身比较。
+
+整数安全范围检查不得因某个超出安全整数范围的数值恰好可由 IEEE-754 表示而豁免。`9007199254740992` 虽然是可表示的 binary64 数值，但超出本协议允许的安全整数范围，必须拒绝。
+
+特别地，`9007199254740993` 必须在转换为 IEEE-754 之前被拒绝。实现不得先通过 JavaScript `JSON.parse` 将其舍入为 `9007199254740992`，再将舍入后的值作为有效输入接受。若解析器无法保留原始 Token，必须在解析入口失败关闭，不得继续计算 Hash。
+
+`-0` 归一规则保持不变：通过词法及数值验证的负零按 JCS 规则序列化为 `0`。负零不得因为其符号表示而被错误地解释为非零数值。
 
 示例：
 
@@ -1692,9 +1715,9 @@ RFC 8785 JCS 的数字序列化规则是唯一规范。
 | `-0.0` | `0` | 负零归一为零 |
 | `0.000001` | `0.000001` | 采用 JCS 规定的最短表示 |
 | `1e+21` | `1e+21` | 指数形式由 JCS 决定 |
-| `9007199254740991` | `9007199254740991` | 安全整数上界 |
-| `9007199254740992` | `9007199254740992` | 该值可表示，但不属于安全整数 |
-| `9007199254740993` | 拒绝 | 超出可精确表达的整数输入范围 |
+| `9007199254740991` | `9007199254740991` | 安全整数上界，接受 |
+| `9007199254740992` | 拒绝 | 超出安全整数范围；即使 binary64 可表示也必须拒绝 |
+| `9007199254740993` | 拒绝 | 超出安全整数范围；必须在 IEEE-754 舍入前拒绝 |
 
 实现必须拒绝不能在解析过程中保持数值语义的输入。
 
@@ -1875,22 +1898,23 @@ JCS 不会自动排序 Array。
 
 实现方必须严格按以下步骤执行：
 
-1. 解析 ContextPack JSON。
+1. 以能够保留原始 Number Token 的解析器解析 ContextPack JSON；不得先将 Number Token 转换为 IEEE-754。
 2. 拒绝重复 Object Key。
 3. 验证 JSON 数据模型。
-4. 验证 ContextPack Schema。
-5. 验证 Principal 与 Role 一致。
-6. 验证集合排序键唯一。
-7. 将所有时间戳规范化为 UTC 毫秒格式。
-8. 对集合语义 Array 执行本节规定的排序。
-9. 删除 `pack_hash` 字段。
-10. 按 RFC 8785 JCS 生成规范 JSON 字符串。
-11. 将规范 JSON 字符串编码为 UTF-8。
-12. 计算 SHA-256。
-13. 使用小写十六进制。
-14. 添加前缀 `sha256:`。
-15. 与输入 `pack_hash` 比较。
-16. 不一致时拒绝 ContextPack。
+4. 在数值转换前完成整数安全范围检查和浮点无损往返检查；任何不满足要求的数字必须失败关闭。
+5. 验证 ContextPack Schema。
+6. 验证 Principal 与 Role 一致。
+7. 验证集合排序键唯一。
+8. 将所有时间戳规范化为 UTC 毫秒格式。
+9. 对集合语义 Array 执行本节规定的排序。
+10. 删除 `pack_hash` 字段。
+11. 按 RFC 8785 JCS 生成规范 JSON 字符串。
+12. 将规范 JSON 字符串编码为 UTF-8。
+13. 计算 SHA-256。
+14. 使用小写十六进制。
+15. 添加前缀 `sha256:`。
+16. 与输入 `pack_hash` 比较。
+17. 不一致时拒绝 ContextPack。
 
 定义：
 
@@ -1930,11 +1954,19 @@ MA、Driver 和 SO 必须共享相同的 Golden Test 文件。
 - 字符串控制字符；
 - 反斜杠；
 - 引号；
-- 孤立 Surrogate 拒绝。
+- 孤立 Surrogate 拒绝；
+- 原始 Number Token 保留；
+- IEEE-754 转换前的整数安全范围拒绝；
+- 无法无损往返的浮点数拒绝；
+- 超大整数拒绝；
+- 超长小数位的精确性验证；
+- 指数形式的精确性验证。
+
+两个或多个独立语言实现必须对每个数字向量产生相同的接受或拒绝结果。接受的数字向量必须产生相同的规范化数值和 JCS 字节；拒绝的数字向量必须在相同验证阶段失败，不得由某个实现先行舍入后接受。
 
 ### 4.11.12 Golden Test 向量表
 
-下表中的 `canonical_json` 是规范输出字节对应的 UTF-8 文本。
+下表中的 `canonical_json` 是规范输出字节对应的 UTF-8 文本。数字向量的接受或拒绝判定必须在原始 Number Token 仍然可用时完成。
 
 | ID | 输入或变换 | 预期结果 |
 |---|---|---|
@@ -1948,62 +1980,85 @@ MA、Driver 和 SO 必须共享相同的 Golden Test 文件。
 | JCS-008 | `{"a":{}}` | `{"a":{}}` |
 | JCS-009 | `{"a":0.000001}` | `{"a":0.000001}` |
 | JCS-010 | `{"a":1000000000000000}` | `{"a":1000000000000000}` |
-| JCS-011 | `{"a":9007199254740991}` | 保持该安全整数文本 |
-| JCS-012 | `{"a":9007199254740993}` | 拒绝 |
-| JCS-013 | `{"a":1,"a":2}` | 拒绝重复 Key |
-| JCS-014 | `{"a":"é"}` | 保留 U+00E9，不执行 NFC |
-| JCS-015 | `{"a":"é"}` | 保留 U+0065 U+0301，与 JCS-014 不同 |
-| JCS-016 | `{"a":"😀"}` | 保留 Emoji 对应 UTF-8 字符 |
-| JCS-017 | `{"a":"line\nbreak"}` | 按 JCS 控制字符转义 |
-| JCS-018 | `{"a":"quote\""}` | 引号按 JCS 转义 |
-| JCS-019 | `{"a":"backslash\\"}` | 反斜杠按 JCS 转义 |
-| JCS-020 | `{"a":true,"b":false}` | `{"a":true,"b":false}` |
-| JCS-021 | `{"a":null,"b":0}` | `{"a":null,"b":0}` |
-| JCS-022 | `{"a":1,"b":{"d":4,"c":3}}` | `{"a":1,"b":{"c":3,"d":4}}` |
-| JCS-023 | `{"a":"2026-11-30T10:00:00+08:00"}` | 时间字段预处理后为 `{"a":"2026-11-30T02:00:00.000Z"}` |
-| JCS-024 | `{"a":"2026-11-30T02:00:00Z"}` | 时间字段预处理后为 `{"a":"2026-11-30T02:00:00.000Z"}` |
-| JCS-025 | 时间输入 `2026-11-30T02:00:00.123Z` | 接受并保持 `.123Z` |
-| JCS-026 | 时间输入 `2026-11-30T02:00:00.1234Z` | 拒绝 |
-| JCS-027 | `constraints` 为 `["z","a"]` | 排序后 `["a","z"]` |
-| JCS-028 | `allowed_actions` 为 `["verdict","dispatch"]` | 排序后 `["dispatch","verdict"]` |
-| JCS-029 | `compiled_memory` 中两个 `record_id` 相同 | 拒绝 |
-| JCS-030 | `evidence_manifest` 中两个 `evidence_id` 相同 | 拒绝 |
-| JCS-031 | `compiled_memory` priority 相同、record_id 不同 | 按 record_id 排序 |
-| JCS-032 | `acceptance_criteria` 顺序变化 | Hash 必须变化 |
-| JCS-033 | Object Key 输入顺序变化 | Hash 不变 |
-| JCS-034 | `pack_hash` 值本身变化 | Hash 输入不变 |
-| JCS-035 | 任一非排除字段变化 | Hash 必须变化 |
-| JCS-036 | `expires_at` 变化 | Hash 必须变化 |
-| JCS-037 | `principal.role` 变化 | Hash 必须变化且语义验证重新执行 |
-| JCS-038 | `fencing_token` 变化 | Hash 必须变化 |
-| JCS-039 | 空 Object Key | 按 JCS 正常处理 |
-| JCS-040 | 孤立 UTF-16 Surrogate | 拒绝 |
+| JCS-011 | `{"a":9007199254740991}` | 接受；保持该安全整数文本 |
+| JCS-012 | `{"a":9007199254740992}` | REJECT；错误码 `JCS_INTEGER_NOT_SAFE` |
+| JCS-013 | `{"a":9007199254740993}` | REJECT；错误码 `JCS_INTEGER_NOT_SAFE`；必须在 IEEE-754 转换或 JavaScript `JSON.parse` 舍入前拒绝 |
+| JCS-014 | `{"a":1,"a":2}` | 拒绝重复 Key |
+| JCS-015 | `{"a":"é"}` | 保留 U+00E9，不执行 NFC |
+| JCS-016 | `{"a":"é"}` | 保留 U+0065 U+0301，与 JCS-015 不同 |
+| JCS-017 | `{"a":"😀"}` | 保留 Emoji 对应 UTF-8 字符 |
+| JCS-018 | `{"a":"line\nbreak"}` | 按 JCS 控制字符转义 |
+| JCS-019 | `{"a":"quote\""}` | 引号按 JCS 转义 |
+| JCS-020 | `{"a":"backslash\\"}` | 反斜杠按 JCS 转义 |
+| JCS-021 | `{"a":true,"b":false}` | `{"a":true,"b":false}` |
+| JCS-022 | `{"a":null,"b":0}` | `{"a":null,"b":0}` |
+| JCS-023 | `{"a":1,"b":{"d":4,"c":3}}` | `{"a":1,"b":{"c":3,"d":4}}` |
+| JCS-024 | `{"a":"2026-11-30T10:00:00+08:00"}` | 时间字段预处理后为 `{"a":"2026-11-30T02:00:00.000Z"}` |
+| JCS-025 | `{"a":"2026-11-30T02:00:00Z"}` | 时间字段预处理后为 `{"a":"2026-11-30T02:00:00.000Z"}` |
+| JCS-026 | 时间输入 `2026-11-30T02:00:00.123Z` | 接受并保持 `.123Z` |
+| JCS-027 | 时间输入 `2026-11-30T02:00:00.1234Z` | 拒绝 |
+| JCS-028 | `constraints` 为 `["z","a"]` | 排序后 `["a","z"]` |
+| JCS-029 | `allowed_actions` 为 `["verdict","dispatch"]` | 排序后 `["dispatch","verdict"]` |
+| JCS-030 | `compiled_memory` 中两个 `record_id` 相同 | 拒绝 |
+| JCS-031 | `evidence_manifest` 中两个 `evidence_id` 相同 | 拒绝 |
+| JCS-032 | `compiled_memory` priority 相同、record_id 不同 | 按 record_id 排序 |
+| JCS-033 | `acceptance_criteria` 顺序变化 | Hash 必须变化 |
+| JCS-034 | Object Key 输入顺序变化 | Hash 不变 |
+| JCS-035 | `pack_hash` 值本身变化 | Hash 输入不变 |
+| JCS-036 | 任一非排除字段变化 | Hash 必须变化 |
+| JCS-037 | `expires_at` 变化 | Hash 必须变化 |
+| JCS-038 | `principal.role` 变化 | Hash 必须变化且语义验证重新执行 |
+| JCS-039 | `fencing_token` 变化 | Hash 必须变化 |
+| JCS-040 | 空 Object Key | 按 JCS 正常处理 |
+| JCS-041 | 孤立 UTF-16 Surrogate | 拒绝 |
+| JCS-042 | `{"a":9007199254740991}` | 接受；两个独立语言实现必须保留相同整数值并输出相同 JCS 字节 |
+| JCS-043 | `{"a":9007199254740992}` | REJECT；两个独立语言实现均以 `JCS_INTEGER_NOT_SAFE` 失败关闭 |
+| JCS-044 | `{"a":9007199254740993}` | REJECT；两个独立语言实现均在 IEEE-754 转换前以 `JCS_INTEGER_NOT_SAFE` 失败关闭 |
+| JCS-045 | `{"a":123456789012345678901234567890}` | REJECT；超大整数以 `JCS_INTEGER_NOT_SAFE` 失败关闭 |
+| JCS-046 | `{"a":0.123456789012345678901234567890123456789}` | 若无法无损映射并往返，REJECT；错误码 `JCS_NUMBER_NOT_EXACT` |
+| JCS-047 | `{"a":1.234567890123456789012345678901e-100}` | 若无法无损映射并往返，REJECT；错误码 `JCS_NUMBER_NOT_EXACT` |
+| JCS-048 | `{"a":1e0}` | 接受；两个独立语言实现均规范化为 `{"a":1}` |
+| JCS-049 | `{"a":1e+21}` | 按原始 Token 验证可表示性；接受时两个独立语言实现必须输出相同 JCS 数字文本，否则以 `JCS_NUMBER_NOT_EXACT` 拒绝 |
+| JCS-050 | 解析器无法暴露原始 Number Token，且不能证明输入数值无损 | REJECT；错误码 `JCS_NUMBER_TOKEN_UNAVAILABLE` |
+
+对于 JCS-012 和 JCS-013，任何实现都不得先把原始整数转换为 binary64 再判断安全性。特别是 JCS-013，JavaScript `JSON.parse` 可能将输入舍入为 `9007199254740992`；该行为不能作为接受输入的依据。必须使用保留原始词法的解析器或等价的预解析检查。
 
 ### 4.11.13 Golden Test 跨语言验收
+
+MA、Driver 和 SO 必须共享同一组 Golden Test 输入、预期规范化结果、预期 JCS 字节和预期拒绝错误码。
 
 至少两个独立语言实现必须运行同一组 Golden Test。
 
 第一实现和第二实现不得共享同一序列化代码库。
 
+**解析器必须暴露原始 Number Token，或使用能够保留 Number Token 词法信息的解析器。** 这是跨语言验收的硬性要求。仅提供 IEEE-754 转换结果的解析器不符合本协议。若某语言的标准 JSON 解析器会在解析时舍入整数或浮点数，实现必须改用保留词法的解析器或在数值转换前执行等价的词法检查；不得以解析后数值相等作为原始输入精确的证明。
+
 每个实现必须输出：
 
 - Test ID；
 - 输入数据；
+- 原始 Number Token（适用于包含数字的向量）；
 - 规范化数据；
 - JCS UTF-8 字节；
 - SHA-256；
 - Pass/Fail；
+- 拒绝时的错误码；
 - 实现语言；
 - Runtime 版本；
-- RFC 8785 实现版本。
+- RFC 8785 实现版本；
+- Number Token 保留或预解析检查机制的名称与版本。
 
-两个实现必须对每个向量产生逐字节相同的 JCS 输出。
+两个实现必须对每个接受向量产生逐字节相同的 JCS 输出。
 
 两个实现必须对每个接受向量产生相同 SHA-256。
 
-任意一个向量失败，ContextPack Hash Conformance 不通过。
+两个实现必须对每个拒绝向量在数值转换造成精度损失之前拒绝，并产生本规范指定的拒绝分类。不得出现一个实现接受、另一个实现拒绝的情况。
+
+对 `9007199254740993`，验收必须证明原始 Token 在 IEEE-754 转换之前已被识别并拒绝。只展示解析后的 `9007199254740992`、只比较舍入后的数值，或只比较最终 Hash，均不能通过该项验收。
 
 不得通过只比较最终 Hash、忽略规范字节差异来替代 JCS 字节比较。
+
+任意一个向量失败，或任一实现无法证明 Number Token 在精度检查前得到保留，ContextPack Hash Conformance 不通过。
 
 ## 4.12 ContextPack 有效期
 
@@ -2225,17 +2280,84 @@ Action Registry 是唯一 Action 定义来源。
 
 ## 5.3.1 Action 总表
 
-| Action | 允许提议角色 | 执行者 | 成功事件 | 确定失败事件 | 未知结果 |
-|---|---|---|---|---|---|
-| `dispatch` | `coordinator` | Coordinator Controller | `hop.dispatched` | `replan.rejected` 或授权拒绝记录 | 查询原 Dispatch Receipt |
-| `apply_patch_via_sandbox` | `implementer` | Sandbox Broker | `execution.completed` | `execution.failed` | `execution.unknown` |
-| `request_review` | `coordinator` | Coordinator Controller | `review.requested` | `review.request.failed` | 查询原 Review Request |
-| `verdict` | `reviewer` | Reviewer Controller | `review.completed` | `review.rejected` | 查询原 Review Receipt |
-| `escalate` | `coordinator`, `implementer`, `reviewer`, `merge_gate` | FSM Controller | `escalation.requested`，之后可能 `work_item.escalated` | `escalation.rejected` | 查询原 Escalation Receipt |
-| `stop` | `coordinator`, `implementer`, `reviewer` | Hop Controller | `hop.closed` | `stop.rejected` | 查询原 Hop Close Receipt |
-| `record_progress` | `coordinator`, `implementer` | FSM Controller | `work_item.progressed` | `progress.rejected` | 查询原 Progress Receipt |
-| `wait_for_event` | `coordinator`, `implementer`, `reviewer` | Hop Controller | `hop.yielded` | `wait.rejected` | 查询原 Yield Receipt |
-| `request_replan` | `coordinator` | Coordinator Controller | `replan.requested` | `replan.rejected` | 查询原 Replan Receipt |
+本节定义全部 9 个 Action 的封闭 Action Result 规则。每个 Action 的 Success、Permanent Failure、Retryable Failure、Unknown、Hop Result、Lease、Budget、State Version 和 Retry Identity 均必须按本表执行。实现不得自行增加结果类别，不得根据未登记的策略改变结果映射。
+
+### 5.3.1.1 结果分类与统一判定规则
+
+每次 Action 执行必须归入以下且仅以下一种结果类别：
+
+- **Success**：Action 的全部成功前置条件满足，唯一成功事件及对应 Receipt 已持久化。
+- **Permanent Failure**：请求违反 Schema、授权、Scope、身份、版本、状态或 Action 专属不变量；或发生不可重试的业务拒绝。相同逻辑请求不得再次执行。
+- **Retryable Failure**：执行主体能够证明请求未产生不可逆副作用，且失败属于明确的暂时性错误类别。仅当重试次数未达到上限、对应预算仍有余额、原逻辑请求身份及 payload digest 未改变时，才允许使用原 Retry Identity 重试。
+- **Unknown**：请求可能已被接受或执行，但执行主体无法提供足以证明 Success、Permanent Failure 或 Retryable Failure 的持久化事实。必须按本表规定进入 Recovery；不得将 Unknown 当作 Retryable Failure 直接重新执行。
+
+暂时性错误类别仅包括：
+
+1. 依赖服务明确返回可重试的 `429`、`502`、`503` 或 `504`；
+2. 依赖服务明确报告服务暂时不可用，且能够证明请求尚未产生副作用；
+3. 在请求被接受之前发生的连接失败或传输失败，且能够证明服务端未接受请求；
+4. 执行主体明确返回注册表中标记为 retryable 的基础设施错误码。
+
+以下情况不得归类为 Retryable Failure：
+
+- Schema、参数、身份、Capability、Grant、Revoke 或 Scope 验证失败；
+- `state_version` 不匹配；
+- Lease、Holder 或 fencing token 验证失败；
+- 相同 Retry Identity 对应不同 payload digest；
+- 依赖服务已接受请求但无法确认执行结果；
+- 已发生部分或全部不可逆副作用；
+- 重试次数达到上限；
+- 对应预算不足以支持下一次尝试。
+
+重试必须同时满足：
+
+`error_class ∈ registered_retryable_error_classes`
+
+`retry_attempt_count < retry_limit`
+
+`remaining_budget >= next_attempt_reservation`
+
+`payload_digest == original_payload_digest`
+
+`retry_identity == original_retry_identity`
+
+任一条件不满足，必须停止自动重试。若执行事实已明确为不可重试失败，则归类为 Permanent Failure；若执行是否发生仍无法确认，则归类为 Unknown 并进入 Recovery，不得仅因预算耗尽而将 Unknown 改写为 Permanent Failure。
+
+所有重试必须使用相同逻辑 Retry Identity 和相同 payload digest。只有原请求已被确定性终结，且新的尝试具有新的 Decision、独立授权和新的逻辑请求身份时，才允许创建新的 Retry Identity。不得通过生成新 ID 绕过 Unknown、幂等约束、重试上限或预算限制。
+
+### 5.3.1.2 封闭 Action Result 表
+
+| Action | Success（唯一成功结果） | Permanent Failure（唯一永久失败分类） | Retryable Failure（唯一可重试分类） | Unknown（Recovery） | Hop Result（唯一映射） | Lease | Budget | State Version | Retry Identity |
+|---|---|---|---|---|---|---|---|---|---|
+| `dispatch` | Coordinator Controller 持久化唯一 Dispatch Receipt，并产生 `hop.dispatched` | 参数或目标 Role 非法、Scope 越权、Spawn Depth 超限、Capability 无效、预算预留失败、身份或幂等冲突；记录 `replan.rejected` 或授权拒绝，不创建 Hop | 仅限目标服务明确拒绝接受前的注册暂时性错误；满足统一重试条件时重试原 `dispatch_id` | 请求可能已被接受但无法查询 Dispatch Receipt 时，按原 `dispatch_id` 查询；不得创建第二个 Hop。无法确认时进入 Dispatch Recovery | Success：`none`（当前 Hop 不终结）；Permanent Failure：`failed`；Retryable Failure：`none`；Unknown：`none` | 不涉及 Lease 时保持不变；如该 Dispatch 明确转移 Lease，则仅在新 Holder 已持久化接受后 `Transfer`，否则 `Retain` | Success：`Settle`；Permanent Failure 且未执行：`Release`；Retryable Failure：`Retain`；Unknown：`Retain` | 仅在 Dispatch Receipt 或拒绝结果被权威持久化时递增一次；传输重试不递增 | 沿用原 `dispatch_id`；只有原 Dispatch 已确定失败且新 Decision 获得授权时才创建新 `dispatch_id` |
+| `apply_patch_via_sandbox` | Broker 持久化 `completed` Execution Receipt，满足 §5.3.3.13，并产生 `execution.completed` | Patch、Base SHA、Lease、fencing、Scope、Profile、Test Plan 或授权验证失败；或确定执行失败且不可重试；持久化失败 Receipt 并产生 `execution.failed` | 仅限 Broker 能证明执行尚未启动或未产生副作用，且错误码属于注册的暂时性错误类别；满足统一重试条件时以原 `request_id` 查询或重试原请求 | Broker 已接受请求但无法确认最终执行结果；SO Execution Gateway 以原 `request_id` 和 `payload_digest` 原子登记唯一 `execution.unknown`，进入 Recovery | Success：`none`（等待后续 Review / Publication）；Permanent Failure：`failed`；Retryable Failure：`none`；Unknown：`none`（Recovery 未决期间不得关闭 Hop） | Success：`Release` 执行 Lease；Permanent Failure：`Release`；Retryable Failure：`Retain`；Unknown：`Retain` 直至 Recovery 权威解决 | Success：`Settle`；Permanent Failure：按已消耗量 `Settle`、未消耗预留 `Release`；Retryable Failure：`Retain`；Unknown：`Retain` | `execution.completed`、`execution.failed` 或首次权威 `execution.unknown` 持久化时递增一次；重复 Receipt 和查询不递增 | 沿用 Gateway 首次接受 Decision 时生成并持久化的 `request_id`；所有查询、恢复和传输重试沿用该 ID；仅在原请求已确定终结且允许新逻辑尝试时生成新 ID |
+| `request_review` | Coordinator Controller 持久化唯一 Review Request Receipt，并产生 `review.requested` | PR、Head SHA、Review Scope、Reviewer Role 或 Capability 无效；授权拒绝；相同 `review_request_id` 对应不同 payload digest | 仅限 Reviewer 服务明确未接受请求时发生的注册暂时性错误；满足统一重试条件时重试原 Review Request | 请求可能已被 Reviewer 接受但无法查询 Review Request Receipt 时，以原 `review_request_id` 查询；无法确认时进入 Review Request Recovery | Success：`none`（当前 Hop 保持活动）；Permanent Failure：`failed`；Retryable Failure：`none`；Unknown：`none` | `Retain`；本 Action 不转移 Lease | Success：`Settle`；Permanent Failure 且未接受：`Release`；Retryable Failure：`Retain`；Unknown：`Retain` | Review Request Receipt 或拒绝结果首次持久化时递增一次；重复查询不递增 | 沿用原 `review_request_id`；只有原请求确定终结后新的 Review Decision 才能创建新 ID |
+| `verdict` | Reviewer Controller 持久化唯一 Review Receipt，并产生 `review.completed`；Verdict 内容必须是封闭枚举中的一个值 | Review Request 不存在、Head SHA 不匹配、Reviewer 身份或 Capability 无效、证据越权、Verdict 格式非法或幂等身份冲突；产生 `review.rejected` | 仅限 Reviewer Receipt 尚未提交且能够证明没有 Verdict 持久化的注册暂时性错误；满足统一重试条件时重试原 Verdict 请求 | Verdict 可能已持久化但 Receipt 查询不可用时，使用原 Review Request Identity 查询；不得再次生成不同 Verdict；无法确认时进入 Review Recovery | Success：`completed`；Permanent Failure：`failed`；Retryable Failure：`none`；Unknown：`none`（Review Recovery 未决期间不关闭 Hop） | `Release` Reviewer Hop 所持有的临时 Lease；不存在 Lease 时不变 | Success：`Settle`；Permanent Failure：按已消耗量 `Settle`、未消耗预留 `Release`；Retryable Failure：`Retain`；Unknown：`Retain` | Review Receipt 或拒绝结果首次持久化时递增一次；重复提交同一 Verdict 不递增 | 沿用原 `review_request_id` 和 Verdict 幂等键；不得以新 ID 覆盖或替代未决 Verdict |
+| `escalate` | FSM Controller 持久化唯一 Escalation Receipt，并产生 `escalation.requested`；后续终态由 FSM Terminal Controller 单独决定 | Escalation 参数、理由、证据、角色或 Owner Authority 不符合要求；产生 `escalation.rejected` | 仅限 FSM Controller 明确未接受请求时发生的注册暂时性错误；满足统一重试条件时重试原 `escalation_id` | 请求可能已被 FSM Controller 接受但无法查询 Receipt 时，以原 `escalation_id` 查询；无法确认时进入 Escalation Recovery | Success：`escalated`（待 Owner / FSM 后续处理）；Permanent Failure：`failed`；Retryable Failure：`none`；Unknown：`none` | `Transfer` 仅当权威 Escalation Receipt 明确指定新 Holder 且新 Holder 已接受；否则 `Retain` | Success：`Settle`；Permanent Failure 且未接受：`Release`；Retryable Failure：`Retain`；Unknown：`Retain` | Escalation Receipt 或拒绝结果首次持久化时递增一次；后续 `work_item.escalated` 由其权威 Controller 单独递增 | 沿用原 `escalation_id`；新 Escalation 必须在原请求确定终结后使用新 ID |
+| `stop` | Hop Controller 持久化唯一 Hop Close Receipt，并产生 `hop.closed`，`hop_result=stopped` | Hop 已终结、调用者无权停止、停止条件不成立或 Decision 身份冲突；产生 `stop.rejected` | 仅限 Hop Controller 明确未接受停止请求时发生的注册暂时性错误；满足统一重试条件时重试原 Stop Identity | 停止请求可能已提交但无法查询 Hop Close Receipt 时，以原 Stop Identity 查询；不得重新执行其他动作；无法确认时进入 Hop Close Recovery | Success：`stopped`；Permanent Failure：`failed`；Retryable Failure：`none`；Unknown：`none`（关闭状态未确认前不得推断终态） | Success：`Release` Hop 持有的 Lease；Permanent Failure：`Retain`；Retryable Failure：`Retain`；Unknown：`Retain` 直至关闭事实确认 | Success：`Settle`；Permanent Failure 且未执行：`Release`；Retryable Failure：`Retain`；Unknown：`Retain` | Hop Close Receipt 或拒绝结果首次持久化时递增一次；重复停止请求不递增 | 沿用原 Stop Identity；关闭事实确认后不得以新 ID 重复停止同一 Hop |
+| `record_progress` | FSM Controller 持久化唯一 Progress Receipt，并产生 `work_item.progressed` | Progress 内容、Evidence、Scope 或 `expected_state_version` 不合法；证据缺失或身份冲突；产生 `progress.rejected` | 仅限 FSM Controller 明确未提交 Progress Receipt 时发生的注册暂时性错误；满足统一重试条件时重试原 `progress_id` | Progress 可能已提交但 Receipt 无法查询时，以原 `progress_id` 查询；不得创建新的 Progress 记录；无法确认时进入 Progress Recovery | Success：`none`（当前 Hop 不终结）；Permanent Failure：`failed`；Retryable Failure：`none`；Unknown：`none` | `Retain`；本 Action 不转移 Lease | Success：`Settle`；Permanent Failure 且未提交：`Release`；Retryable Failure：`Retain`；Unknown：`Retain` | Progress Receipt 或拒绝结果首次持久化时递增一次；重复提交同一 Progress 不递增 | 沿用原 `progress_id`；仅在原 Progress 确定终结后，新的 Progress Decision 才能使用新 ID |
+| `wait_for_event` | Hop Controller 持久化唯一 Yield Receipt，并产生 `hop.yielded`，其中 `resume_filter` 已验证并持久化 | Resume Filter 非法、等待条件越权、Hop 已终结或身份冲突；产生 `wait.rejected` | 仅限 Hop Controller 明确未接受 Yield 请求时发生的注册暂时性错误；满足统一重试条件时重试原 Yield Identity | Yield 可能已提交但 Receipt 无法查询时，以原 Yield Identity 查询；不得再次创建等待实例；无法确认时进入 Yield Recovery | Success：`yielded`；Permanent Failure：`failed`；Retryable Failure：`none`；Unknown：`none`（Yield 状态未确认前保持原状态） | Success：按已持久化的等待策略 `Release` 可释放 Lease；若等待策略要求保留则 `Retain`；Permanent Failure、Retryable Failure、Unknown：`Retain` | Success：`Settle`；Permanent Failure 且未接受：`Release`；Retryable Failure：`Retain`；Unknown：`Retain` | Yield Receipt 或拒绝结果首次持久化时递增一次；重复提交不递增 | 沿用原 Yield Identity；唤醒后恢复执行是新的 Action Decision，不得复用已终结的 Yield Identity |
+| `request_replan` | Coordinator Controller 持久化唯一 Replan Receipt，并产生 `replan.requested` | Replan Scope 扩大未获 Owner 批准、缺少必要 Blocker Evidence、参数非法或身份冲突；产生 `replan.rejected` | 仅限 Coordinator Controller 明确未接受请求时发生的注册暂时性错误；满足统一重试条件时重试原 `replan_id` | 请求可能已被接受但 Receipt 无法查询时，以原 `replan_id` 查询；不得重复创建 Replan；无法确认时进入 Replan Recovery | Success：`yielded`（等待 Owner Authority / Replan 处理）；Permanent Failure：`failed`；Retryable Failure：`none`；Unknown：`none`（Replan 状态未确认前保持原状态） | `Retain`；只有 Replan Receipt 明确转移 Lease 且新 Holder 已接受时才 `Transfer` | Success：`Settle`；Permanent Failure 且未接受：`Release`；Retryable Failure：`Retain`；Unknown：`Retain` | Replan Receipt 或拒绝结果首次持久化时递增一次；后续 Owner Ruling 由其权威 Controller 单独递增 | 沿用原 `replan_id`；原请求确定终结后新的 Replan Decision 必须使用新 ID |
+
+### 5.3.1.3 Hop Result 与非终结 Action
+
+表中的 `none` 表示该 Action Result 不产生 Hop 终结结果，不得将其解释为 `completed`、`failed`、`yielded` 或 `escalated`。Hop 保持当前状态，直至产生本协议规定的权威 Hop 状态事件。
+
+`completed`、`failed`、`yielded`、`escalated` 和 `stopped` 仅可由表中指定的 Success 或 Permanent Failure 条件产生。Retryable Failure 不改变 Hop Result。Unknown 在 Recovery 完成前不产生 Hop 终结结果。
+
+Action Result、Hop Result 和 WorkItem Terminal State 是不同层次的状态。Action 成功不自动表示 Hop 成功；Hop 结果也不自动表示 WorkItem 已进入终态。
+
+### 5.3.1.4 Lease、Budget 与状态版本的原子性
+
+Action 的权威结果事件、对应 Receipt、Lease 处理和 Budget 处理必须遵守各自 Controller 的原子持久化边界。
+
+1. `Release` 只有在释放事实持久化后才生效。
+2. `Transfer` 只有在新 Holder 的接受事实和新的 fencing 状态持久化后才生效。
+3. `Retain` 表示保留原预留或所有权，不得隐式释放或转移。
+4. `Settle` 必须按可验证的实际消耗量结算；未消耗的预留按表中规则释放或保留。
+5. 每个权威 Action Result 只能使对应状态版本递增一次。
+6. 重复请求、重复投递、Receipt 查询、传输层重试及同一逻辑请求的 Recovery 查询不得再次递增状态版本。
+7. 发生 `state_version` 冲突时必须拒绝本次状态变更；不得通过自动覆盖或跳过版本检查继续执行。
 
 `merge_gate` 不属于可由 ChatGPT 生成 Decision 的普通角色。
 
@@ -2317,10 +2439,17 @@ Coordinator 不得通过 `dispatch`：
 | `patch_ref` | object | 是 | 不可变 Patch Artifact 引用 |
 | `test_plan` | array | 是 | 封闭 Test Plan 步骤 |
 | `lease_ref` | object | 是 | Lease ID 与 fencing token |
-| `request_id` | string | 是 | 首次提交前生成的逻辑请求 ID |
 | `sandbox_profile` | string | 是 | Broker 支持的受控 Profile |
 | `timeout_seconds` | integer | 是 | 大于 0 且不超过剩余预算 |
 | `working_tree_policy` | enum | 是 | 固定为 `clean_exact_base` |
+
+`request_id` 不属于 Decision 参数，不得由 Coordinator、Driver 或其他 Decision 提议方生成、预先填写或传入。
+
+`request_id` 必须由 SO Execution Gateway 在原子接受本 Decision 时生成，并在同一原子事务中持久化 Decision 到 `request_id` 的绑定。该绑定一经提交即不可修改。
+
+SO Execution Gateway 生成的执行请求必须携带该 `request_id`；Sandbox Broker 的执行状态记录与 Execution Receipt 必须携带同一个 `request_id`。
+
+Driver 不得自行生成或预先填写 `request_id`，也不得以其他字段或外部生成的 ID 替代 Gateway 建立的绑定。重复提交同一已接受 Decision 时，Gateway 必须返回既有绑定，不得为同一 Decision 创建新的逻辑请求 ID。
 
 ### 5.3.3.2 Patch Reference 协议
 
@@ -2359,6 +2488,60 @@ Broker 必须验证 Patch 格式与 `media_type` 一致。
 Broker 必须拒绝截断、损坏、二进制伪装、路径穿越和不受支持的 Patch 格式。
 
 Patch Artifact 一旦绑定 `request_id`，其内容不得更换。
+
+**允许的 Patch 格式与语法**
+
+Patch 必须是 UTF-8 编码的文本 Unified Diff 兼容子集，并且 `media_type` 必须为 `text/x-diff`。除下述明确允许的语法外，Broker 必须拒绝其他 Git 扩展语法和无法无歧义解释的内容。
+
+允许的文件变更头仅包括：
+
+- `--- a/<path>`：变更前文件路径；
+- `+++ b/<path>`：变更后文件路径；
+- 对新增文件，`--- /dev/null`；
+- 对删除文件，`+++ /dev/null`。
+
+普通修改必须同时提供 `--- a/<path>` 和 `+++ b/<path>`，且两个路径必须相同。新增或删除文件必须使用对应的 `/dev/null` 形式。一个 Patch 中可以包含多个文件变更段，但每个文件变更段必须具有唯一、明确的目标路径；不得重复声明同一目标路径。
+
+Hunk 头必须符合以下格式：
+
+`@@ -<old_start>[,<old_count>] +<new_start>[,<new_count>] @@`
+
+其中省略的 `old_count` 或 `new_count` 按 `1` 处理。行号必须为非负十进制整数；显式行数必须为非负十进制整数。每个 Hunk 必须包含与头部声明的旧文件行数和新文件行数完全一致的行记录。
+
+Hunk 行仅允许以下前缀：
+
+- 空格：上下文行，同时计入旧文件和新文件；
+- `-`：删除行，只计入旧文件；
+- `+`：新增行，只计入新文件；
+- `\ No newline at end of file`：仅用于标识前一行对应文件末尾没有换行符，不计入行数。
+
+Hunk 内的上下文行必须原样保留，不得省略或改写。允许零上下文 Hunk，但其头部行号和行数必须准确，且应用时必须满足精确位置匹配规则。零上下文 Hunk 不得触发模糊搜索、偏移搜索或自动推断插入位置；无法依据 Hunk 头部唯一确定位置时，必须拒绝整个 Patch。
+
+**不支持的 Git 扩展与文件操作**
+
+Git binary patch、`GIT binary patch`、`Binary files ... differ`、二进制内容内嵌、子模块变更及任何非文本 Patch 均不允许。出现上述内容时，Broker 必须拒绝整个 Patch，失败关闭，不得尝试转换或部分应用。
+
+Rename 和 copy 不允许。Patch 不得包含 `rename from`、`rename to`、`copy from`、`copy to` 或等效扩展头。需要改变路径时，必须由上层以独立、明确授权的文件新增与文件删除操作表达；本协议定义的 Patch 子集不把删除加新增自动解释为 rename 或 copy。
+
+文件 mode 变更不允许。Patch 不得包含 `old mode`、`new mode`、`new file mode`、`deleted file mode`、`GIT binary patch` 或其他修改文件 mode 的扩展头。Broker 必须保留既有文件类型和 mode；任何需要创建或删除文件的操作也不得创建符号链接、特殊文件或目录外对象。
+
+**路径规范化与编码**
+
+Patch 路径必须是以仓库根目录为基准的 POSIX 相对路径，使用 `/` 作为唯一分隔符。路径必须为规范形式，不得包含空路径段、`.` 路径段、`..` 路径段、反斜杠、NUL、控制字符、绝对路径前缀、Windows 盘符前缀或 UNC 前缀。
+
+Broker 必须分别验证 Patch 原始路径和规范化后的路径。不得通过清理、折叠或替换非法路径字符的方式把非法路径转换为合法路径。任何路径不符合规范都必须拒绝整个 Patch。
+
+Patch 文件内容必须为有效 UTF-8。Broker 必须拒绝无效 UTF-8、BOM、无法按本节规则解释的编码标记以及二进制文件内容。文件内容按字节和行边界精确处理；不得对文件内容执行 Unicode 规范化、字符集转换或隐式空白修剪。
+
+Patch 中的行分隔符必须为 LF。Broker 必须拒绝包含 CRLF Patch 行分隔符或混合行分隔符的 Patch。被修改文件的原有行尾必须按原始字节精确保留；Patch 不得隐式把 CRLF 转换为 LF，或反向转换。若 Patch 无法在不改变未声明字节的情况下应用，必须拒绝。
+
+**精确上下文匹配**
+
+Broker 必须按 Patch 文件段和 Hunk 的声明顺序执行解析与匹配。每个 Hunk 必须在 `base_sha` 对应的原始文件内容上按声明行号定位，并逐行、逐字节验证所有上下文行和删除行。
+
+Broker 不得使用 fuzz factor、忽略空白、忽略大小写、模糊匹配、近似匹配、上下文搜索、自动偏移或其他会改变匹配位置或内容的策略。Hunk 的旧文件起始位置、旧文件行数、上下文行及删除行必须全部精确匹配；Hunk 的新文件行数必须与实际新增和保留的行数一致。
+
+任何 Hunk 位置不匹配、上下文不匹配、行数不一致、重复目标路径、路径不合法或 Patch 语法不受支持，都必须导致整个 Patch 被拒绝。Broker 不得跳过失败 Hunk、调整 Hunk 顺序或继续应用其他文件段。
 
 ### 5.3.3.3 Base SHA 与工作树前置条件
 
@@ -2410,6 +2593,59 @@ Broker 不得扩大 Patch 的文件范围。
 
 Broker 必须验证最终变更文件列表不超出 Task Scope。
 
+**Base SHA 绑定校验**
+
+Broker 必须在创建可写工作树前验证：
+
+- `repo` 与已接受 Decision 绑定的仓库完全一致；
+- 实际检出的 Commit SHA 与 `base_sha` 完全一致；
+- 工作树初始状态干净，不存在未提交变更、未跟踪文件或其他会影响 Patch 应用结果的内容；
+- `working_tree_policy` 为 `clean_exact_base`；
+- Lease 仍然有效，且 fencing token 与本次执行请求绑定的 token 一致。
+
+任何一项校验失败，Broker 必须拒绝执行，不得自动 fetch 后改用其他 Commit、自动 rebase、自动 reset 到其他 SHA，或尝试将 Patch 应用到相近版本。Base SHA 不匹配的失败码为 `BASE_SHA_MISMATCH`；初始工作树不干净的失败码为 `WORKTREE_NOT_CLEAN`；Lease 或 fencing token 无效的失败码为 `LEASE_FENCE_REJECTED`。
+
+**原子应用算法**
+
+Broker 必须按照 5.3.3.2 定义的 Unified Diff 兼容子集解析 Patch，并执行以下步骤：
+
+1. 完整读取并验证 Patch Artifact，验证其 SHA-256、字节长度、编码、媒体类型和不可变引用。
+2. 验证仓库、`base_sha`、干净工作树、Lease 和 fencing token。
+3. 在隔离的临时工作树或等效事务性文件系统视图中，基于精确的 `base_sha` 创建应用目标。
+4. 按 Patch 中的文件段和 Hunk 顺序执行精确位置、精确字节的匹配与应用。不得使用模糊匹配、fuzz、自动偏移或上下文搜索。
+5. 验证所有文件段和 Hunk 均成功应用；验证最终文件路径、文件类型、文件内容及变更范围均符合 Patch 声明和 Task Scope。
+6. 对完整候选结果执行最终一致性检查，并计算结果树标识。
+7. 仅在所有步骤成功后，将候选结果作为一个原子操作提交为本次执行的工作树结果。
+
+Broker 必须保证全成功或全失败。任何解析、匹配、写入、校验或提交步骤失败时，必须丢弃临时工作树并回滚所有候选变更，使可见工作树恢复为应用前的干净 `base_sha` 状态。不得留下部分应用的文件变更，不得将部分结果报告为成功。
+
+如果底层执行环境无法保证失败回滚和结果原子可见性，Broker 必须在开始应用前拒绝执行。
+
+**冲突与错误码**
+
+Broker 至少必须使用以下稳定错误码区分 Patch 应用失败原因：
+
+| 错误码 | 含义 |
+|---|---|
+| `PATCH_REF_INVALID` | Patch Reference 无法解析或引用不合法 |
+| `PATCH_DIGEST_MISMATCH` | Patch 原始字节 SHA-256 不匹配 |
+| `PATCH_SIZE_MISMATCH` | Patch 字节长度不匹配 |
+| `PATCH_ENCODING_UNSUPPORTED` | Patch 编码或行尾不符合协议 |
+| `PATCH_FORMAT_UNSUPPORTED` | Patch 不属于允许的 Unified Diff 兼容子集 |
+| `PATCH_PATH_INVALID` | Patch 路径不符合规范或存在路径穿越 |
+| `PATCH_BINARY_UNSUPPORTED` | Patch 包含二进制内容或 Git binary patch |
+| `PATCH_METADATA_UNSUPPORTED` | Patch 包含不允许的 rename、copy 或 mode 变更 |
+| `BASE_SHA_MISMATCH` | 实际工作树 Base SHA 与请求的 `base_sha` 不一致 |
+| `WORKTREE_NOT_CLEAN` | 应用前工作树不是干净状态 |
+| `PATCH_CONTEXT_MISMATCH` | 上下文行或删除行与 Base 文件内容不完全一致 |
+| `PATCH_HUNK_POSITION_INVALID` | Hunk 声明的位置或行数不合法 |
+| `PATCH_TARGET_DUPLICATE` | Patch 重复声明同一目标路径 |
+| `PATCH_SCOPE_EXCEEDED` | Patch 变更范围超出 Task Scope |
+| `PATCH_APPLY_ROLLED_BACK` | Patch 应用过程失败且候选工作树已回滚 |
+| `PATCH_ATOMICITY_UNAVAILABLE` | 执行环境无法保证原子应用 |
+
+发生任一错误时，Broker 必须拒绝整个 Patch，保存对应失败回执及诊断证据，并确认可见工作树仍处于原始 `base_sha` 的干净状态。失败回执不得将未完整应用的候选结果标记为成功。
+
 ### 5.3.3.5 Test Plan 结构
 
 `test_plan` 是有序步骤数组。
@@ -2457,6 +2693,57 @@ Broker 必须按数组顺序执行步骤。
 
 所有必需步骤都成功时，Test Plan 才可判定为通过。
 
+**Sandbox Profile Registry**
+
+`profile` 必须解析为 Broker 管理的、版本化的 Sandbox Profile Registry 条目。Decision 中的 `sandbox_profile` 与每个 Test Plan 步骤中的 `profile` 都必须能够解析到已注册的 Profile；不得将自由文本、未注册别名或动态拼接值解释为 Profile。
+
+每个 Sandbox Profile Registry 条目必须是封闭对象，至少包含：
+
+| 字段 | 类型 | 语义 |
+|---|---|---|
+| `profile_id` | string | 稳定且唯一的 Profile 标识 |
+| `profile_version` | string | 不可变版本标识 |
+| `capabilities.network` | enum | `none`、`restricted` 或 `full` |
+| `capabilities.toolchains` | array | 允许使用的工具链 ID 与版本 |
+| `limits.cpu_millicores` | integer | CPU 上限，必须大于 0 |
+| `limits.memory_bytes` | integer | 内存上限，必须大于 0 |
+| `limits.max_timeout_seconds` | integer | 单次执行最大超时，必须大于 0 |
+| `filesystem_view` | enum | `repo_readwrite_tmp`、`repo_readonly_tmp` 或 `repo_readwrite` |
+| `egress_allowed` | boolean | 是否允许 Sandbox 出网 |
+| `registry_digest` | string | 对规范化 Registry 条目内容计算的 SHA-256 |
+
+`toolchains` 中的每个条目必须明确给出工具链 ID 和版本，不得使用 `latest`、浮动标签或未解析版本范围。Profile 的能力声明必须与 Broker 实际可提供的隔离能力一致；声明的能力不得超过执行环境实际强制实施的能力。
+
+Registry 必须由受信任的注册管理流程维护。每个 `profile_id` 与 `profile_version` 组合只能对应一个不可变条目及其 `registry_digest`。已注册版本不得原地修改；能力变化必须创建新版本和新 digest。已发布的版本不得因删除、覆盖或重新发布而改变其历史含义。
+
+Broker 在执行前必须解析并验证 Profile 的 ID、版本、digest 和所需能力，并与本次执行环境的能力清单进行精确协商。Decision 请求的 Profile 与 Registry 当前可解析版本不一致、Profile 已撤销、digest 不匹配、所需能力不受支持或 Broker 无法强制实施所声明限制时，必须失败关闭。
+
+Broker 不得静默选择“相近”的 Profile，不得自动降级或升级版本，不得通过扩大权限满足能力请求。Profile 不存在或版本不匹配时使用 `SANDBOX_PROFILE_VERSION_MISMATCH`；Profile 能力无法满足时使用 `SANDBOX_PROFILE_CAPABILITY_UNSUPPORTED`；Profile 已撤销或 Registry 条目无效时使用 `SANDBOX_PROFILE_REVOKED`。
+
+**Test Suite 与 Policy Check Registry 绑定**
+
+`kind=test_suite` 和 `kind=policy_check` 的 `suite_id` 必须解析到 Broker 管理的版本化 Test Suite Registry 条目。每个步骤执行时必须固定并记录实际解析的 `suite_id`、`suite_version` 和 Registry digest，不得只记录可变 ID 或别名。
+
+每个 Registry 条目的完整结构、命令集合、期望退出码、超时、所需 Profile 能力及版本不变规则见 5.3.3.6。未注册、已撤销、版本或 digest 不匹配、所需能力不满足的 Suite 或 Policy Check 必须失败关闭，不得替换为其他 Suite 或 Policy Check。
+
+**working_directory 规范化**
+
+`working_directory` 必须是相对于仓库根目录的 POSIX 相对路径。空字符串仅表示仓库根目录。非空路径必须使用 `/` 作为分隔符，并且必须符合规范化路径形式。
+
+Broker 必须在任何命令或 Suite 执行前验证原始路径和规范化路径，并在解析符号链接后再次验证实际目录仍位于仓库根目录之内。必须显式拒绝：
+
+- 绝对路径，包括以 `/` 开头的路径；
+- 任意 `..` 或 `.` 路径段；
+- 空路径段、反斜杠和 NUL；
+- Windows 盘符路径，例如 `C:\...` 或 `C:/...`；
+- UNC 路径，例如 `\\server\share`；
+- 通过已有符号链接或执行期间符号链接变化造成的仓库根目录外访问；
+- 不存在、不是目录或无法安全解析的路径。
+
+Broker 不得通过路径清理、拼接或替换把非法路径变成合法路径。路径解析后必须验证最终目录的真实路径位于本次 Sandbox 仓库根目录之内；检查与使用之间必须防止符号链接替换造成的 TOCTOU 逃逸。任何越界或无法可靠验证的情况都必须失败关闭，错误码为 `WORKING_DIRECTORY_INVALID` 或 `WORKING_DIRECTORY_ESCAPE`。
+
+Profile 的文件系统视图必须允许本步骤所需的目录访问；若 Profile 不允许写入指定目录或该目录超出其文件系统视图，Broker 必须拒绝执行，不得扩大 Profile 权限。
+
 ### 5.3.3.6 命令执行限制
 
 `argv` 是参数数组，不是 Shell 命令文本。
@@ -2477,6 +2764,62 @@ Broker 必须使用不经 Shell 展开的进程执行接口。
 - 直接 Merge。
 
 如果某个 Test Suite 必须使用 Shell，必须由 Broker 预先登记为固定 Test Suite，不能由 Decision 传入任意 Shell 脚本。
+
+**版本化 Test Suite Registry**
+
+所有 `kind=test_suite` 和 `kind=policy_check` 步骤中的 `suite_id` 必须解析到 Broker 管理的版本化 Test Suite Registry 条目。Registry 条目必须是封闭对象，至少包含：
+
+| 字段 | 类型 | 语义 |
+|---|---|---|
+| `suite_id` | string | 稳定且唯一的 Suite 或 Policy Check 标识 |
+| `suite_version` | string | 不可变版本标识 |
+| `commands` | array | 预先登记的命令定义及固定参数 |
+| `expected_exit_codes` | array | 每条命令允许的退出码集合 |
+| `timeout_seconds` | integer | 该条目允许的最大执行时间 |
+| `required_profile_capabilities` | array | 执行所需的 Profile 能力 |
+| `registry_digest` | string | 对规范化 Registry 条目内容计算的 SHA-256 |
+
+`commands` 中的每条命令必须是封闭对象，至少明确可执行文件标识、固定参数数组、允许的工作目录范围和命令级超时。可执行文件必须来自 Broker 预先登记的可信工具链，必须固定其版本或内容标识；不得依赖不受控的 `PATH` 搜索、可变下载地址或运行时从网络获取的可执行文件。
+
+`expected_exit_codes` 必须是非空整数数组。只有命令退出码属于对应条目的允许集合，且没有触发超时、信号终止、资源限制或安全策略违规时，该命令才可判定为成功。超时、被信号终止、执行器异常或违反策略均不得因退出码缺失或被包装成零而判定成功。
+
+Registry 必须由受信任的注册管理流程维护。每个 `suite_id` 与 `suite_version` 组合只能对应一个不可变条目和一个 `registry_digest`。已发布版本不得原地修改；命令集合、期望退出码、超时或所需 Profile 能力发生变化时，必须创建新版本和新 digest。已撤销版本不得继续执行。
+
+Broker 必须在执行前精确解析 `suite_id`、`suite_version`、Registry digest 和 `required_profile_capabilities`，并验证所选 Sandbox Profile 满足全部能力要求。Decision 或 Test Plan 未明确固定版本，而 Registry 无法提供唯一、不可变的解析结果时，必须拒绝执行。不得使用浮动版本、`latest`、模糊别名或自动选择“最接近”的 Suite 版本。
+
+`kind=policy_check` 必须使用独立登记的 Policy Check 条目，并遵循相同的版本、digest、命令集合、期望退出码、超时和能力校验规则。不得把任意 `command` 步骤解释为 Policy Check，也不得用普通测试 Suite 代替 Policy Check。
+
+Suite 或 Policy Check 未注册、已撤销、版本或 digest 不匹配时，Broker 必须失败关闭，分别使用 `TEST_SUITE_NOT_REGISTERED`、`TEST_SUITE_VERSION_MISMATCH` 或 `TEST_SUITE_REVOKED`。Profile 无法满足所需能力时，使用 `SANDBOX_PROFILE_CAPABILITY_UNSUPPORTED`。任何情况下都不得降级到其他版本或能力更弱、但名称相近的条目。
+
+**working_directory 安全约束**
+
+`working_directory` 只能是相对于本次 Sandbox 仓库根目录的 POSIX 相对路径。空字符串表示仓库根目录；非空路径必须使用 `/` 分隔符，并且必须是规范化形式。
+
+Broker 必须在命令启动前对 `working_directory` 执行词法检查、路径规范化和真实路径检查，并确认最终目录仍处于本次 Sandbox 仓库根目录之内。必须显式拒绝：
+
+- 包含 `..` 或 `.` 路径段的路径；
+- 以 `/` 开头的绝对路径；
+- 包含反斜杠、NUL 或空路径段的路径；
+- Windows 盘符路径，包括 `C:\...` 和 `C:/...`；
+- UNC 路径，包括 `\\server\share`；
+- 通过符号链接指向仓库根目录外部的路径；
+- 无法解析、不是目录或无法证明位于仓库根目录内的路径。
+
+Broker 不得通过清理、折叠路径段或替换分隔符来接受原本非法的路径。Broker 必须在解析符号链接后验证最终目录真实路径，并使用能够防止检查与使用之间符号链接替换的目录访问方式。执行期间若路径目标发生变化并可能导致逃逸，必须立即终止该步骤并失败关闭。
+
+路径非法时使用 `WORKING_DIRECTORY_INVALID`；路径解析后超出仓库根目录时使用 `WORKING_DIRECTORY_ESCAPE`。无法可靠防止符号链接逃逸时，不得启动命令。
+
+**Profile 能力与命令限制的对应关系**
+
+每条命令及每个 Suite 必须在启动前与选定 Sandbox Profile 的能力声明进行校验：
+
+- 网络访问必须同时得到 Profile 的 `capabilities.network` 和 `egress_allowed` 允许。若 Profile 声明 `network=none` 或 `egress_allowed=false`，必须在执行环境层面阻断出网；命令不得通过代理、隧道、DNS 或其他间接方式绕过限制。
+- 工具链只能使用 Profile `capabilities.toolchains` 中明确登记的 ID 和版本。未登记的编译器、解释器、包管理器或其他工具不得执行。
+- CPU、内存和超时不得超过 Profile 的 `limits`。Test Plan 步骤的 `timeout_seconds` 必须同时不超过 Profile 的 `max_timeout_seconds`、Suite Registry 条目的 `timeout_seconds`（适用时）及本次 Decision 剩余预算。
+- 文件系统访问必须限制在 Profile 声明的 `filesystem_view` 内。命令不得读取宿主机凭据、访问 Sandbox 外部文件或修改 Sandbox 外部文件；临时目录只能使用 Profile 明确提供的隔离临时空间。
+- 命令不得写入受保护分支，不得直接 Merge，不得绕过 SO Execution Gateway、Lease、fencing token 或既定发布授权流程。
+
+如果执行环境不能在操作系统或等效隔离层面强制实施上述限制，Broker 必须在启动命令前拒绝执行，不得仅依赖提示、脚本约定或执行后的审计来替代隔离控制。
 
 ### 5.3.3.7 Commit 与 Push 语义
 
@@ -2529,18 +2872,19 @@ Broker 必须验证：
 
 ### 5.3.3.9 Request ID 生成与绑定
 
-`request_id` 由 SO Execution Gateway 在首次接受有效 Sandbox Execution Decision 时生成。
+`request_id` 由 SO Execution Gateway 在原子接受有效 Sandbox Execution Decision 时生成，并在同一原子事务中持久化 Decision 到 `request_id` 的绑定。
 
-如果 Decision 已携带 `request_id`，SO 必须验证其来源和首次绑定记录。
+Decision 与 Decision Schema 均不得包含 `request_id` 字段。`request_id` 是 SO Execution Gateway 接受 Decision 后生成的执行关联标识，不是 Decision 提议方可指定的参数。
 
-Driver 不得自行生成并覆盖已存在的 `request_id`。
+Driver 不得生成、预测、预先填写、覆盖或重放 `request_id`。Sandbox Broker 不得生成替代 `request_id`。任何由 Driver 或其他调用方提供的 `request_id` 字段都必须被拒绝，不得作为执行关联依据。
 
-Sandbox Broker 不得生成替代 `request_id`。
+SO 必须使用 Decision 自身定义的幂等键识别重复提交。同一 Decision 的重复投递必须解析到首次原子接受时已持久化的绑定，并返回同一个 `request_id`；不得为同一 Decision 创建第二个 `request_id`。相同幂等键对应不同 Decision 内容时，必须作为身份冲突拒绝并失败关闭，不得覆盖原绑定。
 
-SO 必须在向 Broker 提交请求之前持久化：
+SO 必须在向 Broker 提交请求之前，在同一数据库事务中持久化：
 
 - `request_id`；
 - `decision_id`；
+- Decision 自身的幂等键；
 - `hop_id`；
 - `work_item_id`；
 - `payload_digest`；
@@ -2555,7 +2899,19 @@ SO 必须在向 Broker 提交请求之前持久化：
 
 `UNIQUE(request_id)`
 
-SO 必须在同一事务中创建 Outbox 记录。
+同一原子事务还必须创建 Outbox 记录。Decision 接受记录、`request_id` 绑定和 Outbox 记录不得出现部分提交；事务失败时三者均不得对外可见。
+
+`request_id` 一经绑定不可修改、不可重新分配，也不得因 Outbox 重投递、Broker 重试或 Recovery 重试而重新生成。
+
+以下记录必须引用同一个已持久化的 `request_id`：
+
+- SO Execution Gateway 发往 Sandbox Broker 的执行请求；
+- Sandbox Broker 生成的 Sandbox Execution Receipt；
+- SO 持久化的 Recovery Record；
+- SO Execution Gateway 登记的 `execution.unknown` Event；
+- 后续针对该执行请求的状态查询、恢复和结果关联记录。
+
+SO 必须验证上述记录中的 `request_id` 与原始 Decision 绑定一致。任何记录缺少 `request_id`、引用其他请求的 `request_id` 或无法验证其绑定时，必须拒绝关联并失败关闭。
 
 Broker 必须将 `request_id` 作为所有查询、回执和恢复的主关联键。
 
@@ -2563,34 +2919,124 @@ Broker 必须将 `request_id` 作为所有查询、回执和恢复的主关联�
 
 成功、失败和未知结果都必须产生 Receipt。
 
+Receipt 是封闭、不可变的结构化对象。除本节明确列出的字段外，不得包含其他字段；任何对象中出现未定义字段都必须拒绝。
+
 Receipt 至少包含：
 
 | 字段 | 类型 | 必需 | 语义 |
 |---|---|---:|---|
-| `receipt_id` | string | 是 | 唯一 Receipt ID |
-| `request_id` | string | 是 | 原始请求 ID |
+| `schema_version` | string | 是 | Receipt Schema 版本 |
+| `receipt_id` | string | 是 | 全局唯一 Receipt ID |
+| `request_id` | string | 是 | SO Execution Gateway 为原始 Decision 原子生成并绑定的请求 ID |
+| `decision_id` | string | 是 | 触发本次执行的 Decision ID |
 | `execution_id` | string | 是 | Broker 执行 ID |
-| `repo` | string | 是 | 仓库 |
-| `base_sha` | string | 是 | 应用基线 |
-| `patch_sha256` | string | 是 | Patch 内容摘要 |
-| `payload_digest` | string | 是 | 原请求摘要 |
-| `result` | enum | 是 | `completed`, `failed`, `unknown` |
-| `result_tree_sha` | string/null | 是 | 成功结果 Tree SHA |
-| `changed_files` | array | 是 | 实际修改文件清单 |
-| `test_results` | array | 是 | 每个 Test Step 的结果 |
-| `started_at` | timestamp | 是 | 执行开始时间 |
-| `finished_at` | timestamp/null | 是 | 执行结束时间 |
-| `sandbox_profile` | string | 是 | 使用的 Profile |
-| `lease_id` | string | 是 | 使用的 Lease |
-| `fencing_token` | integer | 是 | 执行时验证的 Token |
-| `broker_id` | string | 是 | Broker 身份 |
-| `artifact_refs` | array | 是 | 持久化产物引用 |
-| `error_code` | string/null | 是 | 失败原因 |
-| `receipt_digest` | string | 是 | Receipt 内容摘要 |
+| `broker_id` | string | 是 | 生成本 Receipt 的 Broker 身份 |
+| `repo` | string | 是 | GitHub `owner/name` |
+| `base_sha` | string | 是 | 实际验证并应用 Patch 的完整 Base Commit SHA |
+| `patch_digest` | string | 是 | Patch 原始字节的 SHA-256 |
+| `payload_digest` | string | 是 | 原始执行请求的规范化内容摘要 |
+| `applied` | boolean | 是 | 是否已将完整 Patch 原子应用到执行工作树 |
+| `result_tree_sha` | string/null | 是 | `applied=true` 且成功计算结果树时的 Tree SHA；否则为 `null` |
+| `test_results` | array | 是 | 按 Test Plan 执行顺序排列的测试与策略检查结果 |
+| `changed_files` | array | 是 | 本次执行产生或确认的文件变更清单 |
+| `sandbox_profile` | object | 是 | 实际使用的 Sandbox Profile 标识、版本和 Registry digest |
+| `lease_id` | string | 是 | 本次执行使用的 Lease ID |
+| `fencing_token` | integer | 是 | 执行时验证的 fencing token |
+| `artifact_refs` | array | 是 | 本次执行产生并持久化的证据与产物引用 |
+| `started_at` | timestamp | 是 | Broker 开始执行的时间 |
+| `finished_at` | timestamp/null | 是 | Broker 确认执行结束的时间；结果未知且尚未确认结束时为 `null` |
+| `outcome` | enum | 是 | `completed`、`failed` 或 `unknown` |
+| `error_code` | string/null | 是 | 稳定错误码；无错误时为 `null` |
+| `receipt_digest` | string | 是 | 对除 `receipt_digest` 外全部 Receipt 字段按协议规范化后计算的 SHA-256 |
 
-Receipt 必须不可变。
+**`test_results` 元素结构**
 
-Receipt 必须由 Broker 身份签名或由受信任的 SO Receipt Gateway 认证。
+`test_results` 必须是数组，数组元素必须为封闭对象，且必须严格按 Test Plan 的执行顺序排列。每个元素包含：
+
+| 字段 | 类型 | 必需 | 语义 |
+|---|---|---:|---|
+| `step_id` | string | 是 | 对应 Test Plan 步骤 ID |
+| `kind` | enum | 是 | `command`、`test_suite` 或 `policy_check` |
+| `suite_id` | string/null | 是 | Test Suite 或 Policy Check 的 Registry ID；`kind=command` 时为 `null` |
+| `suite_version` | string/null | 是 | 对应 Registry 的不可变版本；`kind=command` 时为 `null` |
+| `command` | array/null | 是 | 实际执行的 argv 参数数组；未启动命令时为 `null` |
+| `exit_code` | integer/null | 是 | 进程退出码；未启动或未取得退出码时为 `null` |
+| `stdout_digest` | string/null | 是 | 标准输出原始字节的 SHA-256；无输出时为 SHA-256 空字节串摘要，未取得时为 `null` |
+| `stderr_digest` | string/null | 是 | 标准错误原始字节的 SHA-256；无输出时为 SHA-256 空字节串摘要，未取得时为 `null` |
+| `duration_ms` | integer/null | 是 | 实际执行时长毫秒；未启动时为 `null` |
+| `timed_out` | boolean | 是 | 是否因超时被终止 |
+| `status` | enum | 是 | `passed`、`failed`、`skipped` 或 `not_run` |
+| `failure_code` | string/null | 是 | 稳定失败码；非失败结果时为 `null` |
+
+`kind=test_suite` 或 `kind=policy_check` 时，`suite_id` 和 `suite_version` 必须对应实际执行的 Registry 条目；不得以别名或未解析版本代替。`kind=command` 时，`suite_id` 和 `suite_version` 必须为 `null`。
+
+`command` 必须是实际交给不经 Shell 展开的进程执行接口的参数数组，不得用拼接后的 Shell 字符串替代。步骤因前序失败、Profile 校验失败或其他原因未启动时，`command`、`exit_code`、`duration_ms`、`stdout_digest` 和 `stderr_digest` 必须为 `null`，`status` 必须为 `not_run` 或按 Test Plan 规则记为 `skipped`；不得伪造退出码或输出摘要。
+
+`timed_out=true` 时，`status` 必须为 `failed`，`failure_code` 必须为 `STEP_TIMEOUT`。`status=passed` 时，必须存在有效 `exit_code`，且该退出码必须属于对应命令或 Registry 条目声明的期望退出码集合。`status=failed` 必须提供非空 `failure_code`。`status=skipped` 和 `status=not_run` 不得被视为通过。
+
+**`changed_files` 元素结构**
+
+`changed_files` 必须是数组，数组元素必须为封闭对象。每个元素包含：
+
+| 字段 | 类型 | 必需 | 语义 |
+|---|---|---:|---|
+| `path` | string | 是 | 相对于仓库根目录的规范化 POSIX 相对路径 |
+| `change_kind` | enum | 是 | `added`、`modified` 或 `deleted` |
+| `mode` | string/null | 是 | 文件 mode 的六位八进制表示；删除文件时为 `null` |
+| `content_digest` | string/null | 是 | 文件最终内容原始字节的 SHA-256；删除文件时为 `null` |
+
+`path` 必须符合 5.3.3.2 的路径规范，不得包含绝对路径、`..`、`.`、反斜杠、盘符、UNC 路径或符号链接逃逸。数组中不得重复出现同一规范化路径。
+
+`change_kind=added` 或 `change_kind=modified` 时，`mode` 和 `content_digest` 必须非空；`change_kind=deleted` 时，二者必须为 `null`。本协议的 Patch 子集不允许 rename、copy、mode 变更或符号链接创建；因此不得使用其他 `change_kind` 表达这些操作。
+
+**`sandbox_profile` 结构**
+
+`sandbox_profile` 必须是封闭对象，包含：
+
+| 字段 | 类型 | 必需 | 语义 |
+|---|---|---:|---|
+| `profile_id` | string | 是 | 实际使用的 Profile ID |
+| `profile_version` | string | 是 | 实际使用的不可变 Profile 版本 |
+| `registry_digest` | string | 是 | 对应 Sandbox Profile Registry 条目的 SHA-256 |
+
+**`artifact_refs` 元素结构**
+
+`artifact_refs` 必须是数组，数组元素必须为封闭对象，包含：
+
+| 字段 | 类型 | 必需 | 语义 |
+|---|---|---:|---|
+| `artifact_id` | string | 是 | 持久化 Artifact 的唯一 ID |
+| `kind` | enum | 是 | `patch`、`stdout`、`stderr`、`test_report`、`diagnostic` 或 `result_tree` |
+| `uri` | string | 是 | 不可变 Artifact 定位 |
+| `sha256` | string | 是 | Artifact 原始字节 SHA-256 |
+| `size_bytes` | integer | 是 | Artifact 精确字节数 |
+| `media_type` | string | 是 | Artifact 的媒体类型 |
+
+Artifact 引用必须解析到不可变、可读取的持久化内容；Broker 必须保证其摘要与字节长度可验证。不得使用可变 URL、临时本地路径或自然语言描述替代 Artifact 引用。
+
+**Receipt 结果一致性**
+
+`outcome` 只能取以下值：
+
+- `completed`：Patch 原子应用成功，所有必需 Test Plan 步骤均已执行并通过，最终结果树已确定。
+- `failed`：执行已确定失败，包括 Patch 被拒绝、Patch 应用回滚、必需步骤失败或执行策略校验失败。
+- `unknown`：Broker 无法确认执行是否已完成，或无法可靠确认最终执行结果；不得将未知结果推断为成功或失败。
+
+`outcome=completed` 时，`applied` 必须为 `true`，`result_tree_sha` 必须非空，`finished_at` 必须非空，且所有必需步骤的 `status` 必须为 `passed`。
+
+`outcome=failed` 时，`error_code` 必须非空。若 Patch 应用未完成或已回滚，`applied` 必须为 `false`，`result_tree_sha` 必须为 `null`。若失败发生在 Patch 应用成功之后，`applied` 可以为 `true`，但不得将测试失败报告为 `completed`。
+
+`outcome=unknown` 时，Receipt 必须保留已知执行事实，不得推断或伪造最终结果。`finished_at` 在 Broker 尚未确认执行结束时必须为 `null`；即使 Broker 已停止运行但无法确定最终结果，也必须保持 `outcome=unknown`，直至恢复流程获得权威结论。
+
+**持久化、不可变性与认证**
+
+成功、失败和未知结果都必须产生 Receipt。Broker 必须先持久化 Receipt，再向调用方报告该 Receipt 已可读取。Receipt 的持久化必须与对应执行状态保持一致；不得出现执行状态已报告完成但 Receipt 不存在或不可读取的情况。
+
+Receipt 必须不可变。相同 `receipt_id` 不得对应不同内容；Receipt 一旦持久化，不得原地修改字段、替换 Artifact 引用或重算后覆盖原摘要。后续恢复结果必须通过新的恢复记录或新的 Receipt 表达，并保留与原始 `request_id` 和原始 Receipt 的关联。
+
+Receipt 必须由 Broker 身份签名或由受信任的 SO Receipt Gateway 认证。验证方必须验证签名或认证信息、`receipt_digest`、`request_id` 绑定、`execution_id`、Broker 身份及引用 Artifact 的摘要和字节长度。认证失败、摘要不匹配或引用不可读取时，不得接受该 Receipt 作为权威执行结果。
+
+SO 必须持久化 Receipt，并允许授权调用方按 `request_id` 查询原始 Receipt。查询结果必须返回已持久化的不可变内容，不得从当前工作树状态临时重建或修改历史 Receipt。
 
 ### 5.3.3.11 产物持久化和读取权限
 
@@ -3484,12 +3930,62 @@ Action Result 描述一次 Action 的执行结果。
 
 Hop Result 描述当前 Hop 是否可以关闭及其关闭原因。
 
-例如：
+Action Result 与 Hop Result 是两个独立维度。Action Result 不得直接作为 Hop Result 写入；Hop Result 必须由 FSM Controller 根据本节的确定性映射、当前 Hop 状态、重试计数和剩余预算计算并持久化。
 
-- Action `execution.unknown` 可以导致 Hop Result `blocked`；
-- Action `review.request.failed` 可以导致 Hop Result `failed` 或 `yielded`，取决于确定的重试策略；
-- Action `wait_for_event` 成功可以导致 Hop Result `yielded`；
-- Action `record_progress` 成功可以导致 Hop Result `completed`。
+本节使用的 Action Result 分类为：
+
+- `success`：Action 已按其契约成功完成，且成功 Receipt 或成功事件已持久化。
+- `permanent_failure`：Action 已确定无法成功，且不允许对同一 Action 请求重试。
+- `retryable_failure`：Action 失败属于可重试错误类别，但尚未决定是否允许再次执行。
+- `unknown`：Action 的实际执行结果无法确定，必须进入 Recovery，不得推断为成功或失败。
+
+**确定性映射规则**
+
+| Action Result | 重试条件 | Hop Result | FSM 行为 |
+|---|---|---|---|
+| `success` | 不适用 | 按下方 Action Success 映射表 | 按 Action 契约提交成功状态；只有映射表明确给出终态时才关闭 Hop |
+| `permanent_failure` | 不允许重试 | `failed` | 关闭当前 Hop，持久化永久失败原因 |
+| `retryable_failure` | 重试次数未超限，且剩余预算足以覆盖下一次完整尝试 | `blocked` | 保持 Hop 未关闭，记录可重试失败、下一次尝试资格及预算保留；不得将本次失败报告为终态 |
+| `retryable_failure` | 重试次数已达上限，或剩余预算不足以覆盖下一次完整尝试 | `failed` | 关闭当前 Hop，记录重试耗尽或预算不足的确定原因 |
+| `unknown` | 不得在结果未核实前重试或重新派发 | `blocked` | 进入 Recovery，保留原 `request_id` 和执行关联；在权威恢复结果确定前不得关闭 Hop |
+
+重试次数必须按同一逻辑 Action 请求的已持久化尝试次数计算。只有一次已持久化的、明确属于 `retryable_failure` 的结果才计为一次失败尝试；重复投递、查询、Receipt 重读和 Recovery 查询不得增加尝试次数。
+
+重试次数未超限，必须同时满足：
+
+`attempt_count < max_attempts`
+
+剩余预算足够，必须同时满足：
+
+`remaining_budget >= next_attempt_reserved_budget`
+
+其中 `next_attempt_reserved_budget` 必须由该 Action 的预算规则确定并在发起下一次尝试前完成 Reservation。不得以预计预算、未结算预算或其他 WorkItem 的预算代替。任一条件不满足，即按“重试超限或预算不足”处理，Hop Result 为 `failed`。
+
+**Action Success 映射表**
+
+| Action | Success 对应的 Hop Result | 确定性语义 |
+|---|---|---|
+| `dispatch` | `yielded` | Hop 已成功创建并派发，当前 Controller 将控制权交给被派发执行方；不表示 WorkItem 或执行本身已完成 |
+| `apply_patch_via_sandbox` | `completed` | Patch 已原子应用，所有必需 Test Plan 步骤通过，且成功 Receipt 已持久化 |
+| `request_review` | `yielded` | Review Request 已持久化并交给 Reviewer 流程；不表示 Review 已完成 |
+| `verdict` | `completed` | Reviewer Verdict 已验证并持久化，当前 Review Hop 完成；不得据此直接授予 Merge Authorization |
+| `escalate` | `yielded` | Escalation Request 已持久化并交给授权处理流程；不表示 WorkItem 已进入最终终态 |
+| `stop` | 由经过校验的 `requested_hop_result` 决定 | 仅允许请求契约明确支持的 Hop Result；FSM Terminal Controller 必须独立验证关闭条件后提交 |
+| `record_progress` | `completed` | Progress Receipt 与 WorkItem Progress 已持久化，当前 Progress Hop 完成；不表示 WorkItem 已进入终态 |
+| `wait_for_event` | `yielded` | 等待条件已持久化，当前 Hop 主动让出控制权 |
+| `request_replan` | `yielded` | Replan Request 已持久化并交给 Replan 流程；不表示 Replan 已获批准或执行 |
+
+`stop` 的 `requested_hop_result` 必须是协议已定义的 Hop Result 枚举值，并且必须满足对应终态的 FSM 前置条件。FSM Terminal Controller 不得仅因 Action Result 为 `success` 就接受任意关闭结果；前置条件不满足时，Action 不得被判定为成功关闭。
+
+**已知失败与未知结果的优先规则**
+
+- 明确的授权拒绝、Schema 校验失败、Scope 不匹配、Lease/Fencing 校验失败及其他不可重试的契约违规，均属于 `permanent_failure`。
+- 只有错误码被对应 Action 的版本化错误分类规则明确列为可重试，且失败事实已经持久化时，才可分类为 `retryable_failure`。
+- 传输超时、连接中断或进程退出本身不能证明执行失败。如果无法通过权威 Receipt 或执行状态记录确认 Action 是否已生效，必须分类为 `unknown`，不得降级为 `retryable_failure`。
+- `unknown` 必须进入 Recovery。Recovery 只能依据原始 `request_id` 和权威执行事实解析结果；不得创建新的逻辑请求来规避未知状态。
+- Recovery 确认原 Action 已成功时，按该 Action 的 Success 映射表处理；确认永久失败时按 `permanent_failure` 处理；确认可重试失败时重新应用重试次数与预算条件。Recovery 尚未得出确定结论时，Hop 始终为 `blocked`。
+
+本节映射必须与 §5.3.1 Action 总表中的九个 Action 一一对应。§5.3.1 中的成功事件、确定失败事件和未知结果标识是 Action Result 的事实来源；本节是这些结果转换为 Hop Result 的唯一规则。其他章节、Controller、Driver 或 Broker 不得另行定义冲突的 Action Result 到 Hop Result 映射。
 
 不得将 Action Result 字符串直接当作 Hop Result。
 
@@ -3878,26 +4374,30 @@ ABANDONED 必须由以下任一授权路径支持：
 
 Coordinator、Implementer、Reviewer 和 ChatGPT 不得自行产生放弃授权。
 
+Preauthorized Abandonment Policy 必须符合独立封闭 Schema `SO-MA-HOP AbandonmentPolicy`。该 Schema 使用 JSON Schema Draft 2020-12，在 Appendix D 中定义；Schema 根对象及其所有嵌套对象均必须设置 `additionalProperties: false`。
+
+Policy 的字段、类型、必需性、条件类型、条件参数、数据源和求值规则均以 Appendix D 为准。不得通过未定义字段、自由文本条件或调用方自定义表达式扩展授权范围。
+
 ### 7.4.2 Preauthorized Abandonment Policy
 
-策略必须具有独立、封闭的数据结构：
+策略必须具有独立、封闭的数据结构，并符合 Appendix D 的 `SO-MA-HOP AbandonmentPolicy` Schema：
 
-| 字段 | 类型 | 语义 |
-|---|---|---|
-| `policy_id` | string | 策略 ID |
-| `policy_version` | string | 不可变策略版本 |
-| `owner_principal_id` | string | 策略签发 Owner |
-| `work_item_scope` | object | 适用 WorkItem 范围 |
-| `repo_scope` | array | 适用仓库范围 |
-| `reason_codes` | array | 允许的放弃原因 |
-| `conditions` | array | 机器可验证的触发条件 |
-| `issued_at` | timestamp | 签发时间 |
-| `effective_at` | timestamp | 生效时间 |
-| `expires_at` | timestamp | 到期时间 |
-| `revoked_at` | timestamp/null | 撤销时间 |
-| `revocation_ref` | string/null | 撤销记录 |
-| `signature` | string | Owner 签名 |
-| `policy_digest` | string | 策略摘要 |
+| 字段 | 类型 | 必需 | 语义 |
+|---|---|---:|---|
+| `policy_id` | string | 是 | 策略 ID，在策略注册范围内唯一 |
+| `policy_version` | string | 是 | 不可变策略版本 |
+| `owner_principal_id` | string | 是 | 策略签发 Owner |
+| `work_item_scope` | object | 是 | 适用 WorkItem 范围，必须符合 Appendix D 中封闭的 Scope Schema |
+| `repo_scope` | array | 是 | 适用仓库范围，元素为规范化 GitHub `owner/name` |
+| `reason_codes` | array | 是 | 允许的放弃原因代码，必须来自协议定义的封闭枚举 |
+| `conditions` | array | 是 | Condition Registry 条目组成的机器可验证触发条件 |
+| `issued_at` | timestamp | 是 | 签发时间 |
+| `effective_at` | timestamp | 是 | 生效时间 |
+| `expires_at` | timestamp | 是 | 到期时间 |
+| `revoked_at` | timestamp/null | 是 | 撤销时间；未撤销时为 `null` |
+| `revocation_ref` | string/null | 是 | 撤销记录的不可变引用；未撤销时为 `null` |
+| `signature` | string | 是 | Owner 对策略规范化内容的签名 |
+| `policy_digest` | string | 是 | 按 Appendix D 规定的规范化算法计算的策略 SHA-256 |
 
 策略必须使用独立 Schema。
 
@@ -3911,20 +4411,46 @@ Coordinator、Implementer、Reviewer 和 ChatGPT 不得自行产生放弃授权�
 
 策略不得由模型修改。
 
+策略版本必须不可变。任何字段、Scope、Reason Code、Condition、Condition 参数或有效期的变化，都必须产生新的 `policy_version` 和新的 `policy_digest`，不得原地覆盖已签发版本。
+
+`conditions` 只能使用 Appendix D 中列出的 Condition Registry 类型。不得加入未注册的 `condition_type`，不得将自然语言描述解释为条件，也不得执行策略中携带的脚本、表达式或任意查询。
+
 ### 7.4.3 策略适用性
 
-Policy 有效必须满足：
+Policy 有效必须同时满足：
 
-- 签名有效；
-- Owner Principal 有效；
-- `policy_version` 可解析；
-- 当前时间位于有效期内；
+- Policy 符合 Appendix D 的 `SO-MA-HOP AbandonmentPolicy` Schema；
+- `policy_version` 可解析到已注册且不可变的版本；
+- `policy_digest` 与该版本规范化内容的摘要完全一致；
+- `signature` 能由签发时有效的 Owner 公钥验证，且签名覆盖全部策略字段及 `policy_digest`；
+- Owner Principal 有效，且确实具有签发该策略的权限；
+- 当前时间不早于 `effective_at`，且严格早于 `expires_at`；
 - `revoked_at == null`；
+- `revocation_ref == null`；
+- 当前策略未被撤销、替代或标记为不可用于新授权；
 - `repo_scope` 包含当前 repo；
 - `work_item_scope` 匹配当前 WorkItem；
-- `reason_codes` 包含当前原因；
-- 所有 `conditions` 均可机器验证；
-- 当前策略未被更新版本撤销。
+- `reason_codes` 包含当前持久化的放弃原因；
+- `conditions` 中每个条件均属于 Appendix D 的封闭 Condition Registry；
+- 每个条件所需的权威数据源、数据版本和求值规则均可验证；
+- 所有条件均成功求值为 `true`；
+- 所有条件的求值结果及证据均已持久化。
+
+上述任一项不满足、缺失、不可读取、无法验证或出现歧义时，Policy 必须判定为无效，拒绝求值并失败关闭。不得将 Schema 校验失败、签名验证失败、摘要不匹配、条件数据缺失或数据源不可用解释为条件满足。
+
+**Condition Registry 求值约束**
+
+每个 Condition 必须携带 Appendix D 所定义的 `condition_type`、对应类型的封闭参数字段，以及固定的 Registry 版本。其权威数据源和求值语义由 `condition_type` 决定，不得由 Policy 调用方自行指定其他数据源或修改求值算法。
+
+Condition Registry 必须遵循以下规则：
+
+- `condition_type` 必须属于 Appendix D 的枚举集合；未知类型一律拒绝。
+- 每个类型的参数字段必须严格符合该类型 Schema；多余字段一律拒绝。
+- 条件求值必须读取该类型指定的权威数据源，不得使用模型推断、缓存的非权威状态或调用方声明代替。
+- 权威数据源不可用、返回缺失、数据过期、版本不兼容或证据无法验证时，该条件按未满足处理。
+- 条件 Registry 的语义版本必须固定。已发布版本不可原地改变求值含义；不兼容变化必须创建新版本。
+- Policy 引用的 Condition Registry 版本不可解析或已撤销时，整个 Policy 不得用于新的 ABANDONED 写入。
+- Condition 的求值结果必须连同数据源标识、读取时间、源记录版本或摘要及求值结论持久化，以供 FSM Terminal Controller 独立复核。
 
 Policy 被撤销后不得用于新的 ABANDONED 写入。
 
@@ -3943,17 +4469,21 @@ ABANDONED 前必须验证：
 - 所有 Budget Reservation 已结算或被明确接管；
 - 所有 Outbox 结果已持久化。
 
+使用 Preauthorized Abandonment Policy 时，上述状态必须与 Policy 条件求值结果一致。Policy 条件不能替代本节要求的强制终态安全检查；即使 Policy 条件全部满足，只要本节任一强制检查失败，FSM Terminal Controller 仍必须拒绝 ABANDONED 写入。
+
+对于 Owner Authorization 明确接受的未解决 `execution.unknown`，必须持久化 Owner 对该风险的明确授权、接管责任主体、接管范围和后续处理义务。未明确指定接管责任主体或无法持久化接管记录时，必须拒绝 ABANDONED。
+
 ### 7.4.5 可执行 ABANDONED 判定
 
 定义：
 
 | 变量 | 类型 | 含义 |
 |---|---|---|
-| `A1` | boolean | 有效 Owner Authorization 或有效 Preauthorized Policy |
+| `A1` | boolean | 存在有效的一次性 Owner Authorization，或存在通过 Appendix D Schema 校验且全部 Condition 求值成功的有效 Preauthorized Abandonment Policy |
 | `A2` | boolean | 放弃原因已持久化且符合授权原因 |
 | `A3` | boolean | GitHub Issue/PR 状态已由权威 API 核实 |
 | `A4` | boolean | 活动 Lease 已释放或撤销 |
-| `A5` | boolean | 所有未决执行已解决或被明确接管 |
+| `A5` | boolean | 所有未决执行已解决，或已由 Owner 明确授权接受风险并持久化接管责任 |
 | `A6` | boolean | 不存在有效 Merge Authorization |
 | `A7` | boolean | Budget Reservation 已结算或被明确接管 |
 | `A8` | boolean | WorkItem State Version 匹配 |
@@ -3965,6 +4495,21 @@ ABANDONED 前必须验证：
 
 所有变量缺失时按 `false` 处理。
 
+当 `A1` 由 Preauthorized Abandonment Policy 支持时，只有同时满足以下全部条件，`A1` 才能为 `true`：
+
+1. Policy 完整通过 Appendix D 的 Draft 2020-12 Schema 校验；
+2. Policy ID 和版本解析到已注册且不可变的策略内容；
+3. `policy_digest` 与规范化策略内容完全匹配；
+4. Owner 签名有效且签发权限有效；
+5. Policy 处于有效期内且未撤销；
+6. Policy 的 repo、WorkItem 和 Reason Code Scope 均与当前请求匹配；
+7. `conditions` 中所有 Condition 均来自允许的 Condition Registry；
+8. 每个 Condition 均使用指定权威数据源和兼容版本完成求值；
+9. 每个 Condition 均明确求值为 `true`；
+10. 全部求值结果、证据引用和策略版本均已持久化。
+
+任一条件不满足、缺失或无法验证，`A1=false`。不得将“无法求值”视为 `true`，不得跳过失败条件，也不得以一次性 Owner Authorization 与不完整 Policy 条件相互补足。
+
 ### 7.4.6 ABANDONED 写入权
 
 唯一写入主体：
@@ -3975,7 +4520,11 @@ Coordinator 只能提交 Abandonment Request。
 
 Owner Authority 只能签发 Authorization 或 Policy。
 
-FSM Terminal Controller 必须独立验证策略签名、适用范围、撤销状态、证据和 State Version。
+FSM Terminal Controller 必须独立验证策略 Schema、签名、`policy_digest`、版本、适用范围、有效期、撤销状态、Condition Registry 版本、全部 Condition 求值证据及 State Version。
+
+FSM Terminal Controller 必须独立读取并验证 §7.4.4 的未决执行和外部状态，不得直接信任 Coordinator、Driver、模型或请求方提交的布尔结论。
+
+只有 `A1` 至 `A9` 全部为 `true`，且当前 WorkItem State Version 的 CAS 成功时，FSM Terminal Controller 才能写入 `ABANDONED`。CAS 失败时不得写入终态，必须重新读取权威状态并重新执行完整判定。
 
 ## 7.5 不算终态的伪信号
 
@@ -7053,6 +7602,7 @@ Action 与 parameters Schema 必须一一匹配。
     },
     "applyPatchParameters": {
       "type": "object",
+      "description": "request_id is generated by the SO Execution Gateway when it atomically accepts the Decision, and the binding is persisted. It is not a Decision parameter.",
       "additionalProperties": false,
       "required": [
         "repo",
@@ -7060,7 +7610,6 @@ Action 与 parameters Schema 必须一一匹配。
         "patch_ref",
         "test_plan",
         "lease_ref",
-        "request_id",
         "sandbox_profile",
         "timeout_seconds",
         "working_tree_policy"
@@ -7075,7 +7624,6 @@ Action 与 parameters Schema 必须一一匹配。
           "items": {"$ref": "#/$defs/testPlanStep"}
         },
         "lease_ref": {"$ref": "#/$defs/leaseRef"},
-        "request_id": {"type": "string", "minLength": 1},
         "sandbox_profile": {"type": "string", "minLength": 1},
         "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120},
         "working_tree_policy": {"const": "clean_exact_base"}
@@ -7243,7 +7791,7 @@ Schema 验证之后，SO 必须执行以下检查：
 12. `input_refs` 均属于当前允许 Evidence。
 13. Action 参数符合当前 Task Scope。
 14. 适用时 Lease 和 fencing token 有效。
-15. `request_id` 未与其他 Payload Digest 冲突。
+15. SO Execution Gateway 在原子接受 Decision 时生成并持久化绑定的 `request_id`，且该绑定与对应 Decision 及 Payload Digest 一致，不得与其他 Payload Digest 冲突。
 
 任何一项失败，必须拒绝执行。
 
@@ -7297,14 +7845,598 @@ Schema 验证之后，SO 必须执行以下检查：
 - `record_progress` 参数中出现 `deadline_at`；
 - `wait_for_event` 参数中出现 `patch_ref`；
 - `request_replan` 参数中出现 `reviewed_head_sha`；
-- `apply_patch_via_sandbox` 缺少 `request_id`；
+- `apply_patch_via_sandbox` Decision parameters 中出现 `request_id`；
 - `apply_patch_via_sandbox` 缺少 `patch_ref.sha256`；
 - `apply_patch_via_sandbox` 缺少 `lease_ref.fencing_token`；
 - `apply_patch_via_sandbox` Test Plan 没有 required Step；
 - `apply_patch_via_sandbox` 使用不受支持的 `working_tree_policy`；
 - 同一个 Decision 重复提交但参数 Digest 不同。
 
----
+# 16A. Appendix D：SO-MA-HOP AbandonmentPolicy JSON Schema
+
+本 Appendix 定义独立、封闭的 `SO-MA-HOP AbandonmentPolicy` Schema，采用 JSON Schema Draft 2020-12。
+
+Schema 根对象、Scope 对象、Condition 对象及其所有嵌套对象均设置 `additionalProperties: false`。任何未定义字段、未知 Condition 类型、未知版本或不符合对应类型的参数都必须拒绝。
+
+Condition Registry 的语义版本固定为 `1.0.0`。该版本的 Condition 类型、参数、数据源和求值规则不可原地修改。不兼容变化必须发布新的 Registry 语义版本；旧版本必须继续按原定义解析，除非被明确撤销。Policy 引用的 Registry 版本不可解析或已撤销时，Policy 不得用于新的 ABANDONED 写入。
+
+**字段定义**
+
+| 字段 | 类型 | 必需 | 语义 |
+|---|---|---:|---|
+| `policy_id` | string | 是 | 策略稳定唯一 ID |
+| `policy_version` | string | 是 | 不可变策略版本 |
+| `owner_principal_id` | string | 是 | 策略签发 Owner Principal ID |
+| `work_item_scope` | object | 是 | 限定适用 WorkItem 的封闭范围 |
+| `repo_scope` | array | 是 | 允许适用的 GitHub `owner/name` 仓库列表 |
+| `reason_codes` | array | 是 | 允许的封闭放弃原因代码列表 |
+| `conditions` | array | 是 | 必须全部满足的封闭 Condition Registry 条件 |
+| `issued_at` | timestamp | 是 | 策略签发时间 |
+| `effective_at` | timestamp | 是 | 策略开始生效时间 |
+| `expires_at` | timestamp | 是 | 策略失效时间，必须晚于 `effective_at` |
+| `revoked_at` | timestamp/null | 是 | 撤销时间；未撤销时为 `null` |
+| `revocation_ref` | string/null | 是 | 撤销记录不可变引用；未撤销时为 `null` |
+| `signature` | string | 是 | Owner 对规范化策略内容及 `policy_digest` 的签名 |
+| `policy_digest` | string | 是 | 除 `signature` 与 `policy_digest` 自身外，按协议规范化策略内容计算的 SHA-256 |
+
+**Condition 类型与求值定义**
+
+`conditions` 是 AND 集合，数组中每个 Condition 都必须求值为 `true`。本 Schema 不定义 `any` 或 OR 语义。
+
+| `condition_type` | 参数字段 | 权威数据源 | 求值规则 | 缺失值语义 |
+|---|---|---|---|---|
+| `no_open_pr` | `repo`、`work_item_id` | GitHub 权威 API 与 SO WorkItem/PR 绑定记录 | 对指定 WorkItem 关联的 PR 查询权威状态；不存在处于 open、draft 或其他未关闭状态的 PR 时为 true | fail-closed，求值为 false |
+| `no_active_lease` | `work_item_id` | SO Lease Registry | 不存在该 WorkItem 的有效 Lease、未过期 Lease 或尚未撤销的 Lease 时为 true | fail-closed，求值为 false |
+| `ci_absent` | `repo`、`work_item_id`、`minimum_age_seconds` | GitHub 权威 API 与 SO WorkItem/Commit 绑定记录 | 指定 WorkItem 当前没有关联的活动 CI Run，且在要求的观察窗口内不存在待处理 CI Run 时为 true | fail-closed，求值为 false |
+| `owner_absent_after` | `owner_principal_id`、`absence_duration_seconds` | SO Owner Authority 的签名活动/确认记录 | 自最后一次权威 Owner 活动或确认起，已完整经过指定秒数且没有新的有效 Owner 活动时为 true | fail-closed，求值为 false |
+| `manual_hold` | `work_item_id`、`hold_id` | SO Owner Authority 的 Manual Hold Registry | 指定 WorkItem 存在匹配的、由 Owner 签发且当前有效的 Manual Hold 时为 true | fail-closed，求值为 false |
+| `recovery_exhausted` | `work_item_id`、`request_id`、`minimum_attempts` | SO Execution Gateway 的 Request/Recovery Registry | 指定原始 `request_id` 的 Recovery 已达到策略规定的最小尝试数，且没有待处理或可继续执行的恢复步骤时为 true | fail-closed，求值为 false |
+| `external_dependency_unavailable` | `dependency_id`、`unavailable_duration_seconds` | SO 管理的外部依赖健康状态 Registry | 指定依赖连续不可用时间达到阈值，且健康记录来自有效监测源时为 true | fail-closed，求值为 false |
+
+所有 Condition 必须使用 `registry_version=1.0.0`。Condition 的 `condition_type` 决定唯一允许的数据源、参数和求值算法；调用方不得指定替代数据源、表达式、脚本、查询语句或自定义求值逻辑。
+
+`no_open_pr` 必须同时验证仓库与 WorkItem 的权威绑定，不能只依据 PR 标题、分支名或文本搜索结果。`no_active_lease` 必须查询 Lease Registry，不得依据 Driver 本地状态。`ci_absent` 必须从权威 API 获取关联 CI Run 状态，不得将 API 超时解释为不存在 CI。`owner_absent_after` 必须依据 Owner Authority 的权威活动记录，不得依据聊天消息或模型推断。`manual_hold` 必须验证 Owner 签名和 Hold 当前状态。`recovery_exhausted` 必须针对同一个原始 `request_id` 查询 Recovery Registry，不得通过创建新请求重置尝试计数。`external_dependency_unavailable` 必须使用已登记依赖及监测源，不得接受调用方自报的不可用状态。
+
+**Draft 2020-12 JSON Schema**
+
+以下为完整 Schema：
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:so-ma-hop:schemas:abandonment-policy:1.0.0",
+  "title": "SO-MA-HOP AbandonmentPolicy",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "policy_id",
+    "policy_version",
+    "owner_principal_id",
+    "work_item_scope",
+    "repo_scope",
+    "reason_codes",
+    "conditions",
+    "issued_at",
+    "effective_at",
+    "expires_at",
+    "revoked_at",
+    "revocation_ref",
+    "signature",
+    "policy_digest"
+  ],
+  "properties": {
+    "policy_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    },
+    "policy_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "owner_principal_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "work_item_scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope_kind",
+        "work_item_ids"
+      ],
+      "properties": {
+        "scope_kind": {
+          "type": "string",
+          "enum": [
+            "explicit_ids"
+          ]
+        },
+        "work_item_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        }
+      }
+    },
+    "repo_scope": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+        "maxLength": 256
+      }
+    },
+    "reason_codes": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "owner_requested",
+          "scope_invalidated",
+          "dependency_unavailable",
+          "recovery_exhausted",
+          "superseded",
+          "duplicate_work_item",
+          "security_blocked",
+          "policy_expired"
+        ]
+      }
+    },
+    "conditions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/no_open_pr"
+          },
+          {
+            "$ref": "#/$defs/no_active_lease"
+          },
+          {
+            "$ref": "#/$defs/ci_absent"
+          },
+          {
+            "$ref": "#/$defs/owner_absent_after"
+          },
+          {
+            "$ref": "#/$defs/manual_hold"
+          },
+          {
+            "$ref": "#/$defs/recovery_exhausted"
+          },
+          {
+            "$ref": "#/$defs/external_dependency_unavailable"
+          }
+        ]
+      }
+    },
+    "issued_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "effective_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "revoked_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time"
+    },
+    "revocation_ref": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "signature": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 8192
+    },
+    "policy_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    }
+  },
+  "$defs": {
+    "condition_base": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "condition_type",
+        "registry_version"
+      ],
+      "properties": {
+        "condition_type": {
+          "type": "string"
+        },
+        "registry_version": {
+          "type": "string",
+          "const": "1.0.0"
+        }
+      }
+    },
+    "no_open_pr": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "condition_type",
+        "registry_version",
+        "repo",
+        "work_item_id"
+      ],
+      "properties": {
+        "condition_type": {
+          "const": "no_open_pr"
+        },
+        "registry_version": {
+          "const": "1.0.0"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+        },
+        "work_item_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    },
+    "no_active_lease": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "condition_type",
+        "registry_version",
+        "work_item_id"
+      ],
+      "properties": {
+        "condition_type": {
+          "const": "no_active_lease"
+        },
+        "registry_version": {
+          "const": "1.0.0"
+        },
+        "work_item_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    },
+    "ci_absent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "condition_type",
+        "registry_version",
+        "repo",
+        "work_item_id",
+        "minimum_age_seconds"
+      ],
+      "properties": {
+        "condition_type": {
+          "const": "ci_absent"
+        },
+        "registry_version": {
+          "const": "1.0.0"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+        },
+        "work_item_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "minimum_age_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 31536000
+        }
+      }
+    },
+    "owner_absent_after": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "condition_type",
+        "registry_version",
+        "owner_principal_id",
+        "absence_duration_seconds"
+      ],
+      "properties": {
+        "condition_type": {
+          "const": "owner_absent_after"
+        },
+        "registry_version": {
+          "const": "1.0.0"
+        },
+        "owner_principal_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "absence_duration_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 31536000
+        }
+      }
+    },
+    "manual_hold": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "condition_type",
+        "registry_version",
+        "work_item_id",
+        "hold_id"
+      ],
+      "properties": {
+        "condition_type": {
+          "const": "manual_hold"
+        },
+        "registry_version": {
+          "const": "1.0.0"
+        },
+        "work_item_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "hold_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    },
+    "recovery_exhausted": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "condition_type",
+        "registry_version",
+        "work_item_id",
+        "request_id",
+        "minimum_attempts"
+      ],
+      "properties": {
+        "condition_type": {
+          "const": "recovery_exhausted"
+        },
+        "registry_version": {
+          "const": "1.0.0"
+        },
+        "work_item_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "request_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "minimum_attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      }
+    },
+    "external_dependency_unavailable": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "condition_type",
+        "registry_version",
+        "dependency_id",
+        "unavailable_duration_seconds"
+      ],
+      "properties": {
+        "condition_type": {
+          "const": "external_dependency_unavailable"
+        },
+        "registry_version": {
+          "const": "1.0.0"
+        },
+        "dependency_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "unavailable_duration_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 31536000
+        }
+      }
+    }
+  }
+}
+```
+
+**Schema 与运行时校验的边界**
+
+JSON Schema 校验只证明结构、类型、枚举和字段约束符合定义，不代表策略已经有效或条件已经满足。FSM Terminal Controller 必须在 Schema 校验之后继续执行运行时验证：
+
+1. 解析 `policy_id` 与 `policy_version`，取得唯一不可变策略版本。
+2. 按协议规定的规范化算法重新计算 `policy_digest`，并与字段值逐字节比较。
+3. 验证 Owner Principal、签名及签发权限。
+4. 验证 `issued_at`、`effective_at`、`expires_at` 的时间关系和当前有效期。
+5. 从权威撤销记录验证 `revoked_at`、`revocation_ref` 及策略当前撤销状态。
+6. 验证 `repo_scope`、`work_item_scope` 和 `reason_codes` 与当前 Abandonment Request 完全匹配。
+7. 按 Condition Registry `1.0.0` 逐项解析 `conditions`，从各类型指定的权威数据源读取事实。
+8. 对每个条件执行固定求值算法，并持久化求值结果、源记录版本或摘要、读取时间和证据引用。
+9. 只有全部 Condition 均成功求值为 `true` 时，才允许将 Policy Authorization 计入 §7.4.5 的 `A1`。
+
+任何步骤发生缺失、超时、不可读取、签名无效、摘要不匹配、版本不兼容、撤销状态不确定或求值结果不确定时，必须拒绝 Policy 求值并失败关闭。不得将未知状态转换为授权，不得跳过 Condition，也不得使用模型输出补齐权威事实。
+
+**版本兼容与撤销规则**
+
+`policy_version` 和 `registry_version` 均为不可变版本。读取方必须精确解析策略声明的版本，不得自动升级、降级或选择相近版本。
+
+新版本可以增加新的 Condition 类型或参数，但旧版本的既有类型和求值语义必须保持不变。若安全修复要求禁止旧版本继续授权，必须通过独立、可验证的撤销记录明确撤销旧版本；不得静默改变旧版本语义。
+
+Policy 被撤销、Owner 签名密钥被撤销、Condition Registry 版本被撤销或对应权威数据源无法验证时，该 Policy 不得用于新的 ABANDONED 写入。已写入的 ABANDONED 终态保留当时使用的 Policy 版本、摘要、签名验证结果和 Condition 求值证据，不因后续撤销而自动回滚。
+
+# 16B. Appendix E：字段与术语索引
+
+| 字段名 | 所属对象 | 类型 | 语义 | 定义出处 |
+|---|---|---|---|---|
+| `acceptance_digest` | Owner Acceptance | string | 标识 Owner Acceptance 内容完整性的摘要值。 | §7.3.2 |
+| `acceptance_id` | Owner Acceptance | string | 标识一次 Owner Acceptance 记录。 | §7.3.2 |
+| `accepted_scope` | Owner Acceptance | object | 描述 Owner 明确接受的范围。 | §7.3.2 |
+| `action_result_ref` | Hop 关闭审计 | string | 引用与 Hop 关闭审计关联的 Action Result。 | §6.14 |
+| `aggregate_id` | Outbox 与状态原子性 | string | 标识 Outbox 事件所属的聚合对象。 | §11.10 |
+| `authenticated_principal_id` | 角色隔离不变量 | string | 标识当前请求中已认证的主体。 | §2.7 |
+| `authorization_digest` | Merge Authorization | string | 标识 Merge Authorization 授权内容的摘要值。 | §7.2.5 |
+| `authorization_result` | 跨 Session 读取审计 | 未在正文定义，需在所属章节补齐 | 未在正文定义，需在所属章节补齐 | §9.4.3 |
+| `authorized_at` | Merge Authorization | string | 记录 Merge Authorization 获得授权的时间。 | §7.2.5 |
+| `available_dimension` | Budget 争用 | string | 标识发生争用时可用预算所属的维度。 | §8.7 |
+| `budget_snapshot_ref` | ContextPack 编译接口 | string | 引用 ContextPack 编译所使用的预算快照。 | §4.14 |
+| `budget_version` | Budget Ledger | integer | 标识 Budget Ledger 的版本。 | §8.5 |
+| `caller_principal_id` | 跨 Session 读取审计 | string | 标识发起跨 Session 读取的调用主体。 | §9.4.3 |
+| `caller_role` | 跨 Session 读取审计 | string | 标识发起跨 Session 读取的调用主体角色。 | §9.4.3 |
+| `canonical_document_sha` | 双仓版本锁 | string | 标识规范文档内容的 SHA 摘要。 | §10.4.2 |
+| `canonical_json` | Golden Test 向量表 | string | 保存用于 Golden Test 的规范化 JSON 表示。 | §4.11.12 |
+| `canonical_payload` | Hash 计算步骤 | string | 保存参与摘要计算的规范化载荷。 | §4.11.10 |
+| `check_name` | CI 证据 | string | 标识一项 CI 检查的名称。 | §7.2.3 |
+| `claim_id` | Recovery Claim Lease | string | 标识一次 Recovery Claim。 | §11.7 |
+| `claimed_at` | Recovery Claim Lease | string | 记录 Recovery Claim 被取得的时间。 | §11.7 |
+| `closing_principal_id` | Recovery Record 关闭条件 | string | 标识执行 Recovery Record 关闭操作的主体。 | §3.4.7 |
+| `closing_state_version` | Recovery Record 关闭条件 | integer | 标识关闭 Recovery Record 时对应的状态版本。 | §3.4.7 |
+| `compatibility_test_version` | 双仓版本锁 | string | 标识兼容性测试所对应的版本。 | §10.4.2 |
+| `compiler_version` | ContextPack 编译接口 | string | 标识生成 ContextPack 所使用的编译器版本。 | §4.14 |
+| `completed_at` | CI 证据 | string | 记录 CI 检查完成的时间。 | §7.2.3 |
+| `consumer_id` | Event Outbox 与消费回执 | string | 标识消费 Outbox 事件的消费者。 | §3.6 |
+| `consumer_instance_id` | Event Outbox 与消费回执 | string | 标识执行事件消费的消费者实例。 | §3.6 |
+| `content_hash` | 幂等持久化 | string | 标识用于幂等持久化的内容摘要。 | §11.2 |
+| `context_id` | ContextPack 读取接口 | string | 标识被读取的 Context。 | §4.15 |
+| `context_pack` | ContextPack 编译接口 | object | 保存编译接口生成的 ContextPack 内容。 | §4.14 |
+| `context_pack_hash` | verdict | string | 标识 verdict 所关联 ContextPack 的摘要值。 | §5.3.5 |
+| `context_pack_schema_sha` | 双仓版本锁 | string | 标识 ContextPack Schema 的 SHA 摘要。 | §10.4.2 |
+| `cpu_millicores` | Test Plan 结构 | integer | 指定 Test Plan 可使用的 CPU 毫核数。 | §5.3.3.5 |
+| `decision_schema_sha` | 双仓版本锁 | string | 标识 Decision Schema 的 SHA 摘要。 | §10.4.2 |
+| `empty_set` | Action 集合互斥 | array | 表示 Action 集合为空的集合值。 | §15.1.2 |
+| `error_class` | 结果分类与统一判定规则 | string | 标识执行结果所属的错误类别。 | §5.3.1.1 |
+| `escalation_generation` | 恢复期限与到期行为 | integer | 标识恢复升级流程所处的代次。 | §3.4.6 |
+| `event_schema_sha` | 双仓版本锁 | string | 标识 Event Schema 的 SHA 摘要。 | §10.4.2 |
+| `evidence_digest` | CI 证据 | string | 标识 CI 证据内容的摘要值。 | §7.2.3 |
+| `evidence_selection_policy` | ContextPack 编译接口 | object | 描述 ContextPack 编译时选择证据的策略。 | §4.14 |
+| `execution_outcome_confirmed` | 重投递与 execution.unknown | boolean | 表示执行结果是否已得到确认。 | §3.4 |
+| `holder_instance_id` | Recovery Claim Lease | string | 标识当前持有 Recovery Claim Lease 的实例。 | §11.7 |
+| `hop_state_version` | Hop 状态转移表 | integer | 标识 Hop 状态转移所对应的状态版本。 | §6.3 |
+| `idempotency_descriptor` | 无歧义编码 | object | 描述用于确定幂等身份的编码输入。 | §3.3.2 |
+| `implementation_note` | Reviewer 记忆隔离 | string | 保存实现说明文本。 | §4.8.1 |
+| `max_attempts` | Hop 结果与 Action Result 区别 | integer | 指定一次操作允许的最大尝试次数。 | §6.13 |
+| `max_timeout_seconds` | Test Plan 结构 | integer | 指定 Test Plan 允许的最大超时秒数。 | §5.3.3.5 |
+| `memory_bytes` | Test Plan 结构 | integer | 指定 Test Plan 可使用的内存字节数。 | §5.3.3.5 |
+| `merge_gate_principal_id` | Merge Authorization | string | 标识执行 Merge Gate 授权的主体。 | §7.2.5 |
+| `merged_pr_head_sha` | 可执行 MERGED 判定 | string | 标识被判定为 MERGED 的 PR Head SHA。 | §7.2.8 |
+| `message_ids` | 跨 Session 读取审计 | array | 列出本次跨 Session 读取涉及的消息标识。 | §9.4.3 |
+| `new_count` | Patch Reference 协议 | integer | 指定新文件区域的行数。 | §5.3.3.2 |
+| `new_start` | Patch Reference 协议 | integer | 指定新文件区域的起始行号。 | §5.3.3.2 |
+| `next_attempt_reservation` | 结果分类与统一判定规则 | object | 描述下一次尝试所需的预算预留。 | §5.3.1.1 |
+| `next_attempt_reserved_budget` | Hop 结果与 Action Result 区别 | number | 表示为下一次尝试预留的预算量。 | §6.13 |
+| `normalized_error_class` | Error Fingerprint | string | 表示经过规范化处理的错误类别。 | §8.2.6 |
+| `normalized_pack_without_pack_hash` | Hash 计算步骤 | object | 表示计算 pack hash 前移除 pack hash 字段后的规范化 Pack。 | §4.11.10 |
+| `old_count` | Patch Reference 协议 | integer | 指定旧文件区域的行数。 | §5.3.3.2 |
+| `old_start` | Patch Reference 协议 | integer | 指定旧文件区域的起始行号。 | §5.3.3.2 |
+| `original_payload_digest` | 结果分类与统一判定规则 | string | 标识原始请求载荷的摘要值。 | §5.3.1.1 |
+| `original_retry_identity` | 结果分类与统一判定规则 | string | 标识原始重试操作的身份。 | §5.3.1.1 |
+| `outbox_id` | Outbox 与状态原子性 | string | 标识一条 Outbox 记录。 | §11.10 |
+| `owner_authority_id` | Owner Acceptance | string | 标识执行 Owner Acceptance 的 Owner 权威主体。 | §7.3.2 |
+| `patch_bytes` | Patch Reference 协议 | string | 保存 Patch 内容的字节表示。 | §5.3.3.2 |
+| `processed_at` | Event Outbox 与消费回执 | string | 记录 Outbox 事件被消费者处理的时间。 | §3.6 |
+| `published_at` | Outbox 与状态原子性 | string | 记录 Outbox 事件被发布的时间。 | §11.10 |
+| `read_at` | ContextPack 读取接口 | string | 记录 ContextPack 被读取的时间。 | §4.15 |
+| `read_audit_id` | 跨 Session 读取审计 | string | 标识一条跨 Session 读取审计记录。 | §9.4.3 |
+| `recorded_at` | Reservation 唯一关联 | string | 记录 Reservation 关联信息被记录的时间。 | §5.4.8 |
+| `registered_retryable_error_classes` | 结果分类与统一判定规则 | array | 列出已注册为可重试的错误类别。 | §5.3.1.1 |
+| `remaining_budget` | 结果分类与统一判定规则 | number | 表示当前操作剩余的可用预算量。 | §5.3.1.1 |
+| `remaining_hop_seconds` | 工具等待适配 | integer | 表示当前 Hop 剩余的执行秒数。 | §8.1.1 |
+| `repository_anchor_ref` | ContextPack 编译接口 | string | 引用 ContextPack 编译所依据的仓库锚点。 | §4.14 |
+| `request_submitted` | 重投递与 execution.unknown | boolean | 表示请求是否已提交给执行端。 | §3.4 |
+| `requested_by_principal_id` | Escalation Request | string | 标识发起 Escalation Request 的主体。 | §7.3.1 |
+| `requested_by_role` | Escalation Request | string | 标识发起 Escalation Request 的主体角色。 | §7.3.1 |
+| `requested_depth` | Spawn 权限 | integer | 指定 Spawn 请求申请的深度。 | §9.5 |
+| `requested_reservation_dimension` | Budget 争用 | string | 标识请求预留预算所针对的维度。 | §8.7 |
+| `requested_wait_seconds` | 工具等待适配 | integer | 指定工具请求等待的秒数。 | §8.1.1 |
+| `required_check_contexts` | Required Checks 权威来源 | array | 列出权威 Required Checks 所需的检查上下文。 | §7.2.2 |
+| `required_check_names` | Required Checks 权威来源 | array | 列出权威来源要求通过的检查名称。 | §7.2.2 |
+| `required_checks_digest` | Merge Authorization | string | 标识授权所依据的 Required Checks 集合摘要。 | §7.2.5 |
+| `required_human_action` | Owner Acceptance | string | 指定完成 Owner Acceptance 所要求的人类操作。 | §7.3.2 |
+| `required_status_policy` | Required Checks 权威来源 | object | 描述 Required Checks 所适用的状态策略。 | §7.2.2 |
+| `resolution_evidence_refs` | Recovery Record 关闭条件 | array | 引用用于证明 Recovery Record 可关闭的解决证据。 | §3.4.7 |
+| `result_digest` | Event Outbox 与消费回执 | string | 标识事件消费结果的摘要值。 | §3.6 |
+| `retry_attempt_count` | 结果分类与统一判定规则 | integer | 记录当前操作已执行的重试次数。 | §5.3.1.1 |
+| `retry_identity` | 结果分类与统一判定规则 | string | 标识当前重试操作的身份。 | §5.3.1.1 |
+| `retry_limit` | 结果分类与统一判定规则 | integer | 指定当前操作允许的重试次数上限。 | §5.3.1.1 |
+| `reviewed_at` | verdict | string | 记录 verdict 被审查的时间。 | §5.3.5 |
+| `reviewer_session_id` | verdict | string | 标识产生 verdict 的 Reviewer Session。 | §5.3.5 |
+| `revocation_digest` | Revoke 语义 | string | 标识撤销记录或撤销内容的摘要值。 | §9.3.7 |
+| `revocation_state` | 角色隔离不变量 | string | 表示主体授权或访问关系的撤销状态。 | §2.7 |
+| `ruleset_id` | Required Checks 权威来源 | string | 标识提供 Required Checks 权威规则的 Ruleset。 | §7.2.2 |
+| `ruleset_revision` | Required Checks 权威来源 | string | 标识 Required Checks 权威 Ruleset 的修订版本。 | §7.2.2 |
+| `schema_version_context_pack` | 双仓版本锁 | string | 标识 ContextPack Schema 的版本号。 | §10.4.2 |
+| `schema_version_decision` | 双仓版本锁 | string | 标识 Decision Schema 的版本号。 | §10.4.2 |
+| `schema_version_event` | 双仓版本锁 | string | 标识 Event Schema 的版本号。 | §10.4.2 |
+| `session_id` | 跨 Session 读取审计 | string | 标识本次跨 Session 读取所涉及的目标 Session。 | §9.4.3 |
+| `session_owner_principal_id` | Session Owner 隔离 | string | 标识目标 Session 的所有者主体。 | §9.4.2 |
+| `snapshot_digest` | Required Checks 权威来源 | string | 标识 Required Checks 权威快照的摘要值。 | §7.2.2 |
+| `source_record_refs` | ContextPack 编译接口 | array | 引用参与 ContextPack 编译的源记录。 | §4.14 |
+| `source_uri` | Required Checks 权威来源 | string | 指向 Required Checks 权威来源的位置。 | §7.2.2 |
+| `state_version_new` | 单调棘轮不变量 | integer | 表示状态转移后的新状态版本。 | §2.4 |
+| `state_version_old` | 单调棘轮不变量 | integer | 表示状态转移前的旧状态版本。 | §2.4 |
+| `supersedes_event_id` | 合法状态转移 | string | 标识被当前事件取代的前序事件。 | §3.2.2 |
+| `usage_receipt_id` | Reservation 唯一关联 | string | 标识与 Reservation 唯一关联的 Usage Receipt。 | §5.4.8 |
+| `usage_source` | Reservation 唯一关联 | string | 标识 Usage Receipt 所依据的用量来源。 | §5.4.8 |
+| `validation_receipt_id` | ContextPack 编译接口 | string | 标识 ContextPack 编译或校验产生的 Validation Receipt。 | §4.14 |
+| `wait_timeout` | 工具等待适配 | integer | 指定工具等待操作的超时秒数。 | §8.1.1 |
+
+# 16C. Appendix F：Schema 嵌套必填字段定义
+
+| 字段名 | 所属 Schema 路径 | 类型 | 语义 | 正文对应章节 |
+|---|---|---|---|---|
+| `event_types` | SO-MA-HOP Event：`$defs/resumeFilter`；SO-MA-HOP Decision：`$defs/waitForEventParameters/properties/event_filter` | string[] | 指定恢复筛选或等待事件筛选所接受的事件类型集合；字段必须存在，不允许缺省。 | 正文缺定义，需在 §3.1.2 补齐 |
+| `execution_actions` | SO-MA-HOP Decision：`properties/budget_reservation` | integer | 记录本次预算预留所覆盖的执行 Action 数量；字段必须存在，不允许缺省。 | §5.4 Budget Reservation |
+| `input_tokens` | SO-MA-HOP Decision：`properties/budget_reservation` | integer | 记录本次预算预留中输入 Token 的数量；字段必须存在，不允许缺省。 | §5.4 Budget Reservation |
+| `output_tokens` | SO-MA-HOP Decision：`properties/budget_reservation` | integer | 记录本次预算预留中输出 Token 的数量；字段必须存在，不允许缺省。 | §5.4 Budget Reservation |
+| `phase_note` | SO-MA-HOP Decision：`$defs/recordProgressParameters/properties/state_delta` | string | 说明本次进度记录对应的阶段变化或阶段状态；字段必须存在，不允许缺省。 | 正文缺定义，需在 §6.13 补齐 |
+| `previous_hop_id` | SO-MA-HOP ContextPack：`properties/previous_hop_summary` | string | 标识前序 Hop Summary 所对应的 Hop；字段必须存在，不允许缺省。 | 正文缺定义，需在 §4.4 补齐 |
+| `progress_ref` | SO-MA-HOP Decision：required 链 | string | 引用本次 Decision 所依据或记录的进度信息；字段必须存在，不允许缺省。 | 正文缺定义，需在 §6.13 补齐 |
+| `scope_kind` | SO-MA-HOP AbandonmentPolicy：`properties/work_item_scope` | string | 指定 AbandonmentPolicy 中 work item 适用范围的类别；字段必须存在，不允许缺省。 | §7.4.3 策略适用性 |
+| `tool_calls` | SO-MA-HOP Decision：required 链 | array | 列出本次 Decision 涉及的工具调用；字段必须存在，不允许缺省。 | 正文缺定义，需在 §6.13 补齐 |
+| `work_item_ids` | SO-MA-HOP AbandonmentPolicy：`properties/work_item_scope` | string[] | 列出该 work item scope 明确涵盖的 Work Item 标识；字段必须存在，不允许缺省。 | §7.4.3 策略适用性 |
 
 # 17. Protocol Freeze Criteria
 
