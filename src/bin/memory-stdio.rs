@@ -59,6 +59,15 @@ impl Failure {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    let require_capability = capability_required();
+    let capability_key_path = match capability_key_path() {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("memory-stdio: {message}");
+            std::process::exit(2);
+        }
+    };
+
     let db_path = match database_path() {
         Ok(path) => path,
         Err(message) => {
@@ -107,7 +116,16 @@ async fn main() {
                     format!("JSON nesting exceeds {MAX_JSON_DEPTH} levels"),
                 ),
             ),
-            Ok(request) => handle(request, &db_path, &mut storage).await,
+            Ok(request) => {
+                handle(
+                    request,
+                    &db_path,
+                    &mut storage,
+                    capability_key_path.as_deref(),
+                    require_capability,
+                )
+                .await
+            }
             Err(error) => error_response(
                 "",
                 &Failure::new(
@@ -207,6 +225,47 @@ fn read_request() -> std::io::Result<String> {
     })
 }
 
+fn capability_required() -> bool {
+    let flag_enabled = std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--require-capability");
+
+    let env_enabled = std::env::var("MA_REQUIRE_CAPABILITY").is_ok_and(|value| value == "1");
+
+    flag_enabled || env_enabled
+}
+
+fn capability_key_path() -> Result<Option<String>, String> {
+    let mut args = std::env::args().skip(1);
+    let mut from_flag = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--capability-key-file" => {
+                from_flag =
+                    Some(args.next().ok_or_else(|| {
+                        "--capability-key-file requires a path argument".to_owned()
+                    })?);
+            }
+            other if other.starts_with("--capability-key-file=") => {
+                from_flag = Some(other["--capability-key-file=".len()..].to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    let path = match from_flag {
+        Some(path) => Some(path),
+        None => std::env::var("MA_CAPABILITY_KEY_FILE")
+            .ok()
+            .filter(|value| !value.trim().is_empty()),
+    };
+
+    // Deliberately do not validate or open the key path here.
+    // Legacy v0.1 requests without capability must not depend on key setup.
+    Ok(path)
+}
+
 /// Resolves the SQLite path: `--db <path>` wins, `MA_SQLITE_PATH` is the fallback.
 ///
 /// The contract requires an absolute path so the working directory can never
@@ -225,6 +284,13 @@ fn database_path() -> Result<String, String> {
             other if other.starts_with("--db=") => {
                 from_flag = Some(other["--db=".len()..].to_owned());
             }
+            "--capability-key-file" => {
+                let _ = args
+                    .next()
+                    .ok_or_else(|| "--capability-key-file requires a path argument".to_owned())?;
+            }
+            other if other.starts_with("--capability-key-file=") => {}
+            "--require-capability" => {}
             other => return Err(format!("unrecognized argument: {other}")),
         }
     }
@@ -272,7 +338,13 @@ fn is_retryable(code: &str) -> bool {
     matches!(code, "ADAPTER_UNAVAILABLE" | "ADAPTER_TIMEOUT")
 }
 
-async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorage>) -> Value {
+async fn handle(
+    request: Value,
+    db_path: &str,
+    storage: &mut Option<SqliteStorage>,
+    capability_key_path: Option<&str>,
+    require_capability: bool,
+) -> Value {
     let Some(object) = request.as_object() else {
         return error_response(
             "",
@@ -293,6 +365,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     };
+
+    // Contract support is independent of capability-key configuration.
     if version != CONTRACT_VERSION {
         return error_response(
             request_id,
@@ -302,6 +376,7 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     }
+
     if request_id.trim().is_empty() {
         return error_response(
             "",
@@ -316,6 +391,60 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             "",
             &Failure::new("INVALID_REQUEST", "request_id exceeds the 128-byte limit"),
         );
+    }
+
+    let has_capability = object.contains_key("capability");
+
+    if require_capability && !has_capability {
+        return error_response(
+            request_id,
+            &Failure::new(
+                "CAPABILITY_MISSING",
+                "this deployment requires a capability for every request",
+            ),
+        );
+    }
+
+    // A capability-bearing request is always verified, even when the
+    // deployment is in legacy-compatible mode. Only a request with no
+    // capability and require_capability=false takes the original v0.1 path.
+    if has_capability {
+        let Some(key_path) = capability_key_path else {
+            return error_response(
+                request_id,
+                &Failure::new(
+                    "CAPABILITY_KEY_UNAVAILABLE",
+                    "capability verification key is unavailable",
+                ),
+            );
+        };
+
+        if !std::path::Path::new(key_path).is_absolute() {
+            return error_response(
+                request_id,
+                &Failure::new(
+                    "CAPABILITY_KEY_UNAVAILABLE",
+                    "capability verification key is unavailable",
+                ),
+            );
+        }
+
+        let key = match std::fs::read(key_path) {
+            Ok(key) => key,
+            Err(_) => {
+                return error_response(
+                    request_id,
+                    &Failure::new(
+                        "CAPABILITY_KEY_UNAVAILABLE",
+                        "capability verification key is unavailable",
+                    ),
+                );
+            }
+        };
+
+        if let Err(failure) = ai_memory_adapter::capability::authorize_request(&request, &key) {
+            return error_response(request_id, &Failure::new(failure.code, failure.message));
+        }
     }
 
     let Some(operation) = object.get("operation").and_then(Value::as_str) else {

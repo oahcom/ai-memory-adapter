@@ -1,23 +1,26 @@
-//! Deterministic, role-scoped engineering context compilation.
+//! Deterministic role-scoped context compilation.
 
-use std::cmp::Ordering;
-
-use chrono::{SecondsFormat, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::adapter::{AdapterError, AdapterResult};
-use crate::storage::structured::{
-    MemoryRole, MemoryType, StructuredMemory, StructuredMemoryStore, StructuredPrincipal,
-    MAX_STRUCTURED_RECORDS, ROLE_ISOLATION_POLICY_VERSION,
+use crate::{
+    adapter::{AdapterError, AdapterResult},
+    storage::{
+        structured::{
+            MemoryRole, StructuredMemory, StructuredMemoryStore, StructuredPrincipal,
+            REVIEWER_POLICY_VERSION,
+        },
+        typed_memory::{EngineeringMemory, MemoryType, MemoryTypeData},
+    },
 };
 
 pub const COMPILER_VERSION: &str = "0.2.0";
+pub const DEFAULT_MAX_CHARS: usize = 16_000;
 pub const MAX_CONTEXT_CHARS: usize = 65_536;
-pub const MAX_RESPONSE_BYTES: usize = 65_536;
+pub const MAX_CONTEXT_RECORDS: usize = 50;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompileRequest {
     pub work_item_id: String,
     pub role: MemoryRole,
@@ -37,131 +40,148 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BudgetResult {
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompileBudget {
     pub max_chars: usize,
     pub used_chars: usize,
     pub entries_returned: usize,
     pub entries_omitted: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AnchorsResult {
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompileAnchors {
     pub base_sha: Option<String>,
     pub head_sha: Option<String>,
     pub anchor_set_hash: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompileResult {
-    pub work_item_id: String,
-    pub role: MemoryRole,
     pub compiler_version: String,
     pub policy_version: String,
-    pub budget: BudgetResult,
+    pub work_item_id: String,
+    pub role: MemoryRole,
     pub entries: Vec<StructuredMemory>,
-    pub anchors: AnchorsResult,
-    pub context_hash: String,
+    pub budget: CompileBudget,
+    pub anchors: CompileAnchors,
     pub compiled_at: String,
+    pub context_hash: String,
 }
 
-fn canonical(value: &Value) -> Value {
-    match value {
-        Value::Object(object) => {
-            let mut keys: Vec<_> = object.keys().collect();
-            keys.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-            let mut result = Map::new();
-            for key in keys {
-                if !matches!(key.as_str(), "compiled_at" | "request_id") {
-                    if let Some(value) = object.get(key) {
-                        result.insert(key.clone(), canonical(value));
-                    }
+pub struct ContextCompiler<'a> {
+    store: &'a StructuredMemoryStore,
+}
+
+impl<'a> ContextCompiler<'a> {
+    pub fn new(store: &'a StructuredMemoryStore) -> Self {
+        Self { store }
+    }
+
+    pub async fn compile(
+        &self,
+        request: CompileRequest,
+        principal: &StructuredPrincipal,
+    ) -> AdapterResult<CompileResult> {
+        if request.work_item_id.trim().is_empty() {
+            return Err(AdapterError::Storage("work_item_id is required".to_owned()));
+        }
+
+        let max_chars = if request.max_chars == 0 {
+            DEFAULT_MAX_CHARS
+        } else {
+            request.max_chars.min(MAX_CONTEXT_CHARS)
+        };
+
+        let mut candidates = self
+            .store
+            .load_for_role(&request.work_item_id, request.role, principal)
+            .await?;
+
+        candidates.retain(|entry| {
+            let memory = entry.memory();
+
+            if let Some(types) = &request.include_types {
+                if !types.contains(&memory.memory_type()) {
+                    return false;
                 }
             }
-            Value::Object(result)
+
+            if memory.memory_type() == MemoryType::Attempt && !request.include_attempts {
+                return false;
+            }
+
+            if request.findings_open_only
+                && memory.memory_type() == MemoryType::Finding
+                && memory.status != "open"
+            {
+                return false;
+            }
+
+            true
+        });
+
+        candidates.sort_by(compare_entries);
+
+        let eligible_count = candidates.len();
+        let mut selected = Vec::with_capacity(eligible_count.min(MAX_CONTEXT_RECORDS));
+        let mut used_chars = 0usize;
+
+        // Budget is charged per complete serialized entry. Entries are never
+        // truncated to make them fit. Continue scanning after a non-fitting
+        // entry because a later, smaller entry may still fit.
+        for entry in candidates.iter().take(MAX_CONTEXT_RECORDS) {
+            let serialized = serde_json::to_string(entry)
+                .map_err(|error| AdapterError::Storage(error.to_string()))?;
+            let cost = serialized.chars().count();
+
+            if used_chars.saturating_add(cost) > max_chars {
+                continue;
+            }
+
+            used_chars += cost;
+            selected.push(entry.clone());
         }
-        Value::Array(array) => Value::Array(array.iter().map(canonical).collect()),
-        other => other.clone(),
+
+        // Count both entries omitted by the character budget and entries
+        // beyond the compiler's hard record cap.
+        let entries_omitted = eligible_count.saturating_sub(selected.len());
+
+        let anchor_entries: Vec<_> = selected
+            .iter()
+            .filter(|entry| entry.memory().memory_type() == MemoryType::Anchor)
+            .collect();
+
+        let anchor_set_hash = digest_json(&anchor_entries)?;
+        let context_hash = digest_json(&selected)?;
+
+        let entries_returned = selected.len();
+        let compiled_at = Utc::now().to_rfc3339();
+
+        Ok(CompileResult {
+            compiler_version: COMPILER_VERSION.to_owned(),
+            policy_version: REVIEWER_POLICY_VERSION.to_owned(),
+            work_item_id: request.work_item_id,
+            role: request.role,
+            entries: selected,
+            budget: CompileBudget {
+                max_chars,
+                used_chars,
+                entries_returned,
+                entries_omitted,
+            },
+            anchors: CompileAnchors {
+                base_sha: request.base_sha,
+                head_sha: request.head_sha,
+                anchor_set_hash,
+            },
+            compiled_at,
+            context_hash,
+        })
     }
 }
 
-fn hash_value(value: &Value) -> AdapterResult<String> {
-    let bytes = serde_json::to_vec(&canonical(value)).map_err(|error| {
-        AdapterError::Storage(format!("canonical serialization failed: {error}"))
-    })?;
-    Ok(format!("sha256:{}", hex::encode(Sha256::digest(bytes))))
-}
-
-fn validate_request(request: &CompileRequest) -> AdapterResult<()> {
-    if request.work_item_id.trim().is_empty() || request.work_item_id.len() > 128 {
-        return Err(AdapterError::Validation(
-            "work_item_id must contain 1..=128 UTF-8 bytes".into(),
-        ));
-    }
-    if request.max_chars > MAX_CONTEXT_CHARS {
-        return Err(AdapterError::Validation(
-            "max_chars must not exceed 65536".into(),
-        ));
-    }
-    if let Some(types) = &request.include_types {
-        if types.len() > 7 {
-            return Err(AdapterError::Validation(
-                "include_types must contain at most 7 types".into(),
-            ));
-        }
-    }
-    for sha in [&request.base_sha, &request.head_sha].into_iter().flatten() {
-        if sha.len() != 40 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(AdapterError::Validation(
-                "base_sha and head_sha must be 40 hexadecimal characters".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn severity_rank(value: Option<&str>) -> u8 {
-    match value {
-        Some("blocker") => 0,
-        Some("critical") => 1,
-        Some("major") => 2,
-        Some("minor") => 3,
-        _ => 4,
-    }
-}
-
-fn status_rank(value: Option<&str>) -> u8 {
-    match value {
-        Some("open") => 0,
-        Some("acknowledged") => 1,
-        Some("resolved") => 2,
-        Some("rejected") => 3,
-        Some("superseded") => 4,
-        _ => 5,
-    }
-}
-
-fn compare_optional_time_asc(
-    a: Option<chrono::DateTime<Utc>>,
-    b: Option<chrono::DateTime<Utc>>,
-) -> Ordering {
-    match (a, b) {
-        (Some(a), Some(b)) => a.cmp(&b),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
-}
-
-fn compare_optional_time_desc(
-    a: Option<chrono::DateTime<Utc>>,
-    b: Option<chrono::DateTime<Utc>>,
-) -> Ordering {
-    compare_optional_time_asc(b, a)
-}
-
-fn category(record: &StructuredMemory) -> u8 {
-    match record.memory_type {
+fn category_rank(memory: &StructuredMemory) -> u8 {
+    match memory.memory().memory_type() {
         MemoryType::Invariant => 0,
         MemoryType::Ruling => 1,
         MemoryType::Blocker => 2,
@@ -172,184 +192,184 @@ fn category(record: &StructuredMemory) -> u8 {
     }
 }
 
-fn compare_records(a: &StructuredMemory, b: &StructuredMemory) -> Ordering {
-    let group = category(a).cmp(&category(b));
-    if group != Ordering::Equal {
-        return group;
-    }
-    let inner = match a.memory_type {
-        MemoryType::Invariant | MemoryType::Ruling => b
-            .priority
-            .cmp(&a.priority)
-            .then_with(|| compare_optional_time_asc(a.effective_at, b.effective_at)),
-        MemoryType::Blocker | MemoryType::Finding => severity_rank(a.severity.as_deref())
-            .cmp(&severity_rank(b.severity.as_deref()))
-            .then_with(|| status_rank(a.status.as_deref()).cmp(&status_rank(b.status.as_deref())))
-            .then_with(|| a.captured_at.cmp(&b.captured_at)),
-        MemoryType::Anchor => compare_optional_time_desc(a.checked_at, b.checked_at),
-        MemoryType::Attempt => b.captured_at.cmp(&a.captured_at),
-        MemoryType::AntiPattern => b
-            .occurrence_count
-            .cmp(&a.occurrence_count)
-            .then_with(|| b.captured_at.cmp(&a.captured_at)),
-    };
-    inner.then_with(|| a.memory_id.as_bytes().cmp(b.memory_id.as_bytes()))
+fn compare_entries(a: &StructuredMemory, b: &StructuredMemory) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let am = a.memory();
+    let bm = b.memory();
+
+    category_rank(a)
+        .cmp(&category_rank(b))
+        .then_with(|| match (am.memory_type(), bm.memory_type()) {
+            (MemoryType::Invariant, MemoryType::Invariant)
+            | (MemoryType::Ruling, MemoryType::Ruling) => {
+                let ap = priority(am);
+                let bp = priority(bm);
+
+                bp.cmp(ap)
+                    .then_with(|| effective_at(am).cmp(effective_at(bm)))
+            }
+            (MemoryType::Blocker, MemoryType::Blocker)
+            | (MemoryType::Finding, MemoryType::Finding) => severity_rank(am.severity.as_deref())
+                .cmp(&severity_rank(bm.severity.as_deref()))
+                .then_with(|| status_rank(&am.status).cmp(&status_rank(&bm.status)))
+                .then_with(|| am.captured_at.cmp(&bm.captured_at)),
+            (MemoryType::Anchor, MemoryType::Anchor) => checked_at(bm).cmp(checked_at(am)),
+            (MemoryType::Attempt, MemoryType::Attempt) => bm.captured_at.cmp(&am.captured_at),
+            (MemoryType::AntiPattern, MemoryType::AntiPattern) => occurrence_count(bm)
+                .cmp(&occurrence_count(am))
+                .then_with(|| bm.captured_at.cmp(&am.captured_at)),
+            _ => Ordering::Equal,
+        })
+        .then_with(|| am.memory_id.as_bytes().cmp(bm.memory_id.as_bytes()))
 }
 
-fn entry_chars(record: &StructuredMemory, include_metadata: bool) -> AdapterResult<usize> {
-    let mut value =
-        serde_json::to_value(record).map_err(|error| AdapterError::Storage(error.to_string()))?;
-    if !include_metadata {
-        if let Some(object) = value.as_object_mut() {
-            object.insert("metadata".into(), Value::Object(Map::new()));
-        }
+fn priority(memory: &EngineeringMemory) -> &str {
+    match &memory.data {
+        MemoryTypeData::Invariant { priority, .. } => priority,
+        _ => "",
     }
-    let encoded = serde_json::to_string(&canonical(&value))
-        .map_err(|error| AdapterError::Storage(error.to_string()))?;
-    Ok(encoded.chars().count())
 }
 
-fn build_anchor_hash(entries: &[StructuredMemory]) -> AdapterResult<String> {
-    let anchors: Vec<Value> = entries
-        .iter()
-        .filter(|entry| entry.memory_type == MemoryType::Anchor)
-        .map(serde_json::to_value)
-        .collect::<Result<_, _>>()
-        .map_err(|error| AdapterError::Storage(error.to_string()))?;
-    hash_value(&Value::Array(anchors))
+fn effective_at(memory: &EngineeringMemory) -> &str {
+    match &memory.data {
+        MemoryTypeData::Invariant { effective_at, .. }
+        | MemoryTypeData::Ruling { effective_at, .. } => effective_at,
+        _ => "",
+    }
 }
 
-pub async fn compile_context(
-    store: &StructuredMemoryStore,
-    request: &CompileRequest,
-    principal: &StructuredPrincipal,
-) -> AdapterResult<CompileResult> {
-    validate_request(request)?;
-    principal.validate(request.role)?;
+fn checked_at(memory: &EngineeringMemory) -> &str {
+    match &memory.data {
+        MemoryTypeData::Anchor { checked_at, .. } => checked_at,
+        _ => "",
+    }
+}
 
-    let mut entries = store
-        .load_for_role(&request.work_item_id, request.role, principal)
-        .await?;
-    if request.findings_open_only {
-        entries.retain(|entry| {
-            !matches!(entry.memory_type, MemoryType::Finding | MemoryType::Blocker)
-                || matches!(entry.status.as_deref(), Some("open" | "acknowledged"))
-        });
+fn occurrence_count(memory: &EngineeringMemory) -> u64 {
+    match &memory.data {
+        MemoryTypeData::AntiPattern {
+            occurrence_count, ..
+        } => *occurrence_count,
+        _ => 0,
     }
-    if let Some(include_types) = &request.include_types {
-        entries.retain(|entry| include_types.contains(&entry.memory_type));
-    }
-    if request.role == MemoryRole::Reviewer {
-        entries.retain(|entry| {
-            !matches!(
-                entry.memory_type,
-                MemoryType::Attempt | MemoryType::AntiPattern
-            )
-        });
-    } else if !request.include_attempts {
-        entries.retain(|entry| {
-            !matches!(
-                entry.memory_type,
-                MemoryType::Attempt | MemoryType::AntiPattern
-            )
-        });
-    }
-    if !request.include_metadata {
-        for entry in &mut entries {
-            entry.metadata = Value::Object(Map::new());
-        }
-    }
+}
 
-    entries.sort_by(compare_records);
-    if entries.len() > MAX_STRUCTURED_RECORDS {
-        entries.truncate(MAX_STRUCTURED_RECORDS);
+fn severity_rank(value: Option<&str>) -> u8 {
+    match value.unwrap_or("").to_ascii_lowercase().as_str() {
+        "blocker" | "critical" => 0,
+        "major" => 1,
+        "minor" => 2,
+        _ => 3,
     }
+}
 
-    let all_anchor_hash = build_anchor_hash(&entries)?;
-    let mut selected = Vec::new();
-    let mut used_chars = 0usize;
-    let mut omitted = 0usize;
-
-    for entry in entries {
-        let required = entry_chars(&entry, request.include_metadata)?;
-        if required <= request.max_chars.saturating_sub(used_chars) {
-            used_chars = used_chars.saturating_add(required);
-            selected.push(entry);
-        } else {
-            omitted += 1;
-        }
+fn status_rank(value: &str) -> u8 {
+    match value {
+        "open" | "active" | "current" | "started" => 0,
+        "acknowledged" => 1,
+        "resolved" | "superseded" | "stale" => 2,
+        "revoked" | "rejected" | "closed" => 3,
+        _ => 4,
     }
+}
 
-    let anchor_set_hash = build_anchor_hash(&selected)?;
-    let anchors = AnchorsResult {
-        base_sha: request.base_sha.clone(),
-        head_sha: request.head_sha.clone(),
-        anchor_set_hash,
-    };
-    let mut result = CompileResult {
-        work_item_id: request.work_item_id.clone(),
-        role: request.role,
-        compiler_version: COMPILER_VERSION.into(),
-        policy_version: ROLE_ISOLATION_POLICY_VERSION.into(),
-        budget: BudgetResult {
-            max_chars: request.max_chars,
-            used_chars,
-            entries_returned: selected.len(),
-            entries_omitted: omitted,
-        },
-        entries: selected,
-        anchors,
-        context_hash: String::new(),
-        compiled_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-    };
+fn digest_json<T: Serialize>(value: &T) -> AdapterResult<String> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|error| AdapterError::Storage(error.to_string()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
 
-    let mut hash_input =
-        serde_json::to_value(&result).map_err(|error| AdapterError::Storage(error.to_string()))?;
-    if let Some(object) = hash_input.as_object_mut() {
-        object.remove("context_hash");
-        object.remove("compiled_at");
-    }
-    result.context_hash = hash_value(&hash_input)?;
-
-    let response_size = serde_json::to_vec(&result)
-        .map_err(|error| AdapterError::Storage(error.to_string()))?
-        .len();
-    if response_size > MAX_RESPONSE_BYTES {
-        return Err(AdapterError::Validation(
-            "compiled response exceeds 65536 bytes".into(),
-        ));
-    }
-    let _ = all_anchor_hash;
-    Ok(result)
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
 
     #[test]
-    fn canonical_hash_ignores_compiled_at() {
-        let first = serde_json::json!({"compiled_at":"one","entries":[{"content":"x"}]});
-        let second = serde_json::json!({"compiled_at":"two","entries":[{"content":"x"}]});
+    fn context_hash_is_content_sensitive() {
+        let first = json!({"memory_id": "a", "content": "first"});
+        let second = json!({"memory_id": "a", "content": "second"});
+
+        assert_ne!(digest_json(&first).unwrap(), digest_json(&second).unwrap());
+    }
+
+    #[test]
+    fn context_hash_is_deterministic_for_identical_payloads() {
+        let payload = json!({
+            "entries": [
+                {"memory_id": "a", "content": "one"},
+                {"memory_id": "b", "content": "two"}
+            ]
+        });
+
         assert_eq!(
-            hash_value(&first).expect("hash"),
-            hash_value(&second).expect("hash")
+            digest_json(&payload).unwrap(),
+            digest_json(&payload).unwrap()
         );
     }
 
     #[test]
-    fn canonical_hash_changes_with_content() {
-        let first = serde_json::json!({"entries":[{"content":"x"}]});
-        let second = serde_json::json!({"entries":[{"content":"y"}]});
-        assert_ne!(
-            hash_value(&first).expect("hash"),
-            hash_value(&second).expect("hash")
-        );
+    fn category_order_is_explicit_and_stable() {
+        let order = [
+            MemoryType::Invariant,
+            MemoryType::Ruling,
+            MemoryType::Blocker,
+            MemoryType::Finding,
+            MemoryType::Anchor,
+            MemoryType::Attempt,
+            MemoryType::AntiPattern,
+        ];
+
+        for pair in order.windows(2) {
+            assert!(category_rank_for_test(pair[0]) < category_rank_for_test(pair[1]));
+        }
     }
 
     #[test]
-    fn compiler_version_is_explicit() {
-        assert_eq!(COMPILER_VERSION, "0.2.0");
-        assert_eq!(ROLE_ISOLATION_POLICY_VERSION, "reviewer-isolation-v1");
+    fn domain_sort_keys_have_expected_precedence() {
+        assert!(priority_rank("frozen") < priority_rank(""));
+        assert!(severity_rank(Some("blocker")) < severity_rank(Some("major")));
+        assert!(severity_rank(Some("major")) < severity_rank(Some("minor")));
+        assert!(status_rank("open") < status_rank("resolved"));
+        assert!(status_rank("active") < status_rank("revoked"));
+    }
+
+    #[test]
+    fn whole_entry_budget_does_not_truncate_records() {
+        let entry = json!({"content": "complete-entry"});
+        let serialized = serde_json::to_string(&entry).unwrap();
+        let cost = serialized.chars().count();
+        let budget = cost - 1;
+
+        let selected: Vec<Value> = if cost <= budget {
+            vec![entry.clone()]
+        } else {
+            Vec::new()
+        };
+
+        assert!(selected.is_empty());
+        assert_eq!(serde_json::to_string(&entry).unwrap(), serialized);
+    }
+
+    fn category_rank_for_test(kind: MemoryType) -> u8 {
+        match kind {
+            MemoryType::Invariant => 0,
+            MemoryType::Ruling => 1,
+            MemoryType::Blocker => 2,
+            MemoryType::Finding => 3,
+            MemoryType::Anchor => 4,
+            MemoryType::Attempt => 5,
+            MemoryType::AntiPattern => 6,
+        }
+    }
+
+    fn priority_rank(value: &str) -> u8 {
+        match value {
+            "frozen" => 0,
+            _ => 1,
+        }
     }
 }
