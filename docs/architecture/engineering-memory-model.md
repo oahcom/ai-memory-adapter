@@ -534,7 +534,7 @@ idx_memories_last_accessed_id
 
 - 保留 `memories`。
 - 新增 `engineering_memories`。
-- 新增 `engineering_memory_receipts`。
+- 新增 `store_receipts`，按 §5.4 定义持久化 v0.2.1 typed Store 回执。
 - 视需要新增独立的来源审计或关系表。
 
 结构化记录不应被强行塞入 `memories.content` 后再依赖每个调用方解析自然语言。
@@ -556,9 +556,9 @@ engineering_memories
    +---- anti_pattern
    +---- anchor
 
-engineering_memory_receipts
+store_receipts
    |
-   +---- durable idempotency receipts
+   +---- durable v0.2.1 typed Store idempotency receipts
 ```
 
 ### 5.3 engineering_memories 建议字段
@@ -715,7 +715,7 @@ superseded_by
 
 **Migration 2：新增持久回执**
 
-- 新建 `engineering_memory_receipts`。
+- 新建 `store_receipts`，其字段和约束遵循 §5.4。
 - 增加唯一约束。
 - 验证记录和回执的事务一致性。
 
@@ -759,7 +759,7 @@ v0.2 store (typed envelope)
 engineering_memories
      |
      v
-engineering_memory_receipts
+store_receipts
 
 v0.2 retrieve
      |
@@ -1974,7 +1974,7 @@ SO 不得因为 MA 返回了一条记录，就跳过 WorkItem 作用域二次验
 
 ## NOTES
 
-1. OPEN: `engineering_memories` 和 `engineering_memory_receipts` 是推荐目标 Schema，当前 `origin/main` 尚未证明已经存在。
+1. OPEN: `engineering_memories` 是本文档描述的结构化记忆表；`store_receipts` 是 v0.2.1 typed Store 回执表。§5.4 定义了 `store_receipts` 的目标字段和约束，但当前 `origin/main` 尚未证明该回执 Schema 已完成持久化实现。结构化记忆表与契约中 `typed_memories` 的表名映射仍须在实现迁移中统一。
 2. OPEN: 最终 SQLite DDL 和迁移编号需要检查 B2 本地提交是否已经合并，避免重复迁移。
 3. OPEN: #46 持久幂等回执仍为开放 Issue，不能作为已经交付的能力。
 4. OPEN: SHA-256 和规范化 JSON 的具体 Rust 实现方式需要基于现有依赖评估。
