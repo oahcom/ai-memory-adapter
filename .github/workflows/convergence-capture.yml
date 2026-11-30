@@ -1,0 +1,145 @@
+name: Convergence Capture
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to capture
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve pull request target
+        id: target
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          DISPATCH_PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            pr="${WORKFLOW_RUN_PR:-}"
+          else
+            pr="${DISPATCH_PR:-}"
+          fi
+
+          if [[ -z "$pr" || "$pr" == "null" ]]; then
+            echo "pr=" >> "$GITHUB_OUTPUT"
+            echo "notice=workflow_run has no associated pull request; capture skipped" >> "$GITHUB_OUTPUT"
+            echo "::notice::This CI run was triggered by a push and has no pull_requests entry; skipping PR capture."
+            exit 0
+          fi
+
+          if ! [[ "$pr" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid pull request number: $pr" >&2
+            exit 1
+          fi
+
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python 3.12
+        if: steps.target.outputs.pr != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Capture pull request evidence
+        if: steps.target.outputs.pr != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python scripts/convergence_capture.py \
+            --pr "${{ steps.target.outputs.pr }}" \
+            --output-dir "$RUNNER_TEMP/convergence-capture" \
+            --delivery-id "workflow-run-${{ github.event.workflow_run.id || github.run_id }}-${{ github.run_attempt }}" \
+            --findings-file docs/convergence/findings.json \
+            --transitions-file docs/convergence/transitions.json
+
+      - name: Run Convergence Intake and Gate
+        if: steps.target.outputs.pr != ''
+        shell: bash
+        run: |
+          set -uo pipefail
+          snapshot_dir="$RUNNER_TEMP/convergence-capture"
+          gate_input="$RUNNER_TEMP/convergence-gate-input.json"
+
+          set +e
+          cargo run --quiet --bin convergence-intake -- \
+            --snapshot-dir "$snapshot_dir" \
+            --since "1970-01-01T00:00:00Z" \
+            --until "9999-12-31T23:59:59Z" \
+            --output "$gate_input"
+          intake_rc=$?
+          set -e
+
+          if (( intake_rc != 0 && intake_rc != 2 )); then
+            echo "::error::Convergence Intake failed with exit code $intake_rc"
+            exit "$intake_rc"
+          fi
+
+          set +e
+          cargo run --quiet --bin convergence-gate -- "$gate_input"
+          gate_rc=$?
+          set -e
+
+          echo "INTAKE_EXIT=$intake_rc"
+          echo "GATE_EXIT=$gate_rc"
+
+          if (( gate_rc == 1 )); then
+            echo "::error::Convergence Gate reported VIOLATION."
+            exit 1
+          fi
+
+          if (( gate_rc == 2 )); then
+            echo "::notice::Convergence evidence is INCOMPLETE; this is not a governance violation."
+            {
+              echo "## Convergence Capture"
+              echo
+              echo "Verdict: **INCOMPLETE**"
+              echo
+              echo "Evidence is not yet closed. INCOMPLETE is informational and does not fail this step."
+              echo
+              echo "- INTAKE_EXIT=$intake_rc"
+              echo "- GATE_EXIT=$gate_rc"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if (( gate_rc != 0 )); then
+            echo "::error::Convergence Gate failed with unexpected exit code $gate_rc"
+            exit "$gate_rc"
+          fi
+
+          {
+            echo "## Convergence Capture"
+            echo
+            echo "Verdict: **PASS**"
+            echo
+            echo "- INTAKE_EXIT=$intake_rc"
+            echo "- GATE_EXIT=$gate_rc"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload captured evidence
+        if: always() && steps.target.outputs.pr != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: convergence-capture-pr-${{ steps.target.outputs.pr }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/convergence-capture/
+          if-no-files-found: warn
+          retention-days: 30

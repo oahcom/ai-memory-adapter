@@ -26,6 +26,8 @@ jobs:
     - name: Test MA loop status auditor
       run: python scripts/test_loop_status.py
     - uses: actions-rust-lang/setup-rust-toolchain@v1
+    - name: Test Convergence Capture and Intake/Gate integration
+      run: python scripts/test_convergence_capture.py
     - run: cargo build --verbose
     - run: cargo test --verbose
     - run: cargo clippy --all-targets -- -D warnings

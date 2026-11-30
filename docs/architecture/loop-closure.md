@@ -327,6 +327,104 @@ No `chatgpt.job.*` or `chatgpt.session.*` API is assumed.
 
 No MCP call is made by this implementation.
 
+## 10A. Read-only SessionOps observation
+
+The read-side executor adds deterministic observation of SessionOps
+evidence without adding any SessionOps mutation capability.
+
+### Read port
+
+`SessionOpsReadPort` exposes exactly four operations:
+
+| Operation | Purpose |
+|---|---|
+| `work_item_get` | Read the authoritative work item by ID |
+| `work_item_list` | Cross-check the point observation against the list view |
+| `session_list` | Read sessions linked to the work item |
+| `session_context` | Read context for a selected linked session |
+
+The trait deliberately has no update, create, link, unlink, grant, revoke,
+or other write operation. A compile-fail doctest verifies that a caller
+cannot invoke `work_item_update` through this interface.
+
+`MemorySessionOpsReadPort` is a deterministic in-memory test adapter.
+It records calls in order and can return a configured `SessionOpsErrorCode`.
+It is not a production MCP client.
+
+### Evidence sequence
+
+`run_dry_run_with_read_side` uses this fixed sequence:
+
+1. Read the work item using `work_item_get`.
+2. Validate the work-item ID and minimum evidence fields.
+3. Cross-check the point observation using `work_item_list`.
+4. Read linked sessions using `session_list`.
+5. Require a nonempty session association for the requested work item.
+6. Read context for that linked session using `session_context`.
+7. Execute the existing `run_dry_run` implementation.
+8. Re-read the work item using `work_item_get`.
+9. Compare the second observation with the first observation.
+10. If a receipt is supplied, compare its configured target branch and
+    delegate receipt validation to `observe_merge_receipt`.
+
+The second work-item read detects a change in identity, status, or
+`updated_at`. A changed observation invalidates the read-side evidence.
+
+### Error handling
+
+SessionOps transport/domain failures retain their original stable code
+inside `LoopError::SessionOpsFailure`.
+
+The read-side-specific failures are:
+
+| LoopError | Meaning |
+|---|---|
+| `SessionOpsFailure(code)` | SessionOps returned a stable error code |
+| `SessionOpsWorkItemMismatch` | Work-item identity or list cross-check failed |
+| `SessionOpsAuthorityChanged` | The second work-item read differs from the first |
+| `SessionOpsNoLinkedSession` | No matching linked session was observed |
+| `SessionOpsInvalidEvidence` | Required context or evidence fields are invalid |
+| `MergeReceiptIncomplete` | No receipt was supplied, or #88 remains MERGE_GATED |
+
+A read-side authority or evidence failure enters BLOCKED and clears the
+broker plan. It does not preserve authorization based on stale evidence.
+
+`MergeReceiptIncomplete` is different: it is returned as an incomplete
+result, not as a BLOCKED `LoopRun`. It means that the external facts have
+not yet established a merge. It does not mean that contradictory evidence
+was accepted.
+
+### Merge receipt reuse
+
+The read-side executor does not define another receipt structure or
+receipt validator.
+
+When a receipt is supplied:
+
+1. Its `expected_target_branch` is compared with the configured target.
+2. The existing `observe_merge_receipt` function performs all remaining
+   receipt checks.
+3. A #88 BLOCKED result retains its original `LoopError`.
+4. A #88 MERGE_GATED result is surfaced as `MergeReceiptIncomplete`.
+5. Only a #88 MERGED result is returned as MERGED.
+
+The existing validation order and semantics of `observe_merge_receipt`
+are unchanged.
+
+### Side-effect boundary
+
+The read-side executor:
+
+- Calls only the four `SessionOpsReadPort` read methods.
+- Does not call SessionOps mutation methods.
+- Does not add Broker write operations.
+- Does not invoke `FakeRemote` publication methods.
+- Does not perform network access or Git operations.
+- Reuses the existing `run_dry_run` broker authorization path.
+
+`MemorySessionOpsReadPort` is test support for this boundary, not a
+production authority provider.
+
 ## 11. Dry-run contract
 
 Dry-run execution stops at the publication boundary.

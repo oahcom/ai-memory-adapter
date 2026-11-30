@@ -1,0 +1,11 @@
+{
+  "changed_paths": [
+    "docs/architecture/convergence-intake-contract-v1.json",
+    "docs/architecture/convergence-intake-delivery.md",
+    "docs/architecture/convergence-intake.md",
+    "src/bin/convergence-intake.rs",
+    "src/convergence_intake.rs",
+    "src/lib.rs",
+    "tests/convergence_intake.rs"
+  ]
+}

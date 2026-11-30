@@ -1290,8 +1290,8 @@ fn oversized_retrieval_response_is_replaced_by_bounded_error_envelope() {
     let db = database_path("response-frame");
     let _cleanup = Removal(db.clone());
     let item = work_item();
-    let content = format!("needle {}", "x".repeat(8_185));
     for index in 0..9 {
+        let content = format!("needle {index} {}", "x".repeat(8_180));
         invoke(
             &db,
             &store_request(
