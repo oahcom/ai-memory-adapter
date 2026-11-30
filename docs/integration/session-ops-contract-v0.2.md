@@ -1,1695 +1,2348 @@
-# ChatGPT Session Ops Integration Contract v0.2.0
 
-- **文件路径**：`docs/integration/session-ops-contract-v0.2.md`
-- **Protocol version**：`0.2`
-- **Contract version**：`0.2.0`
-- **Status**：PROPOSED — PENDING SO MIRROR AND CROSS-REPOSITORY ACCEPTANCE
-- **Effective date**：待 SO 与 MA 双仓库批准
-- **Supersedes**：无；本版本是 v0.1 的增量扩展
-- **Related model**：[`docs/architecture/engineering-memory-model.md`](../architecture/engineering-memory-model.md)
+# SO–MA Direct Memory Integration Contract
+
+Version: 0.2.0  
+Protocol version: 0.2  
+Status: PROPOSED — INCREMENTAL DEVELOPMENT CONTRACT  
+Owner: Session Ops (protocol consumer)  
+Counterparty: Memory Adapter (protocol provider)  
+Effective: 2026-11-30  
+Supersedes: PR #50 (merge commit 5aa726a77ab0b3108fdafd975b0c03b170fbd961); v0.1 remains supported.
 
 ---
 
-## §1. 目的与适用范围
+## 1. Purpose and compatibility boundary
 
-本契约定义 Memory Adapter（MA）作为工程工作记忆内核（Engineering Working Memory Kernel）的外部协议。
+### 1.1 Purpose
 
-v0.2 在既有被动文本记忆能力之上增加：
+This document defines the v0.2 incremental integration contract between:
 
-1. 结构化工程记忆（Typed Engineering Memory）的写入与读取。
-2. Finding、Blocker、Invariant、Ruling、Attempt、AntiPattern、Anchor 的生命周期和数据约束。
-3. 按角色编译上下文（Role-Scoped Context Compilation）。
-4. Reviewer 上下文硬隔离（Reviewer Hard Isolation）。
-5. 内容幂等、版本替代关系和持久写入回执。
-6. 可重复计算的上下文编译结果及其 SHA-256 锚定元数据。
+- `chatgpt-session-ops` (SO), the protocol consumer.
+- `ai-memory-adapter` (MA), the protocol provider.
 
-本契约只规定 MA 与调用方之间的数据协议、作用域、可见性、排序、资源预算和错误语义。
+The purpose of v0.2 is to evolve MA from a text-fragment persistence layer into a typed engineering working-memory compiler supporting cross-session, role-scoped, deterministic context delivery.
 
-本契约不授予 MA 执行 Git、运行 CI、创建或合并 PR、启动 ChatGPT 会话或修改 SO WorkItem State 的权限。
+The target architecture separates:
 
-**权威边界：**
+1. Deterministic event-loop and dispatch execution.
+2. LLM reasoning and decision-making.
+3. Objective execution evidence and publication authority.
+4. Persistent typed engineering memory.
+5. Role-specific context compilation.
 
-- Git 仓库中的实际提交是源码状态的权威。
-- Sandbox Executor 的执行记录是测试执行事实的权威。
-- SO WorkItem State 是 SO 管理的 WorkItem 状态的权威。
-- GitHub Issue、PR 和 CI 数据是相应 GitHub 对象状态的权威。
-- MA 保存历史证据、工程约束、判断记录和可追溯引用，不取代上述权威来源。
-- ChatGPT 会话内容不能单独证明测试通过、源码已合并或 CI 已成功。
+MA provides memory persistence, retrieval, validation, deduplication and context compilation. It does not become an execution authority, WorkItem lifecycle manager, CI authority or merge authority.
 
-## §2. v0.1 兼容关系
+### 1.2 Architecture ownership
 
-### 2.1 向后兼容原则
+SO owns:
 
-v0.2 保留 v0.1 的协议入口和原有操作：
+- WorkItem identity and lifecycle.
+- Session-to-WorkItem association.
+- Role assignment and authorization.
+- Frozen Spec authority.
+- WorkItem state transitions.
+- Fix-round policy and limits.
+- Selection of information submitted to MA.
+- MCP capability issuance.
+- Dispatch and session rotation.
 
-- `store`
-- `retrieve`
+The deterministic execution plane owns:
 
-v0.1 客户端继续使用：
+- Actual test execution.
+- Git state inspection.
+- CI result production.
+- Repository and commit identity verification.
+- Execution output and fingerprint generation.
+- Fenced publication of verified execution evidence.
 
-```json
-{
-  "contract_version": "0.1",
-  "request_id": "req-001",
-  "operation": "store",
-  "payload": {}
-}
-```
+MA owns:
 
-其既有行为不因 v0.2 增加的结构化记忆能力而改变。
+- Typed engineering memory persistence.
+- Immutable invariant and ruling enforcement.
+- Finding lifecycle records.
+- Attempt and anti-pattern persistence.
+- Exact execution-anchor preservation.
+- WorkItem-scoped retrieval.
+- Role-scoped context compilation.
+- Character-budget enforcement.
+- Content deduplication.
+- Provenance and verification-state preservation.
 
-新增能力只能通过：
+MA MUST NOT independently determine authoritative WorkItem lifecycle state.
 
-1. 新 operation 名称；
-2. 不改变既有语义的新增可选字段；
-3. 新 operation 对应的新响应字段；
+MA MUST NOT manufacture execution results or infer successful verification from conversation content.
 
-提供。
+### 1.3 Backward compatibility
 
-不得将 v0.1 的 `store` 或 `retrieve` 静默重定义为结构化记忆操作。
+V2-COMPAT-01: MA MUST continue accepting valid v0.1 requests without requiring any additional fields.
 
-### 2.2 版本协商
+V2-COMPAT-02: MA MUST preserve the v0.1 request envelope, response envelope, operation names, field meanings and validation semantics.
 
-请求信封：
+V2-COMPAT-03: The v0.1 `store` and `retrieve` operations MUST retain their existing semantics when invoked with `contract_version: "0.1"`.
+
+V2-COMPAT-04: The v0.1 `session_id` and `work_item_id` retrieval rules MUST NOT be weakened.
+
+V2-COMPAT-05: MA MUST NOT reinterpret a missing v0.1 `work_item_id` as a v0.2 global retrieval request.
+
+V2-COMPAT-06: MA MUST NOT require clients to migrate existing memories before v0.2 operations become available.
+
+V2-COMPAT-07: New v0.2 capabilities MUST be additive. An implementation MUST NOT change the behavior of existing v0.1 clients to expose new functionality.
+
+V2-COMPAT-08: A v0.2 implementation MUST support both protocol versions during the compatibility period.
+
+V2-COMPAT-09: The protocol version MUST be explicitly declared in every request and response. It MUST NOT be inferred from the executable version, database schema version or Cargo package version.
+
+V2-COMPAT-10: An implementation MUST reject an unsupported major version. An unsupported minor version MUST return `UNSUPPORTED_VERSION`.
+
+### 1.4 Non-goals
+
+The following remain outside this contract:
+
+- WorkItem creation and lifecycle management.
+- WorkItem DAG construction.
+- WorkItem write-lock leases.
+- Repository write authorization.
+- Sandbox execution implementation.
+- Fenced Publication Broker implementation.
+- CI orchestration.
+- Git operations and merge execution.
+- Fix-round policy thresholds.
+- MCP capability issuance and enforcement outside MA.
+- Session scheduling and event-loop implementation.
+- Autonomous merge decisions.
+- Global administrative memory pruning.
+
+---
+
+## 2. Protocol transport and framing
+
+### 2.1 Transport invariants
+
+V2-TRANSPORT-01: v0.2 MUST use the existing UTF-8 JSON Lines transport.
+
+V2-TRANSPORT-02: An invocation MUST process exactly one request.
+
+V2-TRANSPORT-03: The first complete JSON request line MUST be the only request processed by that invocation.
+
+V2-TRANSPORT-04: A newline terminates a request line. EOF also terminates a final non-empty request line without a trailing newline.
+
+V2-TRANSPORT-05: MA MUST NOT execute a second request from the same stdin stream.
+
+V2-TRANSPORT-06: MA MUST NOT wait for stdin EOF after receiving a complete request line.
+
+V2-TRANSPORT-07: Input following the first request line MUST NOT be processed.
+
+V2-TRANSPORT-08: The client MUST NOT be required to close stdin before receiving the response.
+
+V2-TRANSPORT-09: A successfully emitted response MUST consist of exactly one JSON response line on stdout.
+
+V2-TRANSPORT-10: stdout MUST contain protocol data only.
+
+V2-TRANSPORT-11: stderr MUST contain diagnostic information only.
+
+V2-TRANSPORT-12: Interactive prompts and build output MUST NOT appear on stdout.
+
+V2-TRANSPORT-13: A successfully emitted application-level error response MUST use process exit code 0.
+
+V2-TRANSPORT-14: Process launch failure, timeout and abnormal termination MUST remain transport errors handled by the SO client.
+
+### 2.2 Request envelope
+
+Every request MUST use the following envelope:
 
 ```json
 {
   "contract_version": "0.2",
-  "request_id": "req-002",
-  "operation": "store_engineering_memory",
-  "payload": {}
-}
-```
-
-规则：
-
-- `contract_version` 为协议版本字符串，不是 SemVer 完整版本。
-- v0.1 请求仍按 v0.1 规则处理。
-- v0.2 请求只能调用已在 v0.2 契约中定义的 operation。
-- 未知版本返回 `UNSUPPORTED_VERSION`。
-- 未知 operation 返回 `INVALID_OPERATION`。
-- 不允许根据 payload 内容猜测调用方意图。
-- 不允许把 v0.2 请求自动降级为 v0.1 请求。
-
-### 2.3 传输兼容
-
-v0.1 已定义的传输约束保持不变：
-
-| 项目 | 契约 |
-|---|---|
-| 传输 | JSON Lines over stdin/stdout |
-| 进程处理 | 一次进程只处理第一个完整请求行 |
-| stdout | 只允许协议响应数据 |
-| stderr | 诊断日志 |
-| 成功退出码 | 0 |
-
-OPEN: 当前 `origin/main` 的实现是否已满足单请求进程语义，必须结合 Issue #35 的修复证据确认。v0.2 不得以新增 operation 为理由改变该约束。
-
-## §3. 通用请求与响应信封
-
-### 3.1 请求信封
-
-```json
-{
-  "contract_version": "0.2",
-  "request_id": "req-2026-0001",
-  "operation": "retrieve_engineering_memory",
+  "operation": "retrieve",
+  "request_id": "req-20261130-context-source-0001",
   "payload": {
-    "work_item_id": "WI-123"
-  }
-}
-```
-
-字段：
-
-| 字段 | 必填 | 类型 | 约束 |
-|---|---|---|---|
-| `contract_version` | 是 | string | 固定为 `"0.2"` |
-| `request_id` | 是 | string | 1–128 UTF-8 bytes |
-| `operation` | 是 | string | 必须是已注册 operation |
-| `payload` | 是 | object | 必须符合对应 operation schema |
-
-### 3.2 成功响应
-
-```json
-{
-  "contract_version": "0.2",
-  "request_id": "req-2026-0001",
-  "ok": true,
-  "result": {}
-}
-```
-
-### 3.3 失败响应
-
-```json
-{
-  "contract_version": "0.2",
-  "request_id": "req-2026-0001",
-  "ok": false,
-  "error": {
-    "code": "INVALID_SCOPE",
-    "message": "work_item_id is required",
-    "retryable": false
-  }
-}
-```
-
-`message` 是诊断信息，不得作为机器决策依据。
-
-`retryable` 只表示是否允许调用方考虑重试，不保证重试必然成功。
-
-### 3.4 request_id
-
-`request_id` 是请求关联标识。
-
-- 所有响应必须回显原请求 ID。
-- 不得把 `request_id` 当作内容唯一键。
-- 不得仅因两个请求具有相同 `request_id` 就推断其业务操作已经成功。
-- 持久幂等必须由 §12 定义的内容哈希与写入回执实现。
-
-## §4. Operation 注册表
-
-| Operation | 版本 | 用途 |
-|---|---|---|
-| `store` | v0.1 | 原始文本记忆写入 |
-| `retrieve` | v0.1 | 原始文本记忆检索 |
-| `store_engineering_memory` | v0.2 | 写入一条结构化工程记忆 |
-| `retrieve_engineering_memory` | v0.2 | 按 WorkItem 读取结构化工程记忆 |
-| `compile_context` | v0.2 | 为指定角色编译确定性上下文包 |
-
-v0.2 不引入隐式批量写入、网络服务或会话管理 operation。
-
-## §5. 工程记忆统一模型
-
-### 5.1 类型枚举
-
-结构化记忆必须且只能属于以下一种类型：
-
-```text
-blocker
-finding
-invariant
-ruling
-attempt
-anti_pattern
-anchor
-```
-
-类型与模型定义对应：
-
-| 类型 | 模型分类 | 用途 |
-|---|---|---|
-| `blocker` | OpenFinding | 阻塞工程推进的问题 |
-| `finding` | OpenFinding | 独立识别的工程问题 |
-| `invariant` | Invariant/Ruling | 冻结约束 |
-| `ruling` | Invariant/Ruling | 已批准的工程裁决 |
-| `attempt` | AttemptRecord | 一次具体执行或修复尝试 |
-| `anti_pattern` | AttemptRecord & AntiPattern | 已确认不应重复的失败模式 |
-| `anchor` | ExactAnchor | 可验证的客观事实引用 |
-
-模型详细分类、持久化映射和角色可见性参见：
-
-[`engineering-memory-model.md`](../architecture/engineering-memory-model.md)。
-
-### 5.2 统一记录格式
-
-所有结构化记忆在逻辑上采用以下公共字段：
-
-```json
-{
-  "memory_id": "mem-123",
-  "work_item_id": "WI-123",
-  "memory_type": "finding",
-  "schema_version": 1,
-  "content": "The integration test fails when the work item has no parent.",
-  "status": "open",
-  "severity": "major",
-  "source_type": "execution_result",
-  "source_id": "run-456",
-  "captured_at": "2026-11-30T06:00:00Z",
-  "author_role": "reviewer",
-  "supersedes": null,
-  "metadata": {}
-}
-```
-
-公共字段定义：
-
-| 字段 | 必填 | 类型 | 约束 |
-|---|---|---|---|
-| `memory_id` | 是 | string | 1–128 UTF-8 bytes；WorkItem 内唯一 |
-| `work_item_id` | 是 | string | 1–128 UTF-8 bytes；禁止为空 |
-| `memory_type` | 是 | enum | §5.1 中的类型 |
-| `schema_version` | 是 | integer | 当前为 `1` |
-| `content` | 是 | string | 非空；最多 8192 UTF-8 bytes |
-| `status` | 依类型 | enum | 必须符合具体类型的状态枚举 |
-| `severity` | 依类型 | enum | 仅允许在适用类型中使用 |
-| `source_type` | 是 | enum | 继承 v0.1 的四种来源 |
-| `source_id` | 是 | string | 1–128 UTF-8 bytes |
-| `captured_at` | 是 | string | RFC3339 UTC |
-| `author_role` | 是 | enum | `coordinator`、`implementer`、`reviewer`、`system` |
-| `supersedes` | 否 | string/null | 被本记录替代的记录 ID |
-| `metadata` | 否 | object | 默认 `{}`；最多 128 个顶层属性 |
-
-`author_role` 不能由不可信调用方自行声明后直接作为权限凭证。
-
-服务端必须从已认证调用身份和授权 capability 推导真实角色。请求中出现与认证身份不一致的角色声明时，返回 `SCOPE_VIOLATION`。
-
-OPEN: 当前 SO 是否提供可供 MA 验证的稳定角色身份凭证，以及独立 Reviewer 的账号映射方式，需要双仓库确定。
-
-### 5.3 来源类型
-
-保留 v0.1 来源枚举：
-
-```text
-conversation
-user_instruction
-execution_result
-external_reference
-```
-
-不得在 v0.2 中静默修改既有来源含义。
-
-来源的可信程度由来源类型、认证身份和证据验证状态共同决定。
-
-特别规定：
-
-- `conversation` 不等于已验证事实。
-- `execution_result` 只有在可信执行身份及执行证据通过验证后，才可作为执行事实。
-- `user_instruction` 是约束来源，但不自动等于当前 Owner 最新指令。
-- `external_reference` 必须保留可追溯来源，不能仅凭其被引用就获得权威性。
-
-## §6. 各类型字段级 Schema
-
-以下示例均为 v0.2 的逻辑 JSON 记录。未列出的字段不得通过 `metadata` 伪装成该类型的正式字段。
-
-### 6.1 Blocker
-
-用途：记录当前阻止 WorkItem 继续推进的问题。
-
-示例：
-
-```json
-{
-  "memory_id": "blk-001",
-  "work_item_id": "WI-123",
-  "memory_type": "blocker",
-  "schema_version": 1,
-  "content": "Independent review cannot proceed because the PR head differs from the tested head.",
-  "status": "open",
-  "severity": "blocker",
-  "source_type": "execution_result",
-  "source_id": "check-run-123",
-  "captured_at": "2026-11-30T06:00:00Z",
-  "author_role": "system",
-  "supersedes": null,
-  "finding_code": "TESTED_HEAD_MISMATCH",
-  "related_anchors": ["anc-001"],
-  "resolved_by": null,
-  "resolved_at": null,
-  "metadata": {}
-}
-```
-
-专属字段：
-
-| 字段 | 必填 | 约束 |
-|---|---|---|
-| `finding_code` | 是 | 1–128 bytes；稳定机器标识 |
-| `related_anchors` | 否 | anchor ID 数组；最多 32 项 |
-| `resolved_by` | 否 | 关闭该问题的记录 ID |
-| `resolved_at` | 否 | RFC3339 UTC |
-
-状态：
-
-```text
-open
-acknowledged
-resolved
-rejected
-superseded
-```
-
-规则：
-
-1. 新建必须为 `open`。
-2. `acknowledged` 不代表问题已经解决。
-3. `resolved` 必须提供 `resolved_by` 和 `resolved_at`。
-4. `rejected` 必须保留拒绝依据。
-5. `superseded` 必须具有有效替代记录。
-6. 不允许直接删除已写入的 Blocker 来表示关闭。
-7. `severity` 仅允许 `blocker`、`critical`、`major`、`minor`。
-
-### 6.2 Finding
-
-用途：记录尚未解决或已处理的工程发现。
-
-示例：
-
-```json
-{
-  "memory_id": "fnd-001",
-  "work_item_id": "WI-123",
-  "memory_type": "finding",
-  "schema_version": 1,
-  "content": "The retrieval path does not currently distinguish stale anchors from current anchors.",
-  "status": "open",
-  "severity": "major",
-  "source_type": "external_reference",
-  "source_id": "review-456",
-  "captured_at": "2026-11-30T06:00:00Z",
-  "author_role": "reviewer",
-  "supersedes": null,
-  "finding_code": "STALE_ANCHOR_FILTER",
-  "related_anchors": [],
-  "resolution": null,
-  "resolved_by": null,
-  "resolved_at": null,
-  "metadata": {}
-}
-```
-
-专属字段：
-
-| 字段 | 必填 | 约束 |
-|---|---|---|
-| `finding_code` | 是 | 1–128 bytes |
-| `related_anchors` | 否 | 最多 32 个 anchor ID |
-| `resolution` | 否 | 关闭原因或处理结果，最多 8192 bytes |
-| `resolved_by` | 否 | 处理记录 ID |
-| `resolved_at` | 否 | RFC3339 UTC |
-
-状态与 Blocker 相同。
-
-`finding` 和 `blocker` 的区别是语义分类，不是严重程度：
-
-- Blocker 必须影响推进条件。
-- Finding 可以是一般缺陷、风险、遗漏或待确认问题。
-
-`findings_open_only=true` 时，仅返回 `open` 和 `acknowledged` 状态。
-
-### 6.3 Invariant
-
-用途：保存不能由普通下游工作记录覆盖的冻结约束。
-
-示例：
-
-```json
-{
-  "memory_id": "inv-001",
-  "work_item_id": "WI-123",
-  "memory_type": "invariant",
-  "schema_version": 1,
-  "content": "Reviewer context must not contain Implementer-authored attempt narratives.",
-  "status": "active",
-  "source_type": "user_instruction",
-  "source_id": "owner-decision-001",
-  "captured_at": "2026-11-30T06:00:00Z",
-  "author_role": "coordinator",
-  "supersedes": null,
-  "invariant_code": "REVIEWER_CONTEXT_ISOLATION",
-  "scope": "work_item",
-  "priority": "frozen",
-  "approved_by": "owner-decision-001",
-  "effective_at": "2026-11-30T06:00:00Z",
-  "metadata": {}
-}
-```
-
-专属字段：
-
-| 字段 | 必填 | 约束 |
-|---|---|---|
-| `invariant_code` | 是 | 稳定唯一标识 |
-| `scope` | 是 | `global`、`repository`、`work_item` |
-| `priority` | 是 | 固定为 `frozen` |
-| `approved_by` | 是 | 已认证的批准来源 ID |
-| `effective_at` | 是 | RFC3339 UTC |
-
-状态：
-
-```text
-active
-superseded
-revoked
-```
-
-规则：
-
-- 普通 Implementer 不得创建、修改或撤销 Invariant。
-- Invariant 不得被 Finding、Attempt 或普通叙述覆盖。
-- 修改必须创建新的 Invariant，并通过 `supersedes` 指向旧记录。
-- `revoked` 必须保留批准来源和撤销原因。
-- `scope=global` 的读取和写入必须由明确授权支持；不允许借助缺失 `work_item_id` 隐式访问全局记录。
-
-OPEN: 全局 Invariant 的授权主体、跨 WorkItem 继承规则和存储隔离策略尚需 Owner 确认。
-
-### 6.4 Ruling
-
-用途：保存已经批准的工程裁决。
-
-示例：
-
-```json
-{
-  "memory_id": "rul-001",
-  "work_item_id": "WI-123",
-  "memory_type": "ruling",
-  "schema_version": 1,
-  "content": "The adapter will retain SQLite as its default persistence backend in this phase.",
-  "status": "active",
-  "source_type": "user_instruction",
-  "source_id": "owner-decision-002",
-  "captured_at": "2026-11-30T06:00:00Z",
-  "author_role": "coordinator",
-  "supersedes": null,
-  "ruling_code": "DEFAULT_STORAGE_BACKEND",
-  "decision": "retain_sqlite",
-  "rationale": "Avoid introducing a new runtime dependency in this phase.",
-  "approved_by": "owner-decision-002",
-  "effective_at": "2026-11-30T06:00:00Z",
-  "metadata": {}
-}
-```
-
-专属字段：
-
-| 字段 | 必填 | 约束 |
-|---|---|---|
-| `ruling_code` | 是 | 稳定唯一标识 |
-| `decision` | 是 | 非空；最多 2048 bytes |
-| `rationale` | 是 | 非空；最多 4096 bytes |
-| `approved_by` | 是 | 批准来源 ID |
-| `effective_at` | 是 | RFC3339 UTC |
-
-状态：
-
-```text
-active
-superseded
-revoked
-```
-
-只有经过授权的 Coordinator 或 Owner 决策来源才能提交生效 Ruling。
-
-Coordinator 的模型输出本身不能自动变成 Owner 批准。
-
-### 6.5 Attempt
-
-用途：记录一次可追溯的实施或验证尝试。
-
-示例：
-
-```json
-{
-  "memory_id": "att-001",
-  "work_item_id": "WI-123",
-  "memory_type": "attempt",
-  "schema_version": 1,
-  "content": "Changed the query ordering and ran the focused storage tests.",
-  "status": "completed",
-  "source_type": "execution_result",
-  "source_id": "sandbox-run-001",
-  "captured_at": "2026-11-30T06:00:00Z",
-  "author_role": "implementer",
-  "supersedes": null,
-  "attempt_kind": "fix",
-  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-  "result": "failed",
-  "error_fingerprint": "sha256:0123456789abcdef",
-  "related_findings": ["fnd-001"],
-  "metadata": {}
-}
-```
-
-专属字段：
-
-| 字段 | 必填 | 约束 |
-|---|---|---|
-| `attempt_kind` | 是 | `implementation`、`fix`、`test`、`review`、`investigation` |
-| `base_sha` | 否 | Git SHA；40 或 64 个十六进制字符 |
-| `head_sha` | 否 | Git SHA；40 或 64 个十六进制字符 |
-| `result` | 是 | `succeeded`、`failed`、`inconclusive` |
-| `error_fingerprint` | 否 | `sha256:` 加 64 位十六进制值 |
-| `related_findings` | 否 | 最多 32 个 Finding ID |
-
-状态：
-
-```text
-started
-completed
-aborted
-```
-
-`completed` 必须有 `result`。
-
-Attempt 是历史记录，不是当前源码或 CI 状态的权威证明。
-
-### 6.6 AntiPattern
-
-用途：保存已经识别、具有重复风险的失败模式。
-
-示例：
-
-```json
-{
-  "memory_id": "ap-001",
-  "work_item_id": "WI-123",
-  "memory_type": "anti_pattern",
-  "schema_version": 1,
-  "content": "Do not retry the same patch against a changed base without rebuilding and revalidating the patch.",
-  "status": "active",
-  "source_type": "execution_result",
-  "source_id": "sandbox-run-002",
-  "captured_at": "2026-11-30T06:00:00Z",
-  "author_role": "system",
-  "supersedes": null,
-  "pattern_code": "STALE_BASE_RETRY",
-  "error_fingerprint": "sha256:0123456789abcdef",
-  "occurrence_count": 2,
-  "recommended_response": "Rebuild from the current base and rerun the focused test suite.",
-  "related_attempts": ["att-001"],
-  "metadata": {}
-}
-```
-
-专属字段：
-
-| 字段 | 必填 | 约束 |
-|---|---|---|
-| `pattern_code` | 是 | 稳定唯一标识 |
-| `error_fingerprint` | 否 | SHA-256 指纹 |
-| `occurrence_count` | 是 | 大于等于 1 |
-| `recommended_response` | 是 | 非空；最多 4096 bytes |
-| `related_attempts` | 否 | 最多 32 个 Attempt ID |
-
-状态：
-
-```text
-active
-superseded
-revoked
-```
-
-AntiPattern 必须有可追溯的历史证据。单次未经验证的模型猜测不得自动提升为 AntiPattern。
-
-### 6.7 Anchor
-
-用途：保存工程状态的事实锚点（ExactAnchor）。
-
-示例：
-
-```json
-{
-  "memory_id": "anc-001",
-  "work_item_id": "WI-123",
-  "memory_type": "anchor",
-  "schema_version": 1,
-  "content": "Validated PR head and CI state.",
-  "status": "current",
-  "source_type": "execution_result",
-  "source_id": "publication-check-001",
-  "captured_at": "2026-11-30T06:00:00Z",
-  "author_role": "system",
-  "supersedes": null,
-  "repo": "oahcom/ai-memory-adapter",
-  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-  "pr": {
-    "number": 300,
-    "url": "https://github.com/oahcom/ai-memory-adapter/pull/300"
-  },
-  "ci_state": "passed",
-  "checked_at": "2026-11-30T06:05:00Z",
-  "metadata": {}
-}
-```
-
-专属字段：
-
-| 字段 | 必填 | 类型 | 约束 |
-|---|---|---|---|
-| `repo` | 是 | string | `owner/repository` |
-| `base_sha` | 是 | string | 40 或 64 位十六进制 SHA |
-| `head_sha` | 是 | string | 40 或 64 位十六进制 SHA |
-| `pr` | 否 | object/null | 包含 `number` 和 `url` |
-| `pr.number` | 条件必填 | integer | 大于 0 |
-| `pr.url` | 条件必填 | string | HTTPS GitHub PR URL |
-| `ci_state` | 是 | enum | `unknown`、`pending`、`passed`、`failed`、`cancelled` |
-| `checked_at` | 是 | string | RFC3339 UTC |
-
-Anchor 状态：
-
-```text
-current
-stale
-superseded
-```
-
-Anchor 不能仅由会话叙述创建为可信事实。
-
-创建可信 Anchor 必须由被授权的事实采集主体提供，并保留 `source_id`。
-
-`checked_at` 表示事实采集时间，不是记忆写入时间。
-
-Anchor 的有效性必须与当前仓库基线、PR head 和对应 CI 运行关联。仅凭 `status=current` 字段不能证明它当前仍然有效。
-
-### 6.8 通用 Schema 验证规则
-
-1. 所有必填字段必须存在。
-2. 不允许将错误类型的 JSON 值静默转换为字符串。
-3. 不允许未知 `memory_type`。
-4. 不允许跨 WorkItem 建立替代关系。
-5. 不允许 `supersedes` 指向自身。
-6. 不允许替代链形成循环。
-7. 不允许状态转换绕过类型定义。
-8. 不允许将未认证的 `author_role` 作为 Reviewer 隔离依据。
-9. 无法验证引用关系时，写入必须失败或进入明确的非权威待验证状态；不得静默提升可信度。
-
-## §7. Operation：store_engineering_memory
-
-### 7.1 请求
-
-```json
-{
-  "contract_version": "0.2",
-  "request_id": "req-store-001",
-  "operation": "store_engineering_memory",
-  "payload": {
-    "record": {
-      "memory_id": "fnd-001",
-      "work_item_id": "WI-123",
-      "memory_type": "finding",
-      "schema_version": 1,
-      "content": "A stale anchor can be returned as current.",
-      "status": "open",
-      "severity": "major",
-      "source_type": "execution_result",
-      "source_id": "run-001",
-      "captured_at": "2026-11-30T06:00:00Z",
-      "author_role": "reviewer",
-      "supersedes": null,
-      "finding_code": "STALE_ANCHOR",
-      "related_anchors": [],
-      "resolution": null,
-      "resolved_by": null,
-      "resolved_at": null,
-      "metadata": {}
+    "scope": {
+      "work_item_id": "AID-2026-999",
+      "repository": "oahcom/ai-memory-adapter"
+    },
+    "filter": {
+      "record_types": [
+        "Invariant",
+        "Ruling",
+        "Finding",
+        "AttemptRecord",
+        "AntiPattern",
+        "EngineeringAnchor"
+      ]
     }
   }
 }
 ```
 
-### 7.2 Payload 字段
+The envelope fields are:
 
-| 字段 | 必填 | 类型 | 约束 |
-|---|---|---|---|
-| `record` | 是 | object | §5、§6 定义的完整记录 |
-| `expected_previous_id` | 否 | string/null | 乐观并发控制；预期被替代的记录 ID |
-| `client_content_hash` | 否 | string | 用于一致性核对的 SHA-256 值 |
-
-`expected_previous_id` 不替代 `supersedes`，二者用途不同：
-
-- `supersedes` 表示业务替代关系。
-- `expected_previous_id` 表示调用方预期的前置版本。
-
-### 7.3 写入验证
-
-服务端依次执行：
-
-1. 验证协议版本与 operation。
-2. 验证请求大小。
-3. 验证 `work_item_id`。
-4. 验证调用身份与角色 capability。
-5. 验证来源类型和来源身份。
-6. 验证类型专属 Schema。
-7. 验证替代关系。
-8. 计算服务端 `content_hash`。
-9. 执行幂等检查。
-10. 在同一持久化事务中写入记录及回执。
-
-任何权限或作用域检查失败必须 fail-closed。
-
-### 7.4 成功响应
-
-首次写入：
-
-```json
-{
-  "contract_version": "0.2",
-  "request_id": "req-store-001",
-  "ok": true,
-  "result": {
-    "memory_id": "fnd-001",
-    "work_item_id": "WI-123",
-    "content_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "write_status": "created",
-    "receipt_id": "rcpt-001",
-    "duplicate_of": null
-  }
-}
-```
-
-相同内容重复写入：
-
-```json
-{
-  "contract_version": "0.2",
-  "request_id": "req-store-002",
-  "ok": true,
-  "result": {
-    "memory_id": "fnd-001",
-    "work_item_id": "WI-123",
-    "content_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "write_status": "duplicate",
-    "receipt_id": "rcpt-001",
-    "duplicate_of": "fnd-001"
-  }
-}
-```
-
-响应语义：
-
-- `created`：创建了新记录。
-- `duplicate`：检测到相同 WorkItem、相同内容哈希的已有记录，没有再次创建。
-- 重复写入不得增加逻辑记录数量。
-- 重复写入必须返回原有记录 ID 和持久回执 ID。
-- 不得把重复写入误报为新的成功业务事件。
-
-## §8. Operation：retrieve_engineering_memory
-
-### 8.1 请求
-
-```json
-{
-  "contract_version": "0.2",
-  "request_id": "req-read-001",
-  "operation": "retrieve_engineering_memory",
-  "payload": {
-    "work_item_id": "WI-123",
-    "memory_types": ["blocker", "finding", "invariant", "ruling", "anchor"],
-    "statuses": ["open", "acknowledged", "active", "current"],
-    "findings_open_only": true,
-    "limit": 20,
-    "max_chars": 12000
-  }
-}
-```
-
-### 8.2 Payload Schema
-
-| 字段 | 必填 | 默认值 | 约束 |
-|---|---|---|---|
-| `work_item_id` | 是 | 无 | 非空；1–128 bytes |
-| `memory_types` | 否 | 全部类型 | 最多 7 个，不得重复 |
-| `statuses` | 否 | 全部适用状态 | 最多 5 个 |
-| `findings_open_only` | 否 | `false` | boolean |
-| `limit` | 否 | 10 | 1–50 |
-| `max_chars` | 否 | 无上限（受响应上限约束） | 非负整数 |
-
-规则：
-
-- 缺少 `work_item_id` 必须返回 `INVALID_SCOPE`。
-- 不允许通过 `session_id` 代替 `work_item_id`。
-- 不允许跨 WorkItem 检索。
-- `findings_open_only=true` 仅影响 Blocker 和 Finding。
-- `limit` 是候选记录数量上限，不是字符预算。
-- 字符预算超出时整条省略，不截断 `content`。
-- `entries_omitted` 仅统计因 `max_chars` 或响应字符预算被省略的记录，不统计因 `limit` 排除的记录。
-
-### 8.3 响应
-
-```json
-{
-  "contract_version": "0.2",
-  "request_id": "req-read-001",
-  "ok": true,
-  "result": {
-    "work_item_id": "WI-123",
-    "entries": [],
-    "entries_returned": 0,
-    "entries_omitted": 0,
-    "limit": 20,
-    "max_chars": 12000
-  }
-}
-```
-
-Reviewer 调用时，服务端必须先实施 §10 的隔离，再执行排序和预算分配。
-
-不得先返回所有记录，再要求 Reviewer 客户端自行过滤。
-
-## §9. Operation：compile_context
-
-### 9.1 目的
-
-`compile_context` 是本版本的核心 operation。
-
-它把同一 `work_item_id` 下的工程记忆编译成指定角色能够消费的上下文包。
-
-相同的：
-
-- `work_item_id`
-- `role`
-- 输入记录集合
-- 权限策略版本
-- 编译器版本
-- 预算参数
-
-必须产生相同的逻辑输出和相同的内容摘要。
-
-不同角色必须执行独立的服务端可见性过滤。
-
-### 9.2 请求
-
-```json
-{
-  "contract_version": "0.2",
-  "request_id": "req-compile-001",
-  "operation": "compile_context",
-  "payload": {
-    "work_item_id": "WI-123",
-    "role": "reviewer",
-    "max_chars": 16000,
-    "findings_open_only": true,
-    "include_types": [
-      "invariant",
-      "ruling",
-      "blocker",
-      "finding",
-      "anchor"
-    ],
-    "include_attempts": false,
-    "include_metadata": true,
-    "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-  }
-}
-```
-
-### 9.3 Payload 字段
-
-| 字段 | 必填 | 默认值 | 约束 |
-|---|---|---|---|
-| `work_item_id` | 是 | 无 | 非空；1–128 bytes |
-| `role` | 是 | 无 | `implementer`、`reviewer`、`coordinator` |
-| `max_chars` | 是 | 无 | 0–65536 Unicode scalar values |
-| `findings_open_only` | 否 | `true` | boolean |
-| `include_types` | 否 | 角色默认集合 | 最多 7 个类型 |
-| `include_attempts` | 否 | `false` | boolean；不能绕过角色权限 |
-| `include_metadata` | 否 | `true` | boolean |
-| `base_sha` | 否 | 无 | Git SHA |
-| `head_sha` | 否 | 无 | Git SHA |
-
-约束：
-
-1. `role` 是请求目标，不是调用方自行声明权限的凭证。
-2. 调用方必须具有为该目标角色编译上下文的 capability。
-3. Reviewer 请求不能因为设置 `include_attempts=true` 而获得 Implementer 的 Attempt。
-4. Coordinator 不能通过参数跳过当前权限策略。
-5. `max_chars` 按 Unicode scalar values 计数，与 v0.1 `max_chars` 语义一致。
-6. 单条记录超出剩余预算时整条省略，绝不截断。
-7. 不允许无 `work_item_id` 的全局编译。
-
-### 9.4 角色默认集合
-
-| 记忆类型 | Implementer | Reviewer | Coordinator |
-|---|---|---|---|
-| Invariant | 可见 | 可见 | 可见 |
-| Ruling | 可见 | 可见 | 可见 |
-| Blocker | 可见 | 可见 | 可见 |
-| Finding | 可见 | 受限可见 | 可见 |
-| Attempt | 可见 | 不可见 | 可见 |
-| AntiPattern | 可见 | 不可见 | 可见 |
-| Anchor | 可见 | 可见 | 可见 |
-
-具体可见性以 §10 的服务端过滤规则为准。
-
-### 9.5 确定性排序
-
-在完成角色隔离和状态过滤后，按以下优先级排序：
-
-1. 冻结约束：Invariant、Ruling。
-2. 未解决问题：Blocker、Finding。
-3. 事实锚点：Anchor。
-4. 历史尝试：Attempt、AntiPattern。
-
-同一类别内部排序：
-
-- Invariant/Ruling：`priority DESC`、`effective_at ASC`、`memory_id ASC`。
-- Blocker/Finding：严重程度 `blocker > critical > major > minor`、状态 `open > acknowledged > resolved > rejected > superseded`、`captured_at ASC`、`memory_id ASC`。
-- Anchor：`checked_at DESC`、`memory_id ASC`。
-- Attempt/AntiPattern：`captured_at DESC`、`memory_id ASC`。
-
-所有比较必须使用固定的字节序比较规则，不得依赖 SQLite 未指定的自然行顺序或运行环境区域设置。
-
-平局规则：
-
-1. 先比较上述字段。
-2. 所有比较字段相同时，以 `memory_id` 的 UTF-8 字节序升序排列。
-3. ID 相同但内容不同属于数据完整性错误，不允许随机选择。
-
-### 9.6 预算规则
-
-预算顺序：
-
-```text
-冻结约束
-    ↓
-Blocker / Finding
-    ↓
-Anchor
-    ↓
-Attempt / AntiPattern
-```
-
-- 约束优先。
-- Findings 次之。
-- Anchor 用于说明当前事实状态。
-- Attempts 最后。
-- 每条记录必须作为不可拆分单元计入预算。
-- `max_chars` 不足以容纳一条记录时，不输出部分记录。
-- 不允许用截断后的内容冒充完整证据。
-- `entries_omitted` 只统计已通过权限过滤、但因字符预算未能放入的记录。
-
-权限过滤掉的记录不计入 `entries_omitted`，也不向调用方暴露其 ID、标题、内容或具体数量。
-
-### 9.7 响应
-
-```json
-{
-  "contract_version": "0.2",
-  "request_id": "req-compile-001",
-  "ok": true,
-  "result": {
-    "work_item_id": "WI-123",
-    "role": "reviewer",
-    "compiler_version": "0.2.0",
-    "policy_version": "reviewer-isolation-v1",
-    "budget": {
-      "max_chars": 16000,
-      "used_chars": 4200,
-      "entries_returned": 5,
-      "entries_omitted": 2
-    },
-    "entries": [],
-    "anchors": {
-      "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "anchor_set_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    },
-    "context_hash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    "compiled_at": "2026-11-30T06:00:00Z"
-  }
-}
-```
-
-响应字段：
-
-| 字段 | 必填 | 说明 |
+| Field | Type | Constraint |
 |---|---|---|
-| `work_item_id` | 是 | 唯一作用域 |
-| `role` | 是 | 实际编译目标角色 |
-| `compiler_version` | 是 | 编译器语义版本 |
-| `policy_version` | 是 | 实际应用的隔离策略版本 |
-| `budget.max_chars` | 是 | 请求预算 |
-| `budget.used_chars` | 是 | 实际使用的 Unicode scalar 数 |
-| `budget.entries_returned` | 是 | 输出条目数量 |
-| `budget.entries_omitted` | 是 | 因预算省略的条目数 |
-| `entries` | 是 | 按确定性排序输出 |
-| `anchors` | 是 | 输入基线与事实锚点摘要 |
-| `context_hash` | 是 | 完整逻辑上下文摘要 |
-| `compiled_at` | 是 | RFC3339 UTC |
+| contract_version | string | Exactly `0.2` |
+| request_id | string | Non-empty; unique within the validated request scope |
+| operation | string | Exactly `store` or `retrieve` |
+| payload | object | Required JSON object containing operation-specific fields |
 
-### 9.8 SHA 摘要规则
+Operation-specific fields MUST be nested inside `payload`. The `scope` object MUST be contained inside `payload`; it MUST NOT be supplied as a top-level envelope field.
 
-定义两个独立摘要：
+V2-TRANSPORT-15: All v0.1 envelope framing and validation requirements MUST continue to apply.
 
-- `anchor_set_hash`：实际参与编译的 Anchor 集合摘要。
-- `context_hash`：最终上下文包摘要。
+V2-TRANSPORT-16: Unknown operations MUST return `INVALID_OPERATION`.
 
-计算规则：
+V2-TRANSPORT-17: Unknown fields MUST NOT be allowed to weaken scope, provenance, immutability or authorization constraints.
 
-1. 将最终输出的记录按照 §9.5 排序。
-2. 使用确定性 JSON 规范化表示。
-3. 规范化时按对象键的 UTF-8 字节序排列。
-4. 数组保持契约规定的顺序。
-5. 使用 UTF-8 编码。
-6. 不包含 `request_id`、`compiled_at` 和非确定性诊断信息。
-7. 使用 SHA-256 计算摘要，格式为 `sha256:` 加 64 位小写十六进制字符串。
+V2-TRANSPORT-18: Every accepted request MUST produce exactly one correlated response.
 
-OPEN: 实现必须确认现有依赖中是否已有符合该规范的 SHA-256 和 JSON 规范化能力。不得仅为此假设一个未批准的新运行时服务或外部数据库。
+### 2.3 Response envelope
 
-## §10. Reviewer 硬隔离
-
-### 10.1 原则
-
-Reviewer 上下文必须在服务端形成独立的可见数据集合。
-
-Reviewer 不能依赖调用方过滤、提示词过滤或 UI 隐藏来保证独立性。
-
-隔离发生在：
-
-```text
-存储层
-  ↓
-身份与 capability 验证
-  ↓
-服务端角色过滤
-  ↓
-状态过滤
-  ↓
-确定性排序
-  ↓
-预算编译
-  ↓
-Reviewer 响应
-```
-
-任何阶段无法确认隔离策略是否正确时，必须拒绝编译。
-
-### 10.2 Reviewer 禁止读取的数据
-
-Reviewer 不得读取：
-
-1. `author_role=implementer` 的全部叙述性记录。
-2. Implementer 的 `conversation` 来源记录。
-3. Implementer 的 `attempt` 记录。
-4. Implementer 的 `anti_pattern` 叙述。
-5. Implementer 对 Finding 的自行判断、修复解释和完成声明。
-6. Implementer 的会话摘要。
-7. 未经可信执行主体验证的 Implementer 执行结果。
-8. 包含上述内容的混合摘要或预编译上下文。
-
-特别规定：
-
-`source_type=conversation` 的条目不得作为 Reviewer 的工程证据输入，不论其声明的 `author_role` 是什么。
-
-`author_role=implementer` 的叙述不得因为被复制到 Coordinator 摘要、metadata 或其他记录而重新获得 Reviewer 可见性。
-
-### 10.3 Reviewer 允许读取的数据
-
-Reviewer 默认允许读取：
-
-| 类型 | 条件 |
-|---|---|
-| Invariant | 已授权、有效的冻结约束 |
-| Ruling | 已批准且未撤销的裁决 |
-| Blocker | 非 Implementer 叙述来源；具有可验证来源 |
-| Finding | Reviewer、Coordinator 或可信系统来源 |
-| Anchor | 可信执行或外部事实采集来源 |
-| CI 结果 | 必须关联具体 `head_sha` |
-| PR 信息 | 必须保留仓库和 PR 身份 |
-
-对于 `finding`：
-
-- `author_role=reviewer`：可见。
-- `author_role=coordinator`：可见，但不得伪装成独立 Reviewer 证据。
-- `author_role=system`：只有来源经过验证时可见。
-- `author_role=implementer`：不可见。
-- 未知或无法认证的角色：不可见。
-
-对于 `anchor`：
-
-只有通过可信来源验证的 Anchor 才可见。
-
-对于 `execution_result`：
-
-只有来自可信 Sandbox Executor 或经批准事实采集主体的执行结果才可作为证据。
-
-OPEN: Sandbox Executor 的身份格式、签名机制和证据校验接口由 Step 3 定义，本契约不假定其已经存在。
-
-### 10.4 服务端角色身份
-
-服务端不得直接信任记录中由调用方填写的 `author_role`。
-
-角色必须绑定到经过认证的调用身份。
-
-最少 capability：
-
-| 角色 | 允许行为 | 禁止行为 |
-|---|---|---|
-| Coordinator | 编译协调上下文、管理授权范围内的裁决和工作记忆 | 伪造 Owner 批准、直接合并 |
-| Implementer | 写入实施证据、Attempt、执行关联记录 | 写 Reviewer verdict、派生子会话、修改冻结约束 |
-| Reviewer | 只读独立审查上下文；写入独立 Reviewer Finding | 修改实现记录、读取 Implementer 私有叙述、写入实现内容 |
-| System | 写入经过验证的执行与锚点记录 | 以系统身份绕过证据校验 |
-
-具体 capability token 格式为 OPEN，不能在 MA 尚未实现身份验证机制时宣称已具备强隔离能力。
-
-### 10.5 隔离失败
-
-以下情况必须 fail-closed：
-
-- 无法确认调用者身份。
-- 无法确认目标角色权限。
-- 无法识别记录的可信作者身份。
-- 预编译内容混入 Implementer 私有叙述。
-- 角色策略版本未知。
-- 数据库记录违反角色隔离约束。
-- 过滤器执行失败或结果不完整。
-
-错误码：
-
-```text
-ROLE_ISOLATION_VIOLATION
-SCOPE_VIOLATION
-INVALID_SCOPE
-```
-
-`ROLE_ISOLATION_VIOLATION` 用于隔离策略无法保证的情况。
-
-不得返回部分未经隔离验证的 Reviewer 上下文。
-
-不得通过返回 `entries=[]` 并标记成功来掩盖隔离失败。
-
-## §11. Anchor 优先与事实冲突处理
-
-### 11.1 事实优先级
-
-同一 WorkItem 下出现叙述与 Anchor 冲突时，读取规则为：
-
-```text
-当前权威 Git / CI / GitHub 状态
-        >
-经验证且未过期的 Anchor
-        >
-已验证的执行结果
-        >
-Ruling / Invariant（其适用范围内）
-        >
-Finding / Attempt / Conversation 叙述
-```
-
-注意：
-
-Invariant/Ruling 是工程约束和裁决，不是当前 Git 或 CI 状态的替代来源。
-
-### 11.2 冲突处理
-
-例如：
-
-- Attempt 声称 `head_sha=A`。
-- Anchor 记录 `head_sha=B`。
-- 当前 PR API 返回 `head_sha=C`。
-
-不得把三者合并为一个模糊的“最新 head”。
-
-必须：
-
-1. 保留三个来源的原始记录。
-2. 将不匹配的 Anchor 标记为 `stale` 或要求重新验证。
-3. 不把 Attempt 中的 head 作为当前事实。
-4. 不以旧 Anchor 覆盖当前 PR head。
-5. 在编译结果中明确拒绝使用过期事实作为当前基线。
-6. 如果无法确认当前状态，返回明确的未知或过期状态。
-
-### 11.3 Base/Head 漂移
-
-如果调用方提供的 `base_sha` 或 `head_sha` 与当前可信 Anchor 不一致：
-
-- 不得静默继续把旧 Anchor 当作当前状态。
-- 不得声称 PR 已通过针对新 head 的 CI。
-- 对需要精确基线的 Reviewer 编译，返回 `ANCHOR_STALE`。
-- 对仅用于历史调查的 Coordinator 编译，可在明确标记历史状态后提供旧记录。
-
-OPEN: 当前权威 GitHub 状态的在线校验由 Step 3 Loop Driver/Sandbox Broker 集成确定。v0.2 MA 单独运行时不能声称实时获知 GitHub 状态。
-
-## §12. 幂等、冲突与替代关系
-
-### 12.1 内容哈希
-
-每条结构化记录计算：
-
-```text
-content_hash = SHA256(canonical_record)
-```
-
-`canonical_record` 包含：
-
-- `work_item_id`
-- `memory_type`
-- `schema_version`
-- `content`
-- 类型专属字段
-- `source_type`
-- `source_id`
-- `author_role`
-- `supersedes`
-
-不包含：
-
-- `memory_id`
-- `captured_at`
-- 服务端访问计数
-- `last_accessed`
-- `receipt_id`
-- `request_id`
-
-这样，同一业务内容在不同请求时间重复提交时，不会仅因时间戳不同而形成新的逻辑记录。
-
-### 12.2 去重作用域
-
-唯一约束：
-
-```text
-UNIQUE(work_item_id, content_hash)
-```
-
-不得把 `work_item_id IS NULL` 当作全局唯一去重域。
-
-结构化工程记忆的 `work_item_id` 必须非空。
-
-### 12.3 冲突语义
-
-| 情况 | 结果 |
-|---|---|
-| 相同 WorkItem、相同 content_hash | `duplicate` |
-| 相同 memory_id、不同 content_hash | `IDEMPOTENCY_CONFLICT` |
-| 相同内容、不同 memory_id | 返回既有记录的 ID |
-| 替代目标不存在 | `MEMORY_CONFLICT` |
-| 替代目标属于其他 WorkItem | `INVALID_SCOPE` |
-| 替代链形成循环 | `MEMORY_CONFLICT` |
-| expected_previous_id 与当前版本不匹配 | `MEMORY_CONFLICT` |
-| 新记录违反冻结约束 | `SCOPE_VIOLATION` |
-
-### 12.4 supersedes / superseded_by
-
-`supersedes` 是写入字段。
-
-`superseded_by` 是服务端根据有效替代关系派生的读取字段。
-
-规则：
-
-1. 替代关系必须发生在同一个 `work_item_id`。
-2. 替代记录必须属于相同或明确兼容的记忆类型。
-3. 不允许替代链循环。
-4. 旧记录保留，不物理删除。
-5. 被替代记录的逻辑状态转为 `superseded`。
-6. `superseded_by` 必须唯一指向有效的新版本。
-7. 普通 Attempt 不得替代 Invariant 或 Ruling。
-8. Finding 的关闭不等于删除 Finding。
-
-### 12.5 持久写入回执
-
-与 MA Issue #46（durable idempotent WorkItem store receipts）衔接：
-
-v0.2 将回执作为协议目标定义，但不声称 #46 已经合并或已经实现。
-
-逻辑回执：
+Successful response:
 
 ```json
 {
-  "receipt_id": "rcpt-001",
-  "work_item_id": "WI-123",
-  "memory_id": "fnd-001",
-  "content_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "write_status": "created",
-  "created_at": "2026-11-30T06:00:00Z"
+  "contract_version": "0.2",
+  "request_id": "req_100",
+  "ok": true,
+  "result": {}
 }
 ```
 
-要求：
+Failed response:
 
-- 回执必须持久化。
-- 写入记录与回执必须在同一事务中提交。
-- 进程崩溃后，已提交的记录必须能够通过回执查询语义恢复。
-- 未提交的记录不能返回成功回执。
-- 重复写入必须返回原始回执。
-- 回执不得依赖进程内存。
-
-OPEN: v0.2 当前 operation 注册表没有单独的回执查询 operation。是否增加 `get_store_receipt`，以及是否通过现有读取响应恢复回执，由 #46 的实现设计和 SO 镜像评审决定。
-
-### 12.6 B2 本地实现边界
-
-以下内容仅记录为已知的本地分支进展，不视为 `origin/main` 已合并能力：
-
-- `content_hash` 列。
-- `(work_item_id, content_hash)` 唯一索引。
-- 写入去重。
-- 只读审计子命令。
-- `B2-FOLLOWUP-NULL-WORK-ITEM` 相关修正。
-
-v0.2 的验收必须以实际合并到目标分支的代码为准。
-
-不得因为本地分支已有实现就把相应能力标为主线已交付。
-
-## §13. 大小预算与资源上限
-
-### 13.1 基础限制
-
-继承 v0.1：
-
-| 资源 | 上限 |
-|---|---:|
-| 请求 JSON | 65,536 bytes |
-| 响应 JSON | 65,536 bytes |
-| 普通 content | 8,192 bytes |
-| query | 8,192 bytes |
-| request_id | 128 bytes |
-| metadata 顶层属性 | 128 |
-| JSON 嵌套深度 | 64 |
-| retrieve 默认 limit | 10 |
-| retrieve 最大结果 | 50 |
-
-### 13.2 v0.2 类型限制
-
-| 字段/资源 | 上限 |
-|---|---:|
-| `memory_id` | 128 bytes |
-| `work_item_id` | 128 bytes |
-| `source_id` | 128 bytes |
-| `finding_code` | 128 bytes |
-| `invariant_code` | 128 bytes |
-| `ruling_code` | 128 bytes |
-| `pattern_code` | 128 bytes |
-| `repo` | 256 bytes |
-| `decision` | 2,048 bytes |
-| `rationale` | 4,096 bytes |
-| `recommended_response` | 4,096 bytes |
-| 关联 ID 数组 | 32 项 |
-| `include_types` | 7 项 |
-| 单次结构化读取结果 | 50 条 |
-| 单次上下文编译结果 | 50 条 |
-| `max_chars` | 65,536 Unicode scalar values |
-
-### 13.3 计数定义
-
-- byte 上限按 UTF-8 字节数。
-- `max_chars` 按 Unicode scalar values。
-- 不按 UTF-16 code units 计数。
-- 不按显示宽度或终端列数计数。
-- 结构化记录必须完整序列化。
-- 单条记录不能容纳时整条省略。
-- 若单条记录超过自身字段或响应限制，返回验证错误，而不是将其作为预算省略处理。
-
-### 13.4 响应上限
-
-即使 `max_chars` 允许较大结果，最终 JSON 响应也必须不超过 65,536 bytes。
-
-响应序列化后超过上限时，按确定性排序继续省略尾部记录，并更新：
-
-- `entries_returned`
-- `entries_omitted`
-- `used_chars`
-
-不得输出半截 JSON。
-
-如果连最小错误响应都无法序列化，应按实现内部错误路径处理，不得写入额外 stdout 诊断文本。
-
-## §14. 错误码
-
-### 14.1 v0.1 错误码保留
-
-以下错误码语义继续保留：
-
-```text
-INVALID_REQUEST
-UNSUPPORTED_VERSION
-INVALID_OPERATION
-INVALID_ID
-INVALID_SCOPE
-SCOPE_VIOLATION
-INVALID_CONTENT
-INVALID_PROVENANCE
-STORAGE_ERROR
-SERIALIZATION_ERROR
-INTERNAL_ERROR
-ADAPTER_UNAVAILABLE
-ADAPTER_TIMEOUT
-ADAPTER_CRASHED
+```json
+{
+  "contract_version": "0.2",
+  "request_id": "req_100",
+  "ok": false,
+  "error": {
+    "code": "INVALID_ROLE",
+    "message": "The requested role is not supported.",
+    "retryable": false
+  }
+}
 ```
 
-### 14.2 v0.2 新增错误码
+V2-TRANSPORT-19: A v0.2 response MUST contain the exact request protocol version and request ID.
 
-```text
-INVALID_MEMORY_TYPE
-INVALID_MEMORY_STATUS
-INVALID_ANCHOR
-ANCHOR_STALE
-MEMORY_CONFLICT
-IDEMPOTENCY_CONFLICT
-ROLE_ISOLATION_VIOLATION
-CAPABILITY_DENIED
-```
+V2-TRANSPORT-20: A response MUST contain either `result` or `error`, never both.
 
-### 14.3 错误映射
-
-| 错误条件 | 错误码 |
-|---|---|
-| JSON 无法解析 | `INVALID_REQUEST` |
-| 未知协议版本 | `UNSUPPORTED_VERSION` |
-| 未知 operation | `INVALID_OPERATION` |
-| ID 格式错误 | `INVALID_ID` |
-| 缺少 WorkItem 作用域 | `INVALID_SCOPE` |
-| 跨 WorkItem 引用 | `SCOPE_VIOLATION` |
-| 调用者无对应写权限 | `CAPABILITY_DENIED` |
-| 角色声明与认证身份冲突 | `SCOPE_VIOLATION` |
-| content 超限或为空 | `INVALID_CONTENT` |
-| 来源信息缺失或不合法 | `INVALID_PROVENANCE` |
-| 未知记忆类型 | `INVALID_MEMORY_TYPE` |
-| 状态转换非法 | `INVALID_MEMORY_STATUS` |
-| Anchor 字段不合法 | `INVALID_ANCHOR` |
-| Base/Head 不匹配 | `ANCHOR_STALE` |
-| 替代链冲突 | `MEMORY_CONFLICT` |
-| 相同 ID、不同内容 | `IDEMPOTENCY_CONFLICT` |
-| Reviewer 隔离无法保证 | `ROLE_ISOLATION_VIOLATION` |
-| SQLite 操作失败 | `STORAGE_ERROR` |
-| JSON 序列化失败 | `SERIALIZATION_ERROR` |
-| 未预期内部故障 | `INTERNAL_ERROR` |
-
-错误响应不能包含被隔离记录的内容或 ID。
-
-## §15. 存储与迁移约束
-
-v0.2 允许增加 SQLite 表或列，但不得破坏 v0.1 数据读取与写入路径。
-
-最低要求：
-
-1. v0.1 `memories` 表继续可用。
-2. v0.1 `store` 与 `retrieve` 语义不变。
-3. 结构化记忆不得通过不透明的 metadata 字段替代类型化持久化约束。
-4. 结构化记录必须保留 WorkItem 作用域。
-5. 内容哈希必须与 WorkItem 作用域共同构成去重键。
-6. 回执必须具有持久化存储。
-7. 替代关系必须能通过数据库约束或事务内校验保持一致。
-8. 角色过滤必须在服务端完成。
-9. 迁移失败不得使既有 v0.1 读取路径进入不确定状态。
-
-具体表结构、索引和迁移步骤见：
-
-[`engineering-memory-model.md`](../architecture/engineering-memory-model.md)。
-
-OPEN: 最终 DDL、SQLite migration 编号、回滚策略以及是否将结构化记录映射到单独表，必须由 MA 实现评审确定。
-
-## §16. 权威性、作用域与安全纪律
-
-以下 v0.1 原则继续有效：
-
-1. 记忆是历史证据，不是权威覆盖。
-2. 不得覆盖当前 Owner 指令。
-3. 不得覆盖当前权威项目状态。
-4. 不得覆盖当前 main 源码。
-5. 不得覆盖最新 Issue 决策。
-6. 不得覆盖权限和安全边界。
-7. 缺失 `work_item_id` 时禁止全局检索。
-8. 不得用 `session_id` 顶替 `work_item_id`。
-9. 不得跨 WorkItem 返回条目。
-10. SO 侧继续对返回条目的 `work_item_id` 执行二次校验。
-
-新增规则：
-
-- 不得把会话声称的测试结果当作 Sandbox 执行事实。
-- 不得把 Attempt 的 head SHA 当作当前 PR head。
-- 不得把旧 Anchor 当作当前 CI 状态。
-- 不得把 Implementer 的自述复制到 Reviewer 可见记录中。
-- 不得把未经 Owner 批准的模型建议写成有效 Ruling。
-- 不得通过角色切换绕过 capability 限制。
-
-## §17. 编译器版本与可重复性
-
-编译器版本必须显式返回。
-
-v0.2 初始版本：
-
-```text
-compiler_version = 0.2.0
-```
-
-排序规则、角色策略、规范化方式或预算语义发生不兼容变化时，必须升级编译器版本或策略版本。
-
-同一编译器版本不得在不升级版本号的情况下静默改变：
-
-- 角色可见性；
-- 记录排序；
-- 预算优先级；
-- `entries_omitted` 定义；
-- JSON 规范化规则；
-- SHA 摘要范围。
-
-`compiled_at` 是响应时间元数据，不属于确定性内容摘要。
-
-## §18. 验收测试清单
-
-以下测试名可直接作为 Rust 集成测试或单元测试名称。测试必须使用真实 SQLite 持久化路径；不能只验证纯内存 mock 的理想行为。
-
-### 18.1 协议与兼容性
-
-| 编号 | 标记 | 测试名 | 验收要求 |
-|---|---|---|---|
-| C001 | [MA] | `v01_store_behavior_remains_unchanged` | v0.1 store 语义不变 |
-| C002 | [MA] | `v01_retrieve_behavior_remains_unchanged` | v0.1 retrieve 语义不变 |
-| C003 | [MA] | `v02_new_operations_are_registered` | 三个 v0.2 operation 可识别 |
-| C004 | [MA] | `unknown_contract_version_is_rejected` | 返回 UNSUPPORTED_VERSION |
-| C005 | [MA] | `unknown_operation_is_rejected` | 返回 INVALID_OPERATION |
-| C006 | [MA] | `stdio_process_handles_only_first_complete_request` | 一次进程只处理第一条完整请求 |
-| C007 | [SO] | `so_v02_request_envelope_matches_ma_contract` | SO 信封字段一致 |
-| C008 | [both] | `cross_repository_contract_version_matches` | SO 与 MA 协议版本一致 |
-
-### 18.2 结构化记忆
-
-| 编号 | 标记 | 测试名 | 验收要求 |
-|---|---|---|---|
-| M001 | [MA] | `store_engineering_memory_accepts_valid_finding` | 合法 Finding 可写入 |
-| M002 | [MA] | `store_engineering_memory_accepts_valid_blocker` | 合法 Blocker 可写入 |
-| M003 | [MA] | `store_engineering_memory_accepts_valid_invariant` | 合法 Invariant 可写入 |
-| M004 | [MA] | `store_engineering_memory_accepts_valid_ruling` | 合法 Ruling 可写入 |
-| M005 | [MA] | `store_engineering_memory_accepts_valid_attempt` | 合法 Attempt 可写入 |
-| M006 | [MA] | `store_engineering_memory_accepts_valid_anti_pattern` | 合法 AntiPattern 可写入 |
-| M007 | [MA] | `store_engineering_memory_accepts_valid_anchor` | 合法 Anchor 可写入 |
-| M008 | [MA] | `unknown_memory_type_is_rejected` | 未知类型拒绝 |
-| M009 | [MA] | `invalid_memory_status_transition_is_rejected` | 非法状态拒绝 |
-| M010 | [MA] | `cross_work_item_supersedes_is_rejected` | 跨 WorkItem 替代拒绝 |
-| M011 | [MA] | `supersedes_cycle_is_rejected` | 替代循环拒绝 |
-| M012 | [MA] | `resolved_finding_requires_resolution_evidence` | 关闭 Finding 必须保留依据 |
-| M013 | [MA] | `implementer_cannot_modify_frozen_invariant` | Implementer 不能覆盖冻结约束 |
-| M014 | [MA] | `owner_approval_is_required_for_active_ruling` | 未批准 Ruling 不得生效 |
-
-### 18.3 幂等与持久化
-
-| 编号 | 标记 | 测试名 | 验收要求 |
-|---|---|---|---|
-| I001 | [MA] | `same_work_item_content_hash_is_deduplicated` | 相同内容不重复创建 |
-| I002 | [MA] | `different_work_items_do_not_share_deduplication` | 不跨 WorkItem 去重 |
-| I003 | [MA] | `same_memory_id_different_hash_returns_conflict` | 返回 IDEMPOTENCY_CONFLICT |
-| I004 | [MA] | `duplicate_write_returns_original_receipt` | 重复写入返回原回执 |
-| I005 | [MA] | `memory_and_receipt_commit_atomically` | 记录和回执原子提交 |
-| I006 | [MA] | `committed_receipt_survives_process_restart` | 重启后回执仍存在 |
-| I007 | [MA] | `failed_transaction_does_not_return_success_receipt` | 失败事务无成功回执 |
-| I008 | [MA] | `null_work_item_is_not_a_global_deduplication_scope` | NULL 不形成全局去重 |
-
-### 18.4 角色隔离
-
-| 编号 | 标记 | 测试名 | 验收要求 |
-|---|---|---|---|
-| R001 | [MA] | `reviewer_context_excludes_implementer_attempts` | 不返回 Implementer Attempt |
-| R002 | [MA] | `reviewer_context_excludes_implementer_anti_patterns` | 不返回 Implementer AntiPattern |
-| R003 | [MA] | `reviewer_context_excludes_conversation_records` | 不返回 conversation 来源叙述 |
-| R004 | [MA] | `reviewer_context_excludes_implementer_findings` | 不返回 Implementer 自述 Finding |
-| R005 | [MA] | `reviewer_context_accepts_trusted_reviewer_findings` | 可读取可信 Reviewer Finding |
-| R006 | [MA] | `reviewer_context_accepts_validated_anchors` | 可读取可信 Anchor |
-| R007 | [MA] | `reviewer_cannot_override_visibility_with_include_attempts` | 参数不能绕过隔离 |
-| R008 | [MA] | `unverified_author_role_fails_closed` | 未认证角色不能进入 Reviewer |
-| R009 | [MA] | `isolation_failure_returns_error_not_partial_context` | 隔离失败拒绝整个编译 |
-| R010 | [MA] | `precompiled_mixed_context_is_rejected_for_reviewer` | 混合上下文不能通过 |
-| R011 | [SO] | `reviewer_identity_is_bound_to_independent_account` | SO 侧身份绑定经验证 |
-| R012 | [both] | `reviewer_context_isolation_survives_cross_repository_handoff` | 跨仓库传递不破坏隔离 |
-
-### 18.5 确定性编译
-
-| 编号 | 标记 | 测试名 | 验收要求 |
-|---|---|---|---|
-| D001 | [MA] | `compile_context_requires_work_item_id` | 作用域必填 |
-| D002 | [MA] | `compile_context_uses_stable_type_priority` | 类型排序稳定 |
-| D003 | [MA] | `compile_context_uses_stable_tie_breaker` | 平局使用 memory_id |
-| D004 | [MA] | `compile_context_is_repeatable_for_same_input` | 相同输入产生相同摘要 |
-| D005 | [MA] | `compile_context_hash_excludes_compiled_at` | 时间戳不影响摘要 |
-| D006 | [MA] | `compile_context_hash_changes_when_content_changes` | 内容变化改变摘要 |
-| D007 | [MA] | `compile_context_omits_whole_entries_over_budget` | 不截断 |
-| D008 | [MA] | `compile_context_entries_omitted_counts_budget_omissions_only` | 计数语义正确 |
-| D009 | [MA] | `compile_context_never_exceeds_response_limit` | 响应不超 64 KiB |
-| D010 | [MA] | `compile_context_reports_policy_and_compiler_versions` | 元数据完整 |
-
-### 18.6 Anchor 与事实优先
-
-| 编号 | 标记 | 测试名 | 验收要求 |
-|---|---|---|---|
-| A001 | [MA] | `invalid_git_sha_is_rejected` | SHA 格式验证 |
-| A002 | [MA] | `anchor_requires_trusted_source` | 非可信来源不能成为有效 Anchor |
-| A003 | [MA] | `stale_anchor_is_not_current_fact` | 过期锚点不冒充当前事实 |
-| A004 | [MA] | `head_sha_mismatch_returns_anchor_stale` | Head 漂移明确报错 |
-| A005 | [MA] | `base_sha_mismatch_returns_anchor_stale` | Base 漂移明确报错 |
-| A006 | [MA] | `attempt_narrative_cannot_override_anchor` | 叙述不能覆盖 Anchor |
-| A007 | [MA] | `anchor_set_hash_is_stable` | Anchor 摘要稳定 |
-| A008 | [SO] | `so_revalidates_work_item_scope_on_adapter_results` | SO 二次作用域校验 |
-| A009 | [both] | `sandbox_evidence_is_bound_to_exact_head_sha` | 执行证据与 head 对齐 |
-
-### 18.7 资源与安全
-
-| 编号 | 标记 | 测试名 | 验收要求 |
-|---|---|---|---|
-| B001 | [MA] | `request_size_limit_is_enforced` | 请求不超过 64 KiB |
-| B002 | [MA] | `response_size_limit_is_enforced` | 响应不超过 64 KiB |
-| B003 | [MA] | `structured_content_byte_limit_is_enforced` | content 不超过 8 KiB |
-| B004 | [MA] | `max_chars_counts_unicode_scalar_values` | Unicode 计数正确 |
-| B005 | [MA] | `oversized_entry_is_omitted_without_truncation` | 整条省略 |
-| B006 | [MA] | `json_depth_limit_is_enforced` | 嵌套深度不超过 64 |
-| B007 | [MA] | `metadata_property_limit_is_enforced` | 顶层属性不超过 128 |
-| B008 | [MA] | `stdout_contains_protocol_data_only` | stdout 无诊断文本 |
-| B009 | [both] | `adapter_scope_violation_is_rejected_by_so` | SO 二次拒绝越权结果 |
-
-## §19. 双仓库变更控制
-
-本契约必须与 `oahcom/chatgpt-session-ops` 中的对应 Adapter 契约镜像保持语义一致。
-
-任何契约变更必须：
-
-1. 同步更新 MA 和 SO 两仓库的对应文档。
-2. 两边使用相同的 Protocol version。
-3. 两边使用相同的字段、错误码和作用域语义。
-4. 增加或更新跨仓库兼容测试。
-5. 不允许一边先改变 operation 语义、另一边继续按旧语义运行。
-6. 对 Reviewer 隔离、幂等、Anchor 和权限语义的变化必须进行专项审查。
-7. 在 SO Issue #2 与 MA Issue #23 记录决策和兼容性证据。
-8. 对任何尚未在 SO 落地的能力明确标记为 OPEN，不得将文档定义写成现有运行能力。
-
-### 19.1 版本升级规则
-
-沿用 v0.1 规则：
-
-- 新增可选字段：可升级 minor。
-- 新增 operation：可升级 minor。
-- 改变必填字段、字段语义、作用域、错误语义或帧格式：必须升级 major。
-- 仅修正不改变语义的文字错误：可不改变版本号。
-
-### 19.2 发布门槛
-
-v0.2 标记为 FROZEN FOR DEVELOPMENT 前，必须具备：
-
-- SO 镜像文件；
-- MA 与 SO 一致的字段 Schema；
-- 跨仓库兼容测试；
-- Reviewer 隔离验收；
-- 结构化记录持久化验收；
-- 确定性编译验收；
-- 幂等回执验收。
-
-在此之前，本文件仅为待批准设计契约，不代表 SO 或 MA 已经交付全部功能。
+V2-TRANSPORT-21: A successful response MUST mean that the requested persistence or compilation operation completed successfully. It MUST NOT imply that an unverified memory became verified.
 
 ---
 
-## NOTES
+## 3. Identifier and common data conventions
 
-1. OPEN: SO 对应契约镜像的准确路径及 v0.2 同步状态尚待确认。
-2. OPEN: SO 是否已经支持 v0.2 operation 信封和角色 capability。
-3. OPEN: 独立 Reviewer 账号身份如何传递到 MA，以及如何验证作者角色。
-4. OPEN: Sandbox Executor 的认证、签名及事实证据格式由 Step 3 确定。
-5. OPEN: SHA-256 和确定性 JSON 规范化的现有 Rust 依赖可用性待确认。
-6. OPEN: #46 尚为开放 Issue；持久回执的数据库实现和崩溃恢复能力不能视为已合并。
-7. OPEN: 是否新增 `get_store_receipt` operation，待 #46 设计评审。
-8. OPEN: Invariant 的 global scope 授权与跨 WorkItem 继承策略待 Owner 决策。
-9. OPEN: Anchor 实时有效性校验由 MA 本地记录还是 Step 3 外部 Broker 完成，待架构决策。
-10. OPEN: 最终 SQLite DDL、迁移版本、回滚方案待 MA 实现评审。
-11. OPEN: v0.1 单请求进程行为需要结合 Issue #35 的合并证据确认。
-12. OPEN: SO #2 与 MA #23 的决策记录必须在契约冻结前更新。
+### 3.1 Identifiers
+
+The following identifiers are distinct and MUST NOT be interchanged:
+
+| Identifier | Meaning | Authority |
+|---|---|---|
+| session_id | Conversation/session identity | SO |
+| work_item_id | Continuous engineering work identity | SO |
+| memory_id | Individual stored memory identity | MA |
+| request_id | Protocol invocation correlation | SO |
+| finding_id | Logical defect identity | SO or authorized finding creator |
+| attempt_id | Individual implementation attempt | SO or authorized attempt creator |
+| anchor_id | Exact execution evidence identity | Execution plane |
+| compile_id | Context compilation identity | MA |
+| event_id | Immutable convergence event identity | SO |
+
+### 3.2 WorkItem identity
+
+V2-ID-01: `work_item_id` MUST follow the v0.1 format:
+
+`wi_<UUIDv4>`
+
+V2-ID-02: MA MUST NOT create, infer, rename or replace WorkItem identifiers.
+
+V2-ID-03: All v0.2 WorkItem-scoped records MUST contain a valid `work_item_id`.
+
+V2-ID-04: A record's `work_item_id` MUST be immutable after creation.
+
+### 3.3 Common serialization conventions
+
+V2-DATA-01: All timestamps MUST use UTC RFC3339 serialization.
+
+V2-DATA-02: All SHA-256 digests MUST use 64 lowercase hexadecimal characters.
+
+V2-DATA-03: Git commit identifiers MUST be full commit identifiers, not abbreviated display hashes.
+
+V2-DATA-04: All JSON object fields defined as required MUST be present, including fields whose values are explicitly `null`.
+
+V2-DATA-05: Arrays MUST preserve their defined ordering.
+
+V2-DATA-06: Enumerated values MUST use their exact lowercase or uppercase spellings as specified by the individual model.
+
+V2-DATA-07: Unknown typed-memory kinds MUST be rejected rather than silently converted into ordinary text memories.
+
+V2-DATA-08: All persisted typed records MUST preserve their original creation timestamp and provenance.
+
+V2-DATA-09: Serialization and deserialization MUST preserve every defined field without lossy conversion.
+
+---
+
+## 4. Typed Engineering Memory
+
+### 4.1 Overview
+
+v0.2 introduces the following first-class engineering-memory types:
+
+1. `Invariant`
+2. `Ruling`
+3. `OpenFinding`
+4. `AttemptRecord`
+5. `AntiPattern`
+6. `ExactAnchor`
+7. `FrozenSpec`
+8. `DeterministicCheckOutput`
+
+Each record MUST be independently addressable, typed, validated and associated with an explicit WorkItem.
+
+The existing `memories` table remains the compatibility storage layer for ordinary v0.1 memories. Typed engineering records MUST NOT depend on parsing arbitrary prose to recover their semantic type.
+
+### 4.2 Common typed-memory envelope
+
+Every typed record MUST have the following logical envelope:
+
+```json
+{
+  "memory_id": "uuid",
+  "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
+  "kind": "invariant",
+  "schema_version": 1,
+  "content_hash": "64-lowercase-hex",
+  "created_at": "2026-11-30T10:00:00Z",
+  "created_by": {
+    "actor_id": "so-owner",
+    "role": "coordinator",
+    "session_id": "session-001"
+  },
+  "provenance": {
+    "source_type": "user_instruction",
+    "source_id": "issue-1822",
+    "captured_at": "2026-11-30T10:00:00Z"
+  },
+  "verification_status": "unverified",
+  "payload": {}
+}
+```
+
+The example illustrates the common structure. Individual record types impose additional required fields.
+
+V2-TM-01: Every typed record MUST contain the common envelope.
+
+V2-TM-02: `memory_id` MUST be unique globally.
+
+V2-TM-03: `content_hash` MUST be calculated from the canonical serialized record payload, excluding `memory_id`, `created_at` and storage-specific fields.
+
+V2-TM-04: The canonicalization algorithm MUST be RFC 8785 JSON Canonicalization Scheme applied to a JSON value normalized to Unicode NFC before hashing.
+
+V2-TM-05: A record MUST NOT change its `work_item_id`, `kind`, `schema_version`, `created_at` or `content_hash` after persistence.
+
+V2-TM-06: A typed record MUST NOT be treated as an ordinary text memory merely because its payload cannot be decoded.
+
+V2-TM-07: A typed record MUST be retrievable by `memory_id` and by its typed-memory query dimensions.
+
+V2-TM-08: Typed records MUST be persisted transactionally. A successful Store response MUST mean the complete record and its deduplication identity have been committed.
+
+### 4.3 Invariant
+
+An `Invariant` represents a persistent engineering constraint that downstream implementation and review roles MUST respect.
+
+Payload:
+
+```json
+{
+  "invariant_id": "inv-001",
+  "statement": "All retrieval operations must enforce explicit WorkItem scope.",
+  "severity": "mandatory",
+  "authority": "owner",
+  "status": "active",
+  "supersedes": null
+}
+```
+
+Field definitions:
+
+| Field | Type | Constraint |
+|---|---|---|
+| invariant_id | string | Non-empty; unique within WorkItem |
+| statement | string | Non-empty |
+| severity | enum | `mandatory`, `advisory` |
+| authority | enum | `owner`, `architecture_owner` |
+| status | enum | `active`, `superseded`, `revoked` |
+| supersedes | string/null | Existing invariant ID |
+
+V2-TM-09: An active Invariant MUST be immutable to implementer, reviewer and coordinator downstream write operations.
+
+V2-TM-10: MA MUST reject an attempt to replace or mutate an existing Invariant through an ordinary update operation.
+
+V2-TM-11: A correction MUST be represented as a new append-only Invariant with an explicit `supersedes` reference.
+
+V2-TM-12: A superseding Invariant MUST reference an existing Invariant in the same WorkItem.
+
+V2-TM-13: MA MUST NOT delete the historical record of a superseded Invariant.
+
+V2-TM-14: Only an explicitly authorized owner-level operation may create a superseding or revocation event.
+
+V2-TM-15: A superseded or revoked Invariant MUST remain available for historical provenance but MUST NOT be presented as an active constraint.
+
+Uniqueness key:
+
+`(work_item_id, invariant_id)`
+
+### 4.4 Ruling
+
+A `Ruling` represents an authoritative resolution of an engineering decision, conflict or disputed interpretation.
+
+Payload:
+
+```json
+{
+  "ruling_id": "rul-001",
+  "subject": "required_context_scope",
+  "decision": "Reviewer context must exclude implementer self-reports.",
+  "rationale": "Independent review requires evidence isolation.",
+  "authority": "owner",
+  "status": "active",
+  "supersedes": null
+}
+```
+
+Field definitions:
+
+| Field | Type | Constraint |
+|---|---|---|
+| ruling_id | string | Non-empty; unique within WorkItem |
+| subject | string | Non-empty |
+| decision | string | Non-empty |
+| rationale | string | Non-empty |
+| authority | enum | `owner`, `architecture_owner` |
+| status | enum | `active`, `superseded`, `revoked` |
+| supersedes | string/null | Existing ruling ID |
+
+V2-TM-16: A Ruling MUST be append-only.
+
+V2-TM-17: Downstream roles MUST NOT overwrite an existing Ruling.
+
+V2-TM-18: A changed decision MUST create a new Ruling with a valid `supersedes` reference.
+
+V2-TM-19: A Ruling MUST preserve its originating authority and provenance.
+
+V2-TM-20: A Ruling MUST NOT be promoted to owner authority merely because a coordinator or implementer repeats it.
+
+V2-TM-21: Historical Rulings MUST remain distinguishable from active Rulings.
+
+Uniqueness key:
+
+`(work_item_id, ruling_id)`
+
+### 4.5 OpenFinding
+
+An `OpenFinding` represents a defect or review finding with an explicit severity and verification-based closure.
+
+Payload:
+
+```json
+{
+  "finding_id": "finding-001",
+  "severity": "BLOCKER",
+  "description": "Cross-WorkItem retrieval is not isolated.",
+  "status": "open",
+  "first_discovered_head_sha": "full-commit-sha",
+  "first_discovered_at": "2026-11-30T10:00:00Z",
+  "closed_at": null,
+  "closed_validation_head_sha": null,
+  "closure_anchor_id": null,
+  "related_attempt_ids": [],
+  "related_anchor_ids": []
+}
+```
+
+Field definitions:
+
+| Field | Type | Constraint |
+|---|---|---|
+| finding_id | string | Globally unique logical finding ID |
+| severity | enum | `BLOCKER`, `MAJOR`, `MINOR` |
+| description | string | Non-empty |
+| status | enum | `open`, `closed`, `reopened` |
+| first_discovered_head_sha | string | Full Git commit SHA |
+| first_discovered_at | timestamp | Required |
+| closed_at | timestamp/null | Required field |
+| closed_validation_head_sha | string/null | Required field |
+| closure_anchor_id | string/null | Required field |
+| related_attempt_ids | string[] | Unique IDs |
+| related_anchor_ids | string[] | Unique IDs |
+
+V2-TM-22: An OpenFinding MUST bind its first discovery to the exact `first_discovered_head_sha`.
+
+V2-TM-23: `first_discovered_head_sha` MUST be immutable.
+
+V2-TM-24: A finding MUST NOT transition to `closed` solely because an implementer claims that it was fixed.
+
+V2-TM-25: A finding MUST have a deterministic validation anchor before closure.
+
+V2-TM-26: A closed finding MUST contain non-null `closed_at`, `closed_validation_head_sha` and `closure_anchor_id`.
+
+V2-TM-27: `closed_validation_head_sha` MUST equal the `head_sha` of its closure anchor.
+
+V2-TM-28: A closure anchor MUST identify deterministic execution evidence that verifies the relevant defect is resolved.
+
+V2-TM-29: A finding MUST NOT be closed by an anchor belonging to another repository or WorkItem.
+
+V2-TM-30: Reopening a finding MUST preserve its original discovery SHA and all previous closure events.
+
+V2-TM-31: Reopening MUST create an append-only lifecycle event rather than erase the previous closure evidence.
+
+V2-TM-32: Every finding severity change MUST be recorded as an immutable event.
+
+Uniqueness key:
+
+`(work_item_id, finding_id)`
+
+A finding MUST have one logical identity across its discovery, attempted fixes, closures and reopenings.
+
+### 4.6 AttemptRecord
+
+An `AttemptRecord` represents an implementation or repair attempt.
+
+Payload:
+
+```json
+{
+  "attempt_id": "attempt-001",
+  "round": 1,
+  "actor_role": "implementer",
+  "base_sha": "full-commit-sha",
+  "head_sha": "full-commit-sha",
+  "outcome": "failed",
+  "started_at": "2026-11-30T10:00:00Z",
+  "finished_at": "2026-11-30T10:10:00Z",
+  "error_fingerprints": [
+    "64-lowercase-hex"
+  ],
+  "affected_finding_ids": [
+    "finding-001"
+  ],
+  "execution_anchor_ids": [],
+  "summary": "The attempted repair did not pass CI."
+}
+```
+
+Field definitions:
+
+| Field | Type | Constraint |
+|---|---|---|
+| attempt_id | string | Globally unique |
+| round | integer | Greater than zero |
+| actor_role | enum | `coordinator`, `implementer`, `reviewer` |
+| base_sha | string/null | Full SHA when available |
+| head_sha | string/null | Full SHA when available |
+| outcome | enum | `succeeded`, `failed`, `abandoned`, `incomplete` |
+| started_at | timestamp | Required |
+| finished_at | timestamp/null | Must not precede start |
+| error_fingerprints | string[] | Unique SHA-256 fingerprints |
+| affected_finding_ids | string[] | Unique IDs |
+| execution_anchor_ids | string[] | Unique IDs |
+| summary | string | Non-empty |
+
+V2-TM-33: Every implementation attempt submitted as engineering memory MUST have an AttemptRecord.
+
+V2-TM-34: Failed attempts MUST remain retrievable after subsequent successful attempts.
+
+V2-TM-35: A new attempt MUST NOT overwrite an earlier attempt.
+
+V2-TM-36: Every error fingerprint MUST be retained exactly as submitted and validated against the SHA-256 format.
+
+V2-TM-37: AttemptRecord MUST distinguish an unverified self-reported outcome from an execution-plane verified outcome.
+
+V2-TM-38: An AttemptRecord MUST NOT claim `succeeded` as verified without a valid execution anchor.
+
+V2-TM-39: Attempt round numbers MUST be positive integers and MUST be associated with the WorkItem's recorded convergence history.
+
+V2-TM-40: MA MUST NOT infer the next round number from session ordering or timestamps.
+
+Uniqueness key:
+
+`(work_item_id, attempt_id)`
+
+### 4.7 AntiPattern
+
+An `AntiPattern` records a failure pattern that should not be repeated without an explicit justification.
+
+Payload:
+
+```json
+{
+  "anti_pattern_id": "anti-001",
+  "pattern_key": "repeated-migration-without-schema-validation",
+  "description": "Repeatedly modifying migration code without testing old databases.",
+  "error_fingerprints": [
+    "64-lowercase-hex"
+  ],
+  "origin_attempt_ids": [
+    "attempt-001"
+  ],
+  "status": "active",
+  "recommended_avoidance": "Run migration compatibility tests before modifying the schema."
+}
+```
+
+Field definitions:
+
+| Field | Type | Constraint |
+|---|---|---|
+| anti_pattern_id | string | Unique within WorkItem |
+| pattern_key | string | Non-empty stable key |
+| description | string | Non-empty |
+| error_fingerprints | string[] | Unique SHA-256 fingerprints |
+| origin_attempt_ids | string[] | Existing attempt IDs |
+| status | enum | `active`, `retired` |
+| recommended_avoidance | string | Non-empty |
+
+V2-TM-41: An AntiPattern MUST reference at least one originating failed or abandoned AttemptRecord.
+
+V2-TM-42: An AntiPattern MUST preserve the error fingerprints that support its classification.
+
+V2-TM-43: Repeated occurrences MUST append occurrence references rather than replace the original evidence.
+
+V2-TM-44: An AntiPattern MUST NOT be treated as proof that a new attempt will fail.
+
+V2-TM-45: Retiring an AntiPattern MUST preserve its historical record.
+
+Uniqueness key:
+
+`(work_item_id, pattern_key)`
+
+### 4.8 ExactAnchor
+
+An `ExactAnchor` binds a memory claim to an exact repository and execution state.
+
+Payload:
+
+```json
+{
+  "anchor_id": "anchor-001",
+  "repo": "oahcom/ai-memory-adapter",
+  "pr": 1832,
+  "base_sha": "full-commit-sha",
+  "head_sha": "full-commit-sha",
+  "ci_state": "passed",
+  "tool_name": "sandbox-executor",
+  "tool_output_digest": "64-lowercase-hex",
+  "error_fingerprint": null,
+  "issued_at": "2026-11-30T10:00:00Z",
+  "issuer": "execution-plane"
+}
+```
+
+Field definitions:
+
+| Field | Type | Constraint |
+|---|---|---|
+| anchor_id | string | Globally unique |
+| repo | string | Canonical owner/repository identifier |
+| pr | integer/null | Positive PR number when applicable |
+| base_sha | string | Full commit SHA |
+| head_sha | string | Full commit SHA |
+| ci_state | enum | `passed`, `failed`, `pending`, `cancelled`, `unknown` |
+| tool_name | string | Non-empty |
+| tool_output_digest | string | SHA-256 |
+| error_fingerprint | string/null | SHA-256 when present |
+| issued_at | timestamp | Required |
+| issuer | string | Authorized execution-plane identity |
+
+V2-TM-46: An ExactAnchor MUST be issued by the deterministic execution plane.
+
+V2-TM-47: MA MUST NOT issue, fabricate or infer an ExactAnchor.
+
+V2-TM-48: An ExactAnchor MUST bind `repo`, `pr`, `base_sha`, `head_sha` and `ci_state` as one indivisible evidence record.
+
+V2-TM-49: An anchor MUST NOT be reused to describe a different head SHA.
+
+V2-TM-50: A successful CI claim MUST have `ci_state = passed`.
+
+V2-TM-51: A failed execution MUST NOT be represented as a successful verification.
+
+V2-TM-52: An anchor MUST preserve its original tool output digest and issuer.
+
+V2-TM-53: An anchor MUST be immutable after acceptance.
+
+V2-TM-54: A new head SHA MUST require a new anchor for any subsequent verification claim.
+
+V2-TM-55: An anchor MUST be checked against the WorkItem's authorized repository and PR association when those associations are available from SO.
+
+Uniqueness key:
+
+`(repo, pr, head_sha, tool_name, tool_output_digest)`
+
+### 4.9 FrozenSpec
+
+The FrozenSpec is the authoritative implementation specification supplied by SO.
+
+Payload:
+
+```json
+{
+  "spec_id": "spec-001",
+  "version": 1,
+  "content": "Frozen implementation requirements.",
+  "content_hash": "64-lowercase-hex",
+  "frozen_at": "2026-11-30T10:00:00Z",
+  "authority": "coordinator"
+}
+```
+
+V2-TM-56: A FrozenSpec MUST be immutable after freezing.
+
+V2-TM-57: A specification change MUST create a new version with a new content hash.
+
+V2-TM-58: MA MUST NOT infer that an ordinary conversation message is a FrozenSpec.
+
+V2-TM-59: Only an explicitly authorized SO operation may mark a specification as frozen.
+
+V2-TM-60: Context compilation MUST select the authoritative frozen version supplied by SO, not the most recently mentioned specification in chat history.
+
+Uniqueness key:
+
+`(work_item_id, spec_id, version)`
+
+### 4.10 DeterministicCheckOutput
+
+A DeterministicCheckOutput stores the objective output of an execution-plane check.
+
+Payload:
+
+```json
+{
+  "check_id": "check-001",
+  "anchor_id": "anchor-001",
+  "check_name": "cargo-test",
+  "status": "passed",
+  "output_digest": "64-lowercase-hex",
+  "summary": "All tests passed.",
+  "executed_at": "2026-11-30T10:00:00Z"
+}
+```
+
+V2-TM-61: A DeterministicCheckOutput MUST reference an existing ExactAnchor.
+
+V2-TM-62: Its `output_digest` MUST match the corresponding execution evidence.
+
+V2-TM-63: A summary MUST NOT replace the original output digest.
+
+V2-TM-64: MA MUST distinguish execution-plane outputs from conversation summaries.
+
+V2-TM-65: A check MUST NOT be considered passed solely because its summary contains words such as `passed`, `success` or `green`.
+
+Uniqueness key:
+
+`(work_item_id, anchor_id, check_name, output_digest)`
+
+---
+
+## 5. Verification state and deterministic anchoring
+
+### 5.1 Verification states
+
+Every engineering-memory record MUST have an explicit verification state.
+
+Allowed values:
+
+- `unverified`
+- `verified`
+- `rejected`
+
+V2-VERIFY-01: A record submitted without execution-plane evidence MUST default to `unverified`.
+
+V2-VERIFY-02: A record MUST NOT be marked `verified` based solely on a conversation message, model output, user assertion or implementer self-report.
+
+V2-VERIFY-03: A record claiming successful checks MUST reference a valid ExactAnchor.
+
+V2-VERIFY-04: A verified execution claim MUST include:
+
+- `anchor_id`
+- `head_sha`
+- `tool_output_digest`
+- `error_fingerprint`, where applicable
+- Execution-plane issuer identity
+
+V2-VERIFY-05: If the execution-plane evidence is absent, incomplete, invalid or unverifiable, the record MUST remain `unverified`.
+
+V2-VERIFY-06: An unverified record MUST NOT be included in a Reviewer context package as deterministic verification evidence.
+
+V2-VERIFY-07: An unverified record MAY be retained for Coordinator analysis if its unverified status is explicitly visible.
+
+V2-VERIFY-08: An unverified record MUST NOT be silently promoted during retrieval or compilation.
+
+V2-VERIFY-09: A verified record MUST be immutable with respect to its evidence fields.
+
+V2-VERIFY-10: Evidence correction MUST create a new evidence record rather than overwrite the original anchor.
+
+### 5.2 Execution-plane authority
+
+V2-VERIFY-11: MA MUST maintain a distinction between the identity of the memory submitter and the identity of the execution-plane evidence issuer.
+
+V2-VERIFY-12: MA MUST validate the structural integrity of an anchor before accepting it.
+
+V2-VERIFY-13: Structural validation MUST NOT be described as independent proof that the execution-plane issuer is trustworthy.
+
+V2-VERIFY-14: Trust in the execution-plane issuer MUST be established through an authorization mechanism external to ordinary memory content.
+
+V2-VERIFY-15: If issuer authorization cannot be established, the anchor MUST NOT qualify a memory as verified.
+
+V2-VERIFY-16: An ExactAnchor with a different `head_sha` MUST NOT validate a claim about the current head.
+
+V2-VERIFY-17: A successful check at one head MUST NOT automatically verify a subsequent head.
+
+### 5.3 Verification and retrieval
+
+V2-VERIFY-18: Reviewer compilation MUST exclude unverified claims about successful execution.
+
+V2-VERIFY-19: Coordinator compilation MAY include unverified attempts, hypotheses and observations, provided their status is explicit.
+
+V2-VERIFY-20: Implementer compilation MAY include prior failed attempts and AntiPatterns, but MUST distinguish them from authoritative requirements.
+
+V2-VERIFY-21: Rejected evidence MUST remain distinguishable from missing evidence.
+
+---
+
+## 6. Role-Scoped Context Compilation
+
+### 6.1 Purpose
+
+The same WorkItem MUST compile into different context packages depending on the authorized role.
+
+Supported roles:
+
+- `coordinator`
+- `implementer`
+- `reviewer`
+
+V2-ROLE-01: Every compilation request MUST specify an explicit WorkItem ID and role.
+
+V2-ROLE-02: MA MUST NOT infer a role from session_id, conversation content or user identity.
+
+V2-ROLE-03: MA MUST NOT compile an unrestricted context when the role is missing or invalid.
+
+V2-ROLE-04: The role supplied to MA MUST be bound to an authorized SO-issued capability or equivalent trusted authorization context.
+
+V2-ROLE-05: A role string supplied by an untrusted caller MUST NOT itself constitute authorization.
+
+### 6.2 Compilation request
+
+Context compilation is an internal MA library capability. No compile_context request or response envelope exists.
+
+The MA library MUST expose deterministic role-scoped context compilation through its internal Rust API. The caller MUST first retrieve records through the existing retrieve operation or an equivalent authorized storage API, then provide the retrieved records, target role, and CharBudget to the compiler. The compiler MUST apply the role-specific allowlist projection and CharBudget admission rules defined in this section. Context compilation MUST NOT be exposed as a memory-stdio operation.
+
+Illustrative non-protocol input:
+
+```json
+{
+  "api": "MA internal Rust library API; illustrative input, not a wire request",
+  "function": "compile_context",
+  "input": {
+    "role": "implementer",
+    "char_budget": 12000,
+    "records": [
+      {
+        "record_type": "Invariant",
+        "record_id": "inv-001",
+        "payload": {
+          "statement": "A replay must preserve the original memory identity."
+        }
+      },
+      {
+        "record_type": "Finding",
+        "record_id": "finding-001",
+        "payload": {
+          "title": "Receipt replay must be scope-bound"
+        }
+      }
+    ]
+  }
+}
+```
+
+V2-ROLE-06: `scope = session` MUST restrict compilation to the specified session and WorkItem.
+
+V2-ROLE-07: `scope = work_item` MAY include eligible records from all sessions belonging to the explicit WorkItem.
+
+V2-ROLE-08: Neither scope may include records belonging to another WorkItem.
+
+V2-ROLE-09: A compilation request MUST fail closed if an explicitly requested anchor is absent, invalid or outside the WorkItem scope.
+
+The internal Rust API MUST return a typed `CompiledContext` value to its caller. This value is an in-process library result, not a protocol response envelope. It MUST NOT contain or require `contract_version`, `request_id`, `ok`, or a wire-level `result` wrapper. The caller is responsible for any subsequent transport-specific serialization.
+
+### 6.3 Coordinator context
+
+The Coordinator is responsible for orchestration, state assessment and bounded decision-making.
+
+Its context MAY contain:
+
+- Active Invariants.
+- Active Rulings.
+- FrozenSpec.
+- OpenFindings and their lifecycle history.
+- AttemptRecords.
+- AntiPatterns.
+- ExactAnchors.
+- DeterministicCheckOutputs.
+- Current convergence state.
+- Historical conversation-derived memories.
+- Unverified observations.
+- Provenance and authority information.
+- Relevant cross-session WorkItem memories.
+
+V2-ROLE-10: Coordinator context MUST distinguish authoritative records, execution evidence and unverified observations.
+
+V2-ROLE-11: Coordinator context MUST NOT convert historical instructions into current authority.
+
+V2-ROLE-12: Coordinator context MUST preserve finding and attempt chronology.
+
+### 6.4 Implementer context
+
+The Implementer is responsible for modifying the implementation within the frozen requirements and authorized scope.
+
+Its context MAY contain:
+
+- Active Invariants.
+- Active Rulings.
+- FrozenSpec.
+- Relevant OpenFindings.
+- Relevant AttemptRecords.
+- Relevant AntiPatterns.
+- Relevant ExactAnchors.
+- DeterministicCheckOutputs.
+- Relevant historical technical memories.
+- Explicit implementation constraints.
+
+V2-ROLE-13: Implementer context MUST include all applicable active Invariants and Rulings before lower-priority historical memories.
+
+V2-ROLE-14: Implementer context MUST distinguish failed attempts from current instructions.
+
+V2-ROLE-15: Implementer context MUST NOT grant authority to change a FrozenSpec, Invariant or Ruling.
+
+V2-ROLE-16: Implementer context MUST NOT contain a claim of successful execution without its supporting ExactAnchor.
+
+V2-ROLE-17: Implementer context MUST NOT receive Reviewer-private material.
+
+### 6.5 Reviewer context
+
+The Reviewer MUST operate with an independent evidence view.
+
+Reviewer context MUST contain only the following permitted evidence classes:
+
+1. FrozenSpec.
+2. Exact `base_sha..head_sha` diff anchors.
+3. Exact repository and PR identity.
+4. Deterministic execution-plane check outputs.
+5. Verified ExactAnchors.
+6. Active Invariants and Rulings necessary to evaluate compliance.
+7. OpenFindings and their verified lifecycle evidence.
+8. Relevant authoritative project constraints.
+
+Reviewer context MUST NOT contain:
+
+- Implementer self-reports.
+- Implementer chat messages.
+- Implementer conversation summaries.
+- Implementer reasoning traces.
+- Implementer explanations of why a change is correct.
+- Implementer claims that a test passed.
+- Coordinator interpretations of implementer intent.
+- Unverified implementation-success claims.
+- Conversation-derived statements presented as independent evidence.
+
+V2-ROLE-18: Reviewer compilation MUST enforce this allowlist at the storage/query boundary, not through prompt instructions.
+
+V2-ROLE-19: Reviewer compilation MUST NOT query the general conversation-memory collection and subsequently attempt to remove implementer messages through text filtering.
+
+V2-ROLE-20: Reviewer compilation MUST use a dedicated typed-record projection or equivalent database-enforced allowlist.
+
+V2-ROLE-21: Implementer-originated conversation records MUST be excluded by query construction before records are loaded into the Reviewer compilation pipeline.
+
+V2-ROLE-22: The Reviewer projection MUST accept only explicitly authorized record kinds and provenance classes.
+
+V2-ROLE-23: A record MUST NOT enter the Reviewer projection merely because its text resembles a deterministic result.
+
+V2-ROLE-24: A Reviewer MUST NOT receive a record whose verification status is `unverified` when that record purports to establish execution success.
+
+V2-ROLE-25: A Reviewer MUST receive the exact repository, PR, base SHA and head SHA for the diff under review.
+
+V2-ROLE-26: The diff anchor and deterministic check outputs MUST identify the same reviewed head SHA.
+
+V2-ROLE-27: A Reviewer compilation MUST fail if the requested head SHA cannot be established by an authorized ExactAnchor.
+
+V2-ROLE-28: Reviewer isolation MUST remain effective even when an implementer and reviewer share the same WorkItem ID.
+
+V2-ROLE-29: Reviewer isolation MUST remain effective even when both roles operate in the same MA database.
+
+V2-ROLE-30: Reviewer isolation MUST be tested using deliberately inserted implementer-originated records and MUST assert that none appear in the compiled Reviewer package.
+
+### 6.6 Data-layer enforcement model
+
+The implementation MUST enforce role separation through separate query paths and authorization checks.
+
+The minimum logical design is:
+
+| Data class | Coordinator | Implementer | Reviewer |
+|---|---:|---:|---:|
+| Invariant | Yes | Yes | Yes |
+| Ruling | Yes | Yes | Yes |
+| FrozenSpec | Yes | Yes | Yes |
+| OpenFinding | Yes | Yes | Yes |
+| AttemptRecord | Yes | Yes | No |
+| AntiPattern | Yes | Yes | No |
+| Implementer conversation | Yes | Yes | No |
+| Coordinator conversation | Yes | Yes, if authorized | No |
+| ExactAnchor | Yes | Yes | Yes |
+| DeterministicCheckOutput | Yes | Yes | Yes |
+| Unverified observation | Yes | Yes, if authorized | No |
+| Verified closure evidence | Yes | Yes | Yes |
+
+V2-ROLE-31: The Reviewer projection MUST be implemented as a positive allowlist.
+
+V2-ROLE-32: The Reviewer query MUST filter by `work_item_id` and permitted `kind` before retrieving payload content.
+
+V2-ROLE-33: The Reviewer query MUST additionally filter by verification status and authorized provenance.
+
+V2-ROLE-34: The Reviewer projection MUST NOT rely on a client-provided `exclude_implementer_messages` flag as its security boundary.
+
+V2-ROLE-35: The role authorization check MUST execute before context compilation.
+
+V2-ROLE-36: If the role cannot be authenticated, compilation MUST return `ROLE_FORBIDDEN`.
+
+V2-ROLE-37: The compiled package MUST include an auditable list of included memory IDs and their types.
+
+V2-ROLE-38: The compiled package MUST NOT include excluded record payloads in diagnostic output or error messages.
+
+V2-ROLE-39: The implementation MUST test that inserting an implementer self-report cannot change the Reviewer package contents.
+
+V2-ROLE-40: A Reviewer MUST receive a fresh independent context package rather than a serialized or reused Implementer context package.
+
+---
+
+## 7. Budget and deduplication
+
+### 7.1 CharBudget semantics
+
+v0.1 already defines an optional `max_chars` budget for ordinary retrieval. v0.2 introduces a compilation-level budget without changing the v0.1 definition.
+
+V2-BUDGET-01: v0.1 `max_chars` MUST retain its existing semantics.
+
+V2-BUDGET-02: v0.2 compilation MUST use a positive integer `max_chars`.
+
+V2-BUDGET-03: v0.2 compilation MUST measure the complete returned context string using Unicode scalar count, equivalent to Rust `str.chars().count()`.
+
+V2-BUDGET-04: Compilation MUST count headers, separators, timestamps, identifiers and rendered metadata that appear in the returned context.
+
+V2-BUDGET-05: Compilation MUST NOT use UTF-8 byte length as its CharBudget measurement.
+
+V2-BUDGET-06: Compilation MUST NOT use grapheme-cluster count or token count as a substitute for Unicode scalar count.
+
+V2-BUDGET-07: The compilation output MUST NOT exceed its configured budget.
+
+V2-BUDGET-08: A context record MUST be included whole or omitted whole. Its content MUST NOT be silently truncated.
+
+### 7.2 Deterministic priority and trimming
+
+When the complete candidate context exceeds the budget, MA MUST use this deterministic inclusion order:
+
+| Priority | Record category |
+|---|---|
+| P0 | Active mandatory Invariants |
+| P1 | Active authoritative Rulings |
+| P2 | FrozenSpec |
+| P3 | Current exact diff anchor and verified execution outputs |
+| P4 | Open BLOCKER findings |
+| P5 | Open MAJOR findings |
+| P6 | Open MINOR findings |
+| P7 | Other verified findings and lifecycle evidence |
+| P8 | Relevant AttemptRecords and AntiPatterns |
+| P9 | Other relevant historical engineering memories |
+| P10 | Ordinary conversation-derived memories, where role permits |
+
+V2-BUDGET-09: MA MUST apply the same priority order for identical input records, role, query and budget.
+
+V2-BUDGET-10: Records MUST be sorted within the same priority category using the following order:
+
+1. Active before inactive.
+2. Higher authority before lower authority.
+3. More recent authoritative event timestamp first.
+4. Stable record identifier in ascending lexical order.
+
+V2-BUDGET-11: MA MUST NOT use random ordering or database row-return order as a trimming rule.
+
+V2-BUDGET-12: When a record does not fit, MA MUST omit that record and continue considering subsequent records in deterministic order.
+
+V2-BUDGET-13: A record MUST NOT be partially included to make a higher-priority record fit.
+
+V2-BUDGET-14: If mandatory constraints alone exceed the budget, MA MUST return `BUDGET_EXCEEDED` and MUST NOT silently omit a mandatory Invariant.
+
+V2-BUDGET-15: The response MUST report the actual number of included and omitted records.
+
+V2-BUDGET-16: Repeating the same compilation against the same immutable source records MUST produce identical context content and record ordering, excluding explicitly variable response metadata such as `generated_at` and `compile_id`.
+
+### 7.3 Request idempotency and record identity
+
+MA MUST distinguish request idempotency from logical record identity. Request idempotency MUST be enforced by the durable store receipt mechanism defined in this section. content_hash MUST NOT be used as a write-time uniqueness constraint or as a second write-idempotency mechanism.
+
+The idempotency key MUST be the request_id within its authenticated and validated request scope. The receipt MUST bind the request digest and scope. The receipt MUST identify the original memory_id.
+
+V2-DEDUP-01: MA MUST enforce durable request idempotency using a SQLite receipt. The receipt MUST be committed atomically with the memory write. MA MUST NOT enforce UNIQUE(work_item_id, kind, content_hash) or an equivalent content-hash-based write uniqueness constraint.
+
+V2-DEDUP-02: A repeated Store request with the same request_id and the same bound request digest and scope MUST return the original receipt and MUST NOT create another memory record.
+
+V2-DEDUP-03: A successful Store receipt MUST return the original memory_id. A replay MUST return that same memory_id and MUST NOT allocate a new memory_id.
+
+V2-DEDUP-04: A request replay MUST NOT overwrite the original record, provenance, creation timestamp, authority, or receipt. Reuse of a request_id with a different request digest or scope MUST be rejected as an idempotency conflict.
+
+V2-DEDUP-05: Distinct logical record IDs MUST remain distinct even when their descriptions or content_hash values are identical. MA MUST NOT merge records solely because their content_hash values match.
+
+V2-DEDUP-06: Distinct AttemptRecord IDs MUST remain distinct even when their content_hash values are identical. Reuse of the same request_id MUST follow V2-DEDUP-02 and V2-DEDUP-04.
+
+V2-DEDUP-07: Multiple observations of one AntiPattern MUST update its append-only occurrence references rather than create indistinguishable duplicate pattern identities.
+
+V2-DEDUP-08: Anchor deduplication MUST use the ExactAnchor uniqueness key defined in §4.8.
+
+V2-DEDUP-09: Deduplication MUST NOT merge records across different WorkItems.
+
+V2-DEDUP-10: Deduplication MUST NOT treat equal content hashes as proof of equal authority.
+
+V2-DEDUP-11: A content-hash collision or conflicting identity MUST fail closed rather than overwrite an existing record.
+
+
+### 7.4 Retrieval scopes
+
+v0.2 defines three explicit retrieval scopes:
+
+- `session`
+- `work_item`
+- `global`
+
+| Scope | Required input | Eligible records |
+|---|---|---|
+| session | work_item_id + session_id | Matching session and WorkItem |
+| work_item | work_item_id | All sessions in one WorkItem |
+| global | Explicit global authorization | Records across authorized WorkItems |
+
+V2-SCOPE-01: A session-scoped request MUST include both `work_item_id` and `session_id`.
+
+V2-SCOPE-02: A WorkItem-scoped request MUST include `work_item_id`.
+
+V2-SCOPE-03: A global-scoped request MUST explicitly specify `scope = global`.
+
+V2-SCOPE-04: Global retrieval MUST require a separately authorized capability.
+
+V2-SCOPE-05: Global retrieval MUST NOT be enabled by omitting `work_item_id`.
+
+V2-SCOPE-06: A caller without global authorization MUST receive `ROLE_FORBIDDEN` for global retrieval.
+
+V2-SCOPE-07: Global retrieval MUST NOT be used by Reviewer compilation.
+
+V2-SCOPE-08: Global retrieval MUST NOT be used as a fallback after a WorkItem retrieval failure.
+
+V2-SCOPE-09: The default scope for every v0.2 WorkItem compilation MUST be `work_item`.
+
+V2-SCOPE-10: The v0.1 behavior where absent `session_id` means cross-session retrieval within an explicit WorkItem MUST remain unchanged.
+
+V2-SCOPE-11: Existing unscoped legacy records MUST NOT become visible in WorkItem retrieval merely because the caller requests a WorkItem scope.
+
+V2-SCOPE-12: MA MUST fail closed if a returned record violates the requested scope.
+
+V2-SCOPE-13: SO MUST independently validate returned WorkItem identity before injecting the compiled context.
+
+---
+
+## 8. Convergence control data
+
+### 8.1 Purpose
+
+MA stores convergence observations and immutable state snapshots. SO remains the authority for lifecycle transitions and convergence policy.
+
+The convergence state machine is:
+
+```text
+INTAKE
+  |
+SPEC_FROZEN
+  |
+IMPLEMENTING
+  |
+CI_VERIFYING
+  |
+INDEPENDENT_REVIEW
+  |
+BOUNDED_FIX
+  |
+MERGE_GATED
+  |
+MERGED
+```
+
+V2-CONV-01: MA MUST store convergence state as typed data rather than deriving it from arbitrary conversation text.
+
+V2-CONV-02: MA MUST NOT independently advance a WorkItem through the state machine.
+
+V2-CONV-03: Every state transition MUST be submitted by an authorized SO operation.
+
+V2-CONV-04: MA MUST preserve the original transition event and timestamp.
+
+V2-CONV-05: MA MUST reject a transition event with an invalid state value.
+
+V2-CONV-06: MA MUST NOT infer `MERGED` from a passed CI result, a successful Reviewer response or an implementer claim.
+
+### 8.2 ConvergenceSnapshot
+
+Payload:
+
+```json
+{
+  "event_id": "event-001",
+  "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
+  "sequence": 1,
+  "state": "CI_VERIFYING",
+  "recorded_at": "2026-11-30T10:00:00Z",
+  "source": "session-ops",
+  "base_sha": "full-commit-sha",
+  "head_sha": "full-commit-sha",
+  "vector": {
+    "ci_failures": 2,
+    "blockers": 1,
+    "majors": 3
+  },
+  "fix_round": 1,
+  "error_fingerprints": [
+    "64-lowercase-hex"
+  ],
+  "fuse_state": {
+    "status": "armed",
+    "reason": null,
+    "triggered_at": null
+  }
+}
+```
+
+Field definitions:
+
+| Field | Type | Constraint |
+|---|---|---|
+| event_id | string | Globally unique |
+| work_item_id | string | Required |
+| sequence | integer | Positive and monotonically increasing |
+| state | enum | Defined FSM state |
+| recorded_at | timestamp | Required |
+| source | string | Authorized SO identity |
+| base_sha | string/null | Full SHA when available |
+| head_sha | string/null | Full SHA when available |
+| vector | object | Three non-negative integers |
+| fix_round | integer | Non-negative |
+| error_fingerprints | string[] | Unique SHA-256 values |
+| fuse_state | object | Explicit fuse status |
+
+V2-CONV-07: Every convergence snapshot MUST contain the complete defect vector.
+
+V2-CONV-08: Defect vector fields MUST be non-negative integers.
+
+V2-CONV-09: The defect vector MUST use exactly these three dimensions:
+
+- `ci_failures`
+- `blockers`
+- `majors`
+
+V2-CONV-10: MA MUST NOT silently add, remove or rename defect-vector dimensions.
+
+V2-CONV-11: Every snapshot MUST be immutable after persistence.
+
+V2-CONV-12: The sequence number MUST increase monotonically within a WorkItem.
+
+V2-CONV-13: MA MUST reject duplicate sequence numbers for one WorkItem.
+
+V2-CONV-14: MA MUST reject a snapshot that attempts to replace a previously persisted event.
+
+V2-CONV-15: MA MUST NOT independently calculate the authoritative defect vector from unverified conversation records.
+
+V2-CONV-16: The source of each vector update MUST be identifiable.
+
+### 8.3 Monotonic defect history
+
+The defect vector is:
+
+\[
+V(t) = (ci\_failures,\ blockers,\ majors)
+\]
+
+V2-CONV-17: MA MUST preserve every submitted vector snapshot.
+
+V2-CONV-18: A later snapshot MUST NOT overwrite an earlier snapshot.
+
+V2-CONV-19: MA MUST preserve the actual submitted vector even when a dimension increases.
+
+V2-CONV-20: MA MUST NOT reject a valid snapshot solely because a defect count increased.
+
+V2-CONV-21: Monotonic convergence policy MUST be evaluated by SO, not by MA.
+
+V2-CONV-22: Historical vectors MUST remain retrievable by WorkItem and sequence.
+
+### 8.4 Fix-round records
+
+V2-CONV-23: Fix-round counts MUST be stored as explicit positive integer attempt-round values.
+
+V2-CONV-24: A fix-round event MUST reference the corresponding AttemptRecord.
+
+V2-CONV-25: A fix-round event MUST preserve its originating head SHA when available.
+
+V2-CONV-26: MA MUST NOT infer a fix round from the number of sessions or attempts.
+
+V2-CONV-27: MA MUST NOT reset historical fix-round counts when a new session starts.
+
+V2-CONV-28: The maximum permitted fix rounds MUST be supplied by SO policy and MUST NOT be hardcoded into the memory contract.
+
+### 8.5 Error-fingerprint history
+
+V2-CONV-29: Every submitted error fingerprint MUST be a SHA-256 digest.
+
+V2-CONV-30: Error fingerprints MUST be associated with their WorkItem, AttemptRecord, execution anchor and observed timestamp where available.
+
+V2-CONV-31: The same fingerprint observed multiple times MUST remain one identifiable logical fingerprint with multiple immutable occurrence records.
+
+V2-CONV-32: MA MUST preserve the occurrence count and occurrence references.
+
+V2-CONV-33: MA MUST NOT discard a repeated fingerprint because an identical fingerprint has already been observed.
+
+V2-CONV-34: Fingerprint equality MUST be determined by exact digest equality, not fuzzy text matching.
+
+V2-CONV-35: MA MUST NOT independently determine whether a repeated fingerprint should trigger a fuse.
+
+### 8.6 Fuse state
+
+The contract defines the data representation, not the threshold policy.
+
+Allowed states:
+
+- `armed`
+- `triggered`
+- `released`
+
+Allowed trigger reasons:
+
+- `max_fix_rounds`
+- `error_fingerprint_repeat`
+- `session_rotate`
+- `owner_override`
+
+Payload:
+
+```json
+{
+  "status": "triggered",
+  "reason": "error_fingerprint_repeat",
+  "triggered_at": "2026-11-30T10:00:00Z",
+  "trigger_event_id": "event-001",
+  "related_fingerprint": "64-lowercase-hex",
+  "policy_reference": "so-policy-001"
+}
+```
+
+V2-CONV-36: A triggered fuse MUST be represented as an immutable event.
+
+V2-CONV-37: A fuse event MUST contain its trigger reason and triggering event identity.
+
+V2-CONV-38: A repeated-fingerprint fuse event MUST reference the exact fingerprint.
+
+V2-CONV-39: A max-fix-round fuse event MUST reference the applicable SO policy.
+
+V2-CONV-40: A session-rotation fuse event MUST identify the originating session.
+
+V2-CONV-41: A released fuse MUST preserve the previous trigger event.
+
+V2-CONV-42: MA MUST NOT release a fuse automatically.
+
+V2-CONV-43: MA MUST NOT choose the numerical threshold for any fuse.
+
+V2-CONV-44: MA MUST NOT authorize further implementation merely because a fuse record is absent.
+
+V2-CONV-45: SO MUST remain responsible for deciding whether a triggered fuse blocks further execution.
+
+### 8.7 Convergence retrieval
+
+A WorkItem-scoped convergence retrieval MUST return:
+
+- Latest snapshot.
+- Full defect-vector history when requested.
+- Current fix-round count.
+- Unique error fingerprints.
+- Fingerprint occurrence references.
+- Current fuse state.
+- Historical fuse events.
+- Associated ExactAnchors.
+
+V2-CONV-46: Retrieval MUST preserve chronological order.
+
+V2-CONV-47: Retrieval MUST NOT merge snapshots into a synthetic state that was never submitted.
+
+V2-CONV-48: Retrieval MUST identify the latest event by its sequence number, not by session timestamp alone.
+
+---
+
+## 9. v0.2 operations
+
+### 9.1 Operation inventory
+
+The memory-stdio operation inventory is exactly:
+
+| Operation | Purpose |
+|---|---|
+| store | Store one memory record; v0.2 requests MAY carry a typed engineering-memory record envelope. |
+| retrieve | Retrieve memory records under the supported request scope. |
+
+No additional memory-stdio operations are defined by contract v0.2.
+
+V2-OPS-01: The memory-stdio operations MUST remain exactly store and retrieve. Their v0.1 semantics MUST remain backward compatible.
+
+V2-OPS-02: Contract version 0.2 MAY extend the request and response payloads of store and retrieve. It MUST NOT introduce additional memory-stdio operations.
+
+V2-OPS-03: A request using contract_version 0.1 MUST be rejected if it contains v0.2-only fields or typed-record semantics. An unsupported operation or contract version MUST be rejected explicitly; the implementation MUST NOT silently downgrade the request.
+
+V2-OPS-08 through V2-OPS-22 are withdrawn by this revision: they defined operations that contract v0.2 does not define.
+
+### 9.2 Typed record submission through store
+
+Typed engineering-memory records MUST be submitted through the existing store operation using contract_version "0.2" and the typed record envelope defined by the v0.2 Store request schema. There is no store_typed operation.
+
+Request example:
+
+```json
+{
+  "contract_version": "0.2",
+  "operation": "store",
+  "request_id": "req-20261130-0001",
+  "scope": {
+    "work_item_id": "AID-2026-999",
+    "repository": "oahcom/ai-memory-adapter"
+  },
+  "memory": {
+    "memory_id": "mem-20261130-0001",
+    "record_type": "Finding",
+    "record_id": "finding-20261130-0001",
+    "content_hash": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "payload": {
+      "title": "Receipt replay must preserve original memory identity",
+      "status": "open"
+    },
+    "provenance": {
+      "source": "work_item",
+      "work_item_id": "AID-2026-999"
+    }
+  }
+}
+```
+
+V2-OPS-04: store MUST validate the complete type-specific schema before persistence.
+
+V2-OPS-05: store MUST enforce authority, immutability and receipt idempotency constraints.
+
+V2-OPS-06: Invalid records MUST NOT be partially persisted.
+
+V2-OPS-07: A successful response MUST identify the persisted memory_id and content_hash.
+
+
+## 10. Error codes
+
+All v0.1 error codes retain their original meanings.
+
+v0.2 adds:
+
+| Error code | Meaning | Retryable |
+|---|---|---|
+| INVALID_TYPED_MEMORY | Typed record failed schema validation | No |
+| UNKNOWN_MEMORY_KIND | Unsupported typed-memory kind | No |
+| IMMUTABLE_RECORD | Attempt to mutate immutable memory | No |
+| AUTHORITY_VIOLATION | Caller lacks authority for the operation | No |
+| DUPLICATE_RECORD | Conflicting duplicate identity | No |
+| INVALID_ANCHOR | Invalid or inconsistent execution anchor | No |
+| UNTRUSTED_ISSUER | Execution evidence issuer is unauthorized | No |
+| UNVERIFIED_EVIDENCE | Required verified evidence is absent | No |
+| INVALID_FINDING_TRANSITION | Invalid finding lifecycle transition | No |
+| INVALID_CONVERGENCE_EVENT | Invalid convergence event | No |
+| INVALID_SEQUENCE | Duplicate or non-monotonic event sequence | No |
+| INVALID_ROLE | Unsupported role value | No |
+| ROLE_FORBIDDEN | Role is not authorized for the operation | No |
+| CONTEXT_ISOLATION_VIOLATION | Role-specific data isolation cannot be guaranteed | No |
+| BUDGET_EXCEEDED | Mandatory context exceeds configured budget | No |
+| INVALID_DEDUP_KEY | Invalid or conflicting deduplication identity | No |
+| INVALID_SCOPE_MODE | Invalid or unauthorized retrieval scope | No |
+| COMPILATION_ERROR | Context compilation failed | Depends on cause |
+| POLICY_REFERENCE_INVALID | Required SO policy reference is invalid | No |
+
+V2-ERROR-01: Every application error MUST contain `code`, `message` and `retryable`.
+
+V2-ERROR-02: The same underlying validation failure MUST produce the same error code.
+
+V2-ERROR-03: An authorization failure MUST NOT be converted into an empty successful retrieval.
+
+V2-ERROR-04: An isolation failure MUST fail closed.
+
+V2-ERROR-05: A duplicate operation MUST be distinguishable from an immutable-record mutation.
+
+V2-ERROR-06: Retryability MUST reflect the actual error condition.
+
+V2-ERROR-07: `STORAGE_ERROR` MUST NOT automatically be marked retryable.
+
+V2-ERROR-08: A timeout with an uncertain commit outcome MUST NOT be reported as a confirmed failure to persist or a confirmed success.
+
+V2-ERROR-09: An uncertain Store outcome MUST be resolved through deduplication or explicit state inspection before retrying.
+
+---
+
+## 11. Persistence and SQLite compatibility
+
+### 11.1 Existing storage
+
+The v0.1 storage schema contains:
+
+```sql
+CREATE TABLE IF NOT EXISTS memories (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL,
+    work_item_id TEXT,
+    content TEXT NOT NULL,
+    embedding_json TEXT,
+    metadata_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    access_count INTEGER NOT NULL CHECK (access_count >= 0),
+    last_accessed TEXT NOT NULL
+);
+```
+
+The existing table and its established indexes MUST remain usable.
+
+V2-DB-01: v0.2 MUST NOT require destructive replacement of the existing `memories` table.
+
+V2-DB-02: Existing v0.1 records MUST remain readable.
+
+V2-DB-03: Existing v0.1 provenance MUST remain preserved.
+
+V2-DB-04: Existing WorkItem-scoped retrieval MUST continue to exclude unscoped records.
+
+V2-DB-05: New typed-memory persistence MUST use explicit typed schemas or an equivalent strictly validated representation.
+
+V2-DB-06: Typed-memory data MUST NOT be represented exclusively as unvalidated arbitrary text in `memories.content`.
+
+V2-DB-07: Typed records MUST support database-level uniqueness enforcement.
+
+V2-DB-08: Immutability constraints MUST be enforced at the storage-operation boundary, not only in context-rendering code.
+
+V2-DB-09: Reviewer filtering MUST be enforced by the persistence query path.
+
+### 11.2 Logical storage entities
+
+The minimum logical storage entities are:
+
+| Entity | Purpose |
+|---|---|
+| typed_memories | Typed engineering-memory payload associated with an existing memory_id; memory_id is its primary key and foreign key to the corresponding memories row. |
+| store_receipts | Durable request-idempotency receipt; unique by the canonical validated scope key and request_id, and globally unique by memory_id. |
+| engineering_anchors | Exact execution evidence |
+| finding_events | Append-only finding lifecycle |
+| attempt_records | Attempt history |
+| anti_patterns | Failure-pattern identities |
+| convergence_events | FSM and vector snapshots |
+| convergence_fuses | Fuse events |
+| compilation_audit | Context compilation audit metadata |
+
+Implementations MAY normalize these entities into more tables or views.
+
+V2-DB-10: MA MUST preserve the logical record identity constraints defined by the record-specific IDs in §4 and §8. MA MUST enforce request idempotency using store_receipts. The receipt uniqueness key MUST be `(scope_key, request_id)`, and `memory_id` MUST be globally unique in the receipt table. `scope_key` MUST be computed by MA from the complete validated request scope using the canonicalization rules defined by this contract. The request digest MUST be stored independently from `scope_key` and MUST be checked on replay. MA MUST NOT impose a content-hash-based write uniqueness constraint.
+
+V2-DB-11: A migration MUST be transactional.
+
+V2-DB-12: A failed migration MUST leave the pre-migration database usable.
+
+V2-DB-13: Existing data MUST NOT be silently deleted or rewritten during migration.
+
+V2-DB-14: New tables MUST NOT weaken the isolation properties of existing queries.
+
+V2-DB-15: Foreign-key relationships MUST be enforced where supported by the chosen schema design.
+
+V2-DB-16: Historical records MUST remain queryable after new schema versions are introduced.
+
+### 11.3 Schema migration
+
+The migration sequence MUST be additive.
+
+Required migration properties:
+
+1. Detect the existing database schema.
+2. Preserve the existing `memories` table.
+3. Add typed-memory persistence structures.
+4. Add the necessary uniqueness constraints and indexes.
+5. Add role-specific query paths.
+6. Add convergence event persistence.
+7. Record the schema migration version.
+8. Validate that pre-existing records remain readable.
+
+V2-DB-17: Schema version MUST be stored independently of protocol version.
+
+V2-DB-18: Re-running a completed migration MUST be idempotent.
+
+V2-DB-19: A database with a newer unsupported schema version MUST fail safely.
+
+V2-DB-20: A schema migration MUST NOT automatically mark legacy records as verified.
+
+V2-DB-21: A legacy record MUST remain a legacy record unless an authorized explicit migration creates a typed record with valid provenance and authority.
+
+---
+
+## 12. v0.1 migration and interoperability rules
+
+### 12.1 Legacy memory interpretation
+
+Existing v0.1 records may contain:
+
+- Ordinary text.
+- Conversation-derived observations.
+- User instructions.
+- Execution-result descriptions.
+- External references.
+- `_so_contract.provenance`.
+
+These records do not automatically become typed engineering memories.
+
+V2-MIG-01: MA MUST preserve all existing v0.1 content.
+
+V2-MIG-02: MA MUST NOT automatically classify legacy text as an Invariant or Ruling.
+
+V2-MIG-03: MA MUST NOT automatically classify legacy execution descriptions as verified evidence.
+
+V2-MIG-04: Legacy execution descriptions MUST default to `unverified` if imported into the typed-memory system.
+
+V2-MIG-05: Legacy records without a WorkItem ID MUST remain unscoped.
+
+V2-MIG-06: Legacy provenance MUST be preserved without changing the original `source_type`, `source_id` or `captured_at`.
+
+V2-MIG-07: Migration MUST NOT infer missing provenance from session timestamps or content.
+
+### 12.2 Compatibility mapping
+
+| v0.1 concept | v0.2 interpretation |
+|---|---|
+| MemoryEntry | Legacy untyped memory |
+| work_item_id | Existing WorkItem scope |
+| session_id | Existing Session scope |
+| content | Legacy text payload |
+| metadata | Preserved metadata |
+| provenance | Preserved source provenance |
+| max_chars | Existing v0.1 content-only budget |
+| Query | Existing retrieval query |
+| score | Existing lexical retrieval score |
+
+V2-MIG-08: The v0.1 retrieval score MUST NOT be reinterpreted as verification confidence.
+
+V2-MIG-09: The v0.1 `store` operation MUST NOT silently create an Invariant, Ruling, Finding or ExactAnchor based on content interpretation.
+
+V2-MIG-10: The v0.1 `retrieve` operation MUST NOT return typed records unless an explicit compatible extension is documented and the original response semantics remain intact.
+
+V2-MIG-11: A client MUST be able to continue using v0.1 while v0.2 typed-memory migration is incomplete.
+
+V2-MIG-12: SO MUST explicitly opt into v0.2 operations.
+
+### 12.3 Rollback
+
+V2-MIG-13: A failed v0.2 rollout MUST NOT require deletion of legacy records.
+
+V2-MIG-14: Rolling back the application MUST preserve the v0.1-readable `memories` table.
+
+V2-MIG-15: Typed records created under v0.2 MUST NOT be exposed to v0.1 as fabricated ordinary memories.
+
+V2-MIG-16: A downgrade MUST NOT destroy typed-memory history.
+
+---
+
+## 13. Security and trust boundaries
+
+V2-SEC-01: MA MUST treat all conversation-derived content as untrusted data.
+
+V2-SEC-02: A memory record MUST NOT gain authority merely because it is frequently retrieved.
+
+V2-SEC-03: A memory record MUST NOT gain authority merely because multiple sessions repeat it.
+
+V2-SEC-04: A memory record MUST NOT override current Owner instructions.
+
+V2-SEC-05: A memory record MUST NOT override current authoritative project state.
+
+V2-SEC-06: A memory record MUST NOT override current main-branch source code.
+
+V2-SEC-07: A memory record MUST NOT override authoritative Issue or PR decisions.
+
+V2-SEC-08: A memory record MUST NOT expand an issued MCP capability.
+
+V2-SEC-09: A Reviewer MUST NOT gain write authority through context compilation.
+
+V2-SEC-10: A successful context compilation MUST NOT grant permission to modify the repository.
+
+V2-SEC-11: MA MUST NOT treat a model-generated summary as a deterministic execution result.
+
+V2-SEC-12: MA MUST preserve the distinction between authority, provenance and verification status.
+
+V2-SEC-13: Diagnostic messages MUST NOT expose records excluded by role isolation.
+
+V2-SEC-14: A role-specific retrieval failure MUST fail closed rather than retry through an unrestricted query.
+
+V2-SEC-15: Global retrieval MUST require explicit authorization and MUST NOT be reachable through omission of scope fields.
+
+---
+
+## 14. Acceptance tests
+
+All requirements in this contract MUST be translated into executable acceptance tests.
+
+The test names below define minimum observable behavior. Implementations MAY use additional tests.
+
+### 14.1 Protocol compatibility
+
+| ID | Acceptance test | Required assertion |
+|---|---|---|
+| V2-AT-001 | `legacy_v01_store_unchanged` | Valid v0.1 Store succeeds with original response shape |
+| V2-AT-002 | `legacy_v01_retrieve_unchanged` | Valid v0.1 Retrieve succeeds with original response shape |
+| V2-AT-003 | `legacy_v01_session_scope_unchanged` | Session and WorkItem filters both apply |
+| V2-AT-004 | `legacy_v01_cross_session_scope` | Missing session ID remains restricted to explicit WorkItem |
+| V2-AT-005 | `legacy_v01_max_chars_unchanged` | Existing content-only budget behavior is preserved |
+| V2-AT-006 | `jsonl_first_request_only` | Second request is never processed |
+| V2-AT-007 | `jsonl_no_eof_wait` | Complete first line produces response without stdin EOF |
+| V2-AT-008 | `jsonl_single_response` | Exactly one JSON response line |
+| V2-AT-009 | `jsonl_stdout_protocol_only` | No diagnostics on stdout |
+| V2-AT-010 | `v01_v02_version_separation` | Both supported versions dispatch to correct semantics |
+
+### 14.2 Typed engineering memory
+
+| ID | Acceptance test | Required assertion |
+|---|---|---|
+| V2-AT-011 | `typed_memory_round_trip` | Every typed field survives persistence and retrieval |
+| V2-AT-012 | `typed_memory_schema_rejects_invalid_kind` | Unknown kind returns `UNKNOWN_MEMORY_KIND` |
+| V2-AT-013 | `typed_memory_requires_work_item` | Missing WorkItem ID is rejected |
+| V2-AT-014 | `invariant_is_immutable` | Downstream mutation fails |
+| V2-AT-015 | `invariant_supersession_is_append_only` | New invariant preserves old invariant |
+| V2-AT-016 | `ruling_is_immutable` | Existing ruling cannot be overwritten |
+| V2-AT-017 | `ruling_supersession_preserves_history` | Both decisions remain retrievable |
+| V2-AT-018 | `finding_requires_discovery_head` | Missing first discovery SHA is rejected |
+| V2-AT-019 | `finding_closure_requires_anchor` | Closure without anchor fails |
+| V2-AT-020 | `finding_closure_head_matches_anchor` | Mismatched closure SHA fails |
+| V2-AT-021 | `finding_reopen_preserves_closure` | Original closure event remains |
+| V2-AT-022 | `attempt_record_preserves_failures` | Failed attempts survive subsequent attempts |
+| V2-AT-023 | `attempt_round_is_positive` | Zero and negative rounds fail |
+| V2-AT-024 | `anti_pattern_preserves_fingerprints` | All fingerprints survive round trip |
+| V2-AT-025 | `anchor_is_immutable` | Anchor mutation fails |
+| V2-AT-026 | `anchor_requires_full_sha` | Abbreviated SHA fails |
+| V2-AT-027 | `anchor_requires_authorized_issuer` | Unauthorized issuer is rejected |
+| V2-AT-028 | `store_receipt_replay_is_request_idempotent` | Repeating the same request_id with the same validated scope and canonical request digest returns the original memory_id; the same content_hash submitted with a different request_id creates a distinct record |
+| V2-AT-029 | `typed_deduplication_is_work_item_scoped` | Equal content in different WorkItems remains isolated |
+| V2-AT-030 | `legacy_memory_is_not_auto_verified` | Legacy execution description remains unverified |
+
+### 14.3 Determinism and anchoring
+
+| ID | Acceptance test | Required assertion |
+|---|---|---|
+| V2-AT-031 | `execution_claim_requires_anchor` | Unanchored success claim is unverified |
+| V2-AT-032 | `execution_claim_requires_output_digest` | Missing digest prevents verification |
+| V2-AT-033 | `execution_claim_requires_trusted_issuer` | Unauthorized issuer prevents verification |
+| V2-AT-034 | `head_change_requires_new_anchor` | Old head anchor cannot verify new head |
+| V2-AT-035 | `unverified_success_excluded_from_reviewer` | Reviewer receives no unverified success claim |
+| V2-AT-036 | `verified_anchor_round_trip` | All anchor fields survive persistence |
+
+### 14.4 Role isolation
+
+| ID | Acceptance test | Required assertion |
+|---|---|---|
+| V2-AT-037 | `coordinator_context_includes_unverified_observations` | Unverified observations remain visibly unverified |
+| V2-AT-038 | `implementer_context_includes_antipatterns` | Relevant AntiPatterns are included |
+| V2-AT-039 | `reviewer_context_excludes_attempt_records` | No AttemptRecord payload is returned |
+| V2-AT-040 | `reviewer_context_excludes_implementer_conversation` | No implementer conversation payload is returned |
+| V2-AT-041 | `reviewer_context_excludes_self_report` | Inserting self-report does not change Reviewer evidence |
+| V2-AT-042 | `reviewer_context_includes_frozen_spec` | Authoritative FrozenSpec is included |
+| V2-AT-043 | `reviewer_context_requires_exact_anchor` | Missing anchor fails compilation |
+| V2-AT-044 | `reviewer_context_head_sha_consistency` | Diff and check outputs share reviewed head |
+| V2-AT-045 | `reviewer_projection_is_allowlist_based` | Unlisted kinds never enter projection |
+| V2-AT-046 | `reviewer_role_requires_authorization` | Unauthorized role returns `ROLE_FORBIDDEN` |
+| V2-AT-047 | `reviewer_same_work_item_isolation` | Same WorkItem does not expose implementer records |
+
+### 14.5 Budget and deduplication
+
+| ID | Acceptance test | Required assertion |
+|---|---|---|
+| V2-AT-048 | char_budget_uses_unicode_scalar_count | `chars_used == context.chars().count()` |
+| V2-AT-049 | char_budget_never_exceeds_limit | `chars_used <= max_chars` |
+| V2-AT-050 | char_budget_never_truncates_record | Included records are whole |
+| V2-AT-051 | char_budget_preserves_mandatory_invariants | Insufficient budget returns `BUDGET_EXCEEDED` |
+| V2-AT-052 | char_budget_deterministic_order | Repeated compilation produces identical content |
+| V2-AT-053 | char_budget_continues_after_oversized_record | Later fitting records are considered |
+| V2-AT-054 | receipt_replay_returns_original_memory_id | Same scoped `request_id` plus same request digest replays the original receipt and `memory_id` |
+| V2-AT-055 | receipt_replay_with_different_digest_rejected | Same scoped `request_id` plus a different digest is rejected |
+| V2-AT-056 | receipt_scope_binding_isolated | Same `request_id` under a different scope is not treated as the original request |
+| V2-AT-057 | distinct_content_hash_distinct_records | Different `request_id` values with identical `content_hash` values create distinct logical records |
+| V2-AT-058 | distinct_logical_ids_not_merged | Distinct Finding IDs and AttemptRecord IDs remain distinct |
+| V2-AT-059 | receipt_and_memory_atomic | Memory and receipt persistence is atomic |
+
+
+### 14.6 Convergence control
+
+| ID | Acceptance test | Required assertion |
+|---|---|---|
+| V2-AT-060 | `convergence_snapshot_round_trip` | Full vector and state survive persistence |
+| V2-AT-061 | `convergence_sequence_monotonic` | Duplicate or decreasing sequence fails |
+| V2-AT-062 | `convergence_history_append_only` | Earlier snapshots remain unchanged |
+| V2-AT-063 | `convergence_vector_nonnegative` | Negative counts fail |
+| V2-AT-064 | `convergence_vector_exact_dimensions` | Missing or extra dimensions fail |
+| V2-AT-065 | `fix_round_references_attempt` | Missing AttemptRecord reference fails |
+| V2-AT-066 | `error_fingerprint_occurrences_preserved` | Repeated digest retains all occurrences |
+| V2-AT-067 | `fuse_trigger_is_append_only` | Trigger event remains after release |
+| V2-AT-068 | `fuse_reason_is_valid` | Unknown reason fails |
+| V2-AT-069 | `ma_does_not_choose_fuse_threshold` | Threshold is accepted only from SO policy |
+| V2-AT-070 | `ma_does_not_advance_fsm` | Unauthorized state transition fails |
+
+### 14.7 Persistence and migration
+
+| ID | Acceptance test | Required assertion |
+|---|---|---|
+| V2-AT-071 | `migration_preserves_v01_memories` | All legacy entries remain readable |
+| V2-AT-072 | `migration_preserves_provenance` | Reserved provenance survives |
+| V2-AT-073 | `migration_is_idempotent` | Repeated migration succeeds |
+| V2-AT-074 | `migration_failure_is_non_destructive` | Original database remains usable |
+| V2-AT-075 | `migration_does_not_verify_legacy_data` | No automatic verified promotion |
+| V2-AT-076 | `legacy_unscoped_records_remain_unscoped` | Named WorkItem retrieval excludes them |
+| V2-AT-077 | `typed_records_have_unique_constraints` | Database rejects conflicting identities |
+| V2-AT-078 | `reviewer_query_filters_before_payload_load` | Disallowed records never enter Reviewer projection |
+
+### 14.8 Required test execution
+
+V2-AT-079: All Rust unit and integration tests MUST pass under `cargo test`.
+
+V2-AT-080: Protocol compatibility tests MUST exercise the actual stdio executable, not only internal Rust functions.
+
+V2-AT-081: Persistence tests MUST exercise a real temporary SQLite database.
+
+V2-AT-082: Reviewer-isolation tests MUST insert adversarial implementer-originated records into the same database used by Reviewer compilation.
+
+V2-AT-083: Deduplication tests MUST include concurrent submissions of identical records.
+
+V2-AT-084: Migration tests MUST start from an actual v0.1 database fixture.
+
+V2-AT-085: No acceptance test may pass solely by inspecting a prompt or a human-readable documentation statement.
+
+---
+
+## 15. Operational failure degradation
+
+V2-FAIL-01: SO MUST remain independently usable when MA is unavailable.
+
+V2-FAIL-02: A typed Store failure MUST NOT be reported as successful persistence.
+
+V2-FAIL-03: A failed context compilation MUST NOT inject fabricated context.
+
+V2-FAIL-04: A failed Reviewer compilation MUST NOT fall back to an Implementer or Coordinator context package.
+
+V2-FAIL-05: A scope violation MUST reject the entire affected context package.
+
+V2-FAIL-06: An invalid anchor MUST NOT be silently downgraded into verified evidence.
+
+V2-FAIL-07: A missing mandatory Invariant MUST NOT be treated as an empty successful Reviewer context.
+
+V2-FAIL-08: An unavailable convergence history MUST NOT be replaced by a guessed current state.
+
+V2-FAIL-09: An uncertain persistence outcome MUST remain explicitly uncertain until resolved.
+
+V2-FAIL-10: A failure in typed-memory storage MUST NOT corrupt existing v0.1 memories.
+
+---
+
+## 16. Observability and auditability
+
+Every v0.2 operation MUST be auditable.
+
+V2-AUDIT-01: MA MUST record operation type, request ID, WorkItem ID and outcome.
+
+V2-AUDIT-02: Typed-memory operations MUST record memory ID, kind and content hash.
+
+V2-AUDIT-03: Context compilation MUST record compile ID, role, scope, budget and included memory IDs.
+
+V2-AUDIT-04: Reviewer compilation audit records MUST NOT contain excluded implementer message content.
+
+V2-AUDIT-05: Execution evidence MUST record anchor ID and issuer identity.
+
+V2-AUDIT-06: Convergence events MUST record event ID and sequence number.
+
+V2-AUDIT-07: Failed authorization attempts MUST be distinguishable from ordinary empty retrievals.
+
+V2-AUDIT-08: Audit records MUST NOT become an alternative authority source.
+
+V2-AUDIT-09: Diagnostic logging MUST NOT expose secrets or unauthorized role-private content.
+
+V2-AUDIT-10: Repeated compilation over unchanged source records MUST permit comparison of the resulting package through a deterministic content digest.
+
+---
+
+## 17. Versioning and change control
+
+### 17.1 Version rules
+
+Contract versions use:
+
+`MAJOR.MINOR`
+
+v0.1 introduced the original direct-memory protocol.
+
+v0.2 introduces:
+
+- Typed engineering memory carried by the existing `store` and `retrieve` operations.
+- Exact execution anchors.
+- Role-scoped context compilation through the internal MA Rust API.
+- Deterministic budget and record-identity rules.
+- Convergence control records persisted through the internal MA storage API.
+
+v0.2 does not introduce additional memory-stdio operations.
+
+V2-VERSION-01: v0.2 MUST preserve v0.1 framing and existing operation semantics.
+
+V2-VERSION-02: A compatible minor version MAY add optional fields and typed payload schemas to the existing `store` and `retrieve` operations. It MUST NOT add a memory-stdio operation.
+
+V2-VERSION-03: A change to required v0.1 fields, response semantics, scope semantics or JSONL framing MUST require a new major protocol version.
+
+V2-VERSION-04: Every persisted typed record MUST identify its schema version independently of the protocol version.
+
+V2-VERSION-05: Unknown typed schema versions MUST fail closed.
+
+V2-VERSION-06: Implementations MUST NOT silently reinterpret a record written under a newer schema version.
+
+### 17.2 Cross-repository change control
+
+This contract MUST remain semantically aligned with the corresponding SO contract.
+
+V2-VERSION-07: A protocol change MUST update both repositories.
+
+V2-VERSION-08: Both repositories MUST declare the same protocol version.
+
+V2-VERSION-09: Both repositories MUST maintain matching acceptance-test expectations for shared protocol behavior.
+
+V2-VERSION-10: No unilateral semantic change to shared fields, operations, errors or scope rules is permitted.
+
+V2-VERSION-11: The v0.1 document MUST remain unchanged by this v0.2 deliverable.
+
+V2-VERSION-12: Adoption of v0.2 MUST be recorded through the applicable SO and MA governance records.
+
+---
+
+## 18. Ordered implementation work items
+
+
+All typed-record storage work-items MUST implement the v0.2 typed envelope through the existing store operation. No work-item may add a memory-stdio operation beyond store and retrieve. Request receipt persistence MUST be shared by v0.1 and v0.2 store requests.
+
+The following implementation sequence divides v0.2 into independently reviewable and mergeable work items.
+
+Each work item MUST preserve the v0.1 compatibility boundary.
+
+The sequence is dependency-aware. A later work item MUST NOT be treated as complete merely because its documentation or data structures exist.
+
+### WI-01 — Protocol versioning and v0.1 compatibility baseline
+
+**Scope**
+
+Introduce explicit contract-version dispatch for the existing `store` and `retrieve` operations while preserving v0.1 stdio behavior.
+
+**Expected file changes**
+
+- `src/bin/memory-stdio.rs`
+- `src/adapter/error.rs`
+- `tests/stdio_protocol.rs`
+- `README.md`
+
+**Acceptance tests**
+
+- V2-AT-001 through V2-AT-010.
+- Existing v0.1 stdio tests remain passing.
+- Unknown operations are rejected for both contract versions.
+- v0.2 typed Store and Retrieve payloads are validated under their v0.2 schemas.
+- Exactly one response is emitted for every accepted invocation.
+
+**Dependencies**
+
+- None. This is the foundational work item.
+
+**Risks**
+
+- Accidentally changing first-line-only JSONL behavior.
+- Accidentally changing existing response serialization.
+- Treating executable version as protocol version.
+- Breaking clients that still send `contract_version: "0.1"`.
+
+**Merge condition**
+
+All existing v0.1 protocol tests and new version-dispatch tests pass.
+
+### WI-02 — Additive typed-memory persistence schema
+
+**Scope**
+
+Introduce typed-memory envelopes, canonical hashing, uniqueness constraints and additive SQLite migrations.
+
+**Expected file changes**
+
+- `src/adapter/models.rs`
+- `src/storage/sqlite.rs`
+- `src/storage/mod.rs`
+- `tests/sqlite_storage.rs`
+- `Cargo.toml`
+
+**Acceptance tests**
+
+- V2-AT-011 through V2-AT-013.
+- V2-AT-028 through V2-AT-030.
+- V2-AT-071 through V2-AT-077.
+- Migration is idempotent.
+- Existing v0.1 records remain readable.
+
+**Dependencies**
+
+- WI-01.
+
+**Risks**
+
+- Destructive SQLite migration.
+- Inconsistent canonical content hashing.
+- Duplicate records under concurrent writes.
+- Rust public-struct source compatibility changes.
+- Accidental promotion of legacy memories into typed authority.
+
+**Merge condition**
+
+A real v0.1 SQLite fixture migrates successfully and all old retrieval tests remain passing.
+
+### WI-03 — Immutable authority and typed engineering records
+
+**Scope**
+
+Implement Invariant, Ruling, OpenFinding, AttemptRecord, AntiPattern and FrozenSpec schemas and lifecycle validation.
+
+**Expected file changes**
+
+- `src/adapter/models.rs`
+- `src/adapter/mod.rs`
+- `src/storage/sqlite.rs`
+- `src/adapter/error.rs`
+- `tests/sqlite_storage.rs`
+- New typed-memory integration tests under `tests/`
+
+**Acceptance tests**
+
+- V2-AT-014 through V2-AT-024.
+- V2-AT-029.
+- V2-AT-030.
+- Immutable records cannot be overwritten.
+- Finding closure and reopening preserve history.
+
+**Dependencies**
+
+- WI-02.
+
+**Risks**
+
+- Treating a new ruling as an in-place update.
+- Losing historical finding transitions.
+- Incorrect authority inheritance.
+- Conflating attempt identity with content identity.
+
+**Merge condition**
+
+All typed-record validation, immutability and lifecycle tests pass against SQLite.
+
+### WI-04 — ExactAnchor and deterministic execution evidence
+
+**Scope**
+
+Introduce ExactAnchor and DeterministicCheckOutput persistence, issuer validation and verified/unverified state enforcement.
+
+**Expected file changes**
+
+- `src/adapter/models.rs`
+- `src/storage/sqlite.rs`
+- `src/adapter/error.rs`
+- `tests/sqlite_storage.rs`
+- New anchor validation integration tests under `tests/`
+
+**Acceptance tests**
+
+- V2-AT-025 through V2-AT-027.
+- V2-AT-031 through V2-AT-036.
+- A head SHA mismatch cannot verify a claim.
+- An unauthorized issuer cannot produce verified evidence.
+- An unanchored execution claim remains unverified.
+
+**Dependencies**
+
+- WI-02.
+- WI-03.
+
+**Risks**
+
+- Treating structurally valid JSON as trusted execution evidence.
+- Accepting abbreviated commit identifiers.
+- Reusing stale anchors after a new commit.
+- Confusing tool output summaries with actual output digests.
+
+**Merge condition**
+
+All anchor integrity and verification-state tests pass. No conversation-only record can become verified.
+
+### WI-05 — Role authorization and Reviewer data isolation
+
+**Scope**
+
+Implement distinct Coordinator, Implementer and Reviewer query projections with storage-boundary isolation.
+
+**Expected file changes**
+
+- `src/storage/sqlite.rs`
+- `src/context/injector.rs`
+- `src/context/mod.rs`
+- `src/adapter/error.rs`
+- New role-compilation integration tests under `tests/`
+
+**Acceptance tests**
+
+- V2-AT-037 through V2-AT-047.
+- V2-AT-078.
+- Reviewer projection uses a positive allowlist.
+- Implementer conversation records never enter Reviewer compilation.
+- Same-database, same-WorkItem isolation is demonstrated by adversarial tests.
+
+**Dependencies**
+
+- WI-03.
+- WI-04.
+
+**Risks**
+
+- Implementing exclusion only in prompt rendering.
+- Accidentally sharing a previously compiled Implementer context.
+- Loading unauthorized content before filtering.
+- Treating a role string as an authorization credential.
+- Reviewer receiving stale or mismatched head evidence.
+
+**Merge condition**
+
+Adversarial Reviewer-isolation tests pass against the real SQLite query path.
+
+### WI-06 — Deterministic CharBudget and context compilation
+
+**Scope**
+
+Implement deterministic priority ordering, whole-record admission, deduplication and compilation response metadata.
+
+**Expected file changes**
+
+- `src/context/injector.rs`
+- `src/context/mod.rs`
+- `src/adapter/models.rs`
+- `src/bin/memory-stdio.rs`
+- `tests/context_injector.rs`
+- New compilation integration tests under `tests/`
+
+**Acceptance tests**
+
+- V2-AT-048 through V2-AT-059.
+- Unicode scalar counting is exact.
+- Identical inputs produce identical context content.
+- Mandatory constraints cannot be silently dropped.
+- Deduplication is stable and WorkItem-scoped.
+
+**Dependencies**
+
+- WI-02.
+- WI-03.
+- WI-04.
+- WI-05.
+
+**Risks**
+
+- Character budget measuring only memory content rather than rendered output.
+- Nondeterministic database result ordering.
+- Partial record truncation.
+- Starving mandatory constraints.
+- Accidental global retrieval fallback.
+
+**Merge condition**
+
+All budget, deduplication and role-specific compilation tests pass.
+
+### WI-07 — Convergence snapshots, fix rounds and fuse history
+
+**Scope**
+
+Implement immutable convergence snapshots, defect vectors, fix-round references, error-fingerprint occurrences and fuse events.
+
+**Expected file changes**
+
+- `src/adapter/models.rs`
+- `src/storage/sqlite.rs`
+- `src/adapter/error.rs`
+- `src/bin/memory-stdio.rs`
+- New convergence integration tests under `tests/`
+
+**Acceptance tests**
+
+- V2-AT-060 through V2-AT-070.
+- Event sequences are monotonic.
+- Defect vectors have exactly three non-negative dimensions.
+- Repeated fingerprints retain all occurrences.
+- Fuse events are append-only.
+- MA does not advance the FSM or choose policy thresholds.
+
+**Dependencies**
+
+- WI-02.
+- WI-03.
+- WI-04.
+
+**Risks**
+
+- Treating the memory layer as lifecycle authority.
+- Losing historical vector snapshots.
+- Resetting fix-round history across sessions.
+- Incorrectly deduplicating repeated fingerprint occurrences.
+- Hardcoding policy thresholds into MA.
+
+**Merge condition**
+
+All convergence persistence and authority-boundary tests pass.
+
+### WI-08 — Full v0.2 protocol integration and cross-role acceptance
+
+**Scope**
+
+Validate end-to-end v0.1 and v0.2 behavior through the existing `store` and `retrieve` operations, and validate role-scoped compilation through the internal MA Rust API.
+
+**Expected file changes**
+
+- `src/bin/memory-stdio.rs`
+- `src/adapter/error.rs`
+- `tests/stdio_protocol.rs`
+- `tests/context_injector.rs`
+- `tests/sqlite_storage.rs`
+- `README.md`
+- `docs/integration/session-ops-contract-v0.2.md`
+
+**Acceptance tests**
+
+- V2-AT-001 through V2-AT-085.
+- The only memory-stdio operations are `store` and `retrieve`.
+- Typed Store and Retrieve requests use the v0.2 payload schemas.
+- Role-scoped compilation is exercised through the internal Rust API and is not exposed as a memory-stdio operation.
+- Every application error uses the defined error structure.
+- All stdio requests preserve one-request/one-response framing.
+- Coordinator, Implementer and Reviewer packages differ according to their permitted projections.
+- A v0.1 client continues to operate against the upgraded binary.
+
+**Dependencies**
+
+- WI-01 through WI-07.
+
+**Risks**
+
+- Cross-operation inconsistencies.
+- Version-specific serialization regressions.
+- Inconsistent error handling between internal and stdio paths.
+- Incomplete adversarial coverage.
+- Contract drift between SO and MA.
+
+**Merge condition**
+
+The complete Rust test suite and all v0.2 protocol acceptance tests pass.
+
+### WI-09 — Documentation, migration verification and release readiness
+
+**Scope**
+
+Finalize operational documentation, schema compatibility evidence and cross-repository protocol alignment.
+
+**Expected file changes**
+
+- `README.md`
+- `docs/integration/session-ops-contract-v0.2.md`
+- `docs/architecture/ai-development-workflow.md`
+- `docs/architecture/direct-jsonl-hard-resource-bounds.md`
+- Relevant integration tests under `tests/`
+
+**Acceptance tests**
+
+- V2-AT-001 through V2-AT-085.
+- `cargo test` passes.
+- A clean database can be initialized.
+- A v0.1 database can be migrated.
+- Repeated migration is safe.
+- v0.1 and v0.2 protocol compatibility is demonstrated.
+- Reviewer isolation and deterministic anchoring are demonstrated through executable tests.
+- Documentation matches actual serialized request and response behavior.
+
+**Dependencies**
+
+- WI-01 through WI-08.
+
+**Risks**
+
+- Documentation describing behavior not implemented.
+- Cross-repository protocol drift.
+- Claiming migration compatibility without testing a real legacy database.
+- Treating passing tests as proof of an untested external execution-plane trust boundary.
+
+**Merge condition**
+
+All acceptance tests pass, documentation matches the implementation, and the corresponding SO contract is aligned.
+
+---
+
+## 19. Final contract invariants
+
+The following invariants apply across every v0.2 operation.
+
+V2-FINAL-01: WorkItem identity remains owned by SO.
+
+V2-FINAL-02: Session identity and WorkItem identity remain distinct.
+
+V2-FINAL-03: MA remains a memory provider and compiler, not a WorkItem manager.
+
+V2-FINAL-04: Existing v0.1 protocol framing and semantics remain unchanged.
+
+V2-FINAL-05: Typed engineering memories retain explicit types and provenance.
+
+V2-FINAL-06: Invariants and Rulings cannot be overwritten by downstream roles.
+
+V2-FINAL-07: Findings retain their original discovery head SHA and verified closure head SHA.
+
+V2-FINAL-08: Failed attempts and error fingerprints remain historically retrievable.
+
+V2-FINAL-09: Successful execution claims require deterministic execution-plane evidence.
+
+V2-FINAL-10: An unverified claim MUST NOT enter Reviewer evidence.
+
+V2-FINAL-11: Reviewer isolation is enforced at the data-access boundary.
+
+V2-FINAL-12: Coordinator, Implementer and Reviewer contexts are independently compiled.
+
+V2-FINAL-13: Character budgets are deterministic and measured using Unicode scalar counts.
+
+V2-FINAL-14: Deduplication MUST NOT destroy distinct logical identities or historical occurrences.
+
+V2-FINAL-15: Global retrieval requires explicit authorization.
+
+V2-FINAL-16: Defect vectors and convergence snapshots are immutable historical records.
+
+V2-FINAL-17: Fix-round counts and error-fingerprint occurrences persist across sessions.
+
+V2-FINAL-18: Fuse thresholds and FSM transitions remain SO policy, not MA policy.
+
+V2-FINAL-19: No memory record may override current authoritative Owner instructions, repository state or security boundaries.
+
+V2-FINAL-20: Every security, isolation, compatibility and determinism requirement MUST be backed by executable acceptance tests.
+
+**End of SO–MA Direct Memory Integration Contract v0.2.**
