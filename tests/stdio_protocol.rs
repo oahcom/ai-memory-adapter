@@ -10,6 +10,7 @@ use std::{
 };
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use ai_memory_adapter::{adapter::MemoryAdapter, storage::SqliteStorage};
@@ -1452,4 +1453,323 @@ fn retrieve_query_exact_utf8_byte_limit_is_accepted() {
     request["payload"]["query"] = Value::String("q".repeat(8_192));
     let response = response(&invoke(&db, &request.to_string()));
     assert_eq!(response["ok"], Value::Bool(true));
+}
+
+// Contract §5/§19: contract_version is required, never an implicit v0.1.
+#[test]
+fn omitted_contract_version_is_rejected() {
+    let db = database_path("default-v01");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let mut request: Value = serde_json::from_str(&store_request(
+        "req_missing_version",
+        &item,
+        "session-001",
+        "missing contract version",
+    ))
+    .unwrap();
+    request.as_object_mut().unwrap().remove("contract_version");
+
+    let rejected = response(&invoke(&db, &request.to_string()));
+    assert_eq!(rejected["ok"], Value::Bool(false));
+    assert_eq!(error_code(&rejected), "INVALID_REQUEST");
+}
+
+// BLOCKER B-04: v0.1 must not silently acquire the v0.2 idempotency extension.
+#[test]
+fn v01_rejects_idempotency_fields() {
+    let db = database_path("v01-idempotency-rejected");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let mut request: Value = serde_json::from_str(&store_request(
+        "req_v01_idempotency",
+        &item,
+        "session-001",
+        "must not be stored through v0.1 idempotency",
+    ))
+    .unwrap();
+    request["payload"]["idempotency_key"] = Value::String("stable-key".into());
+    request["payload"]["payload_digest"] = Value::String("0".repeat(64));
+
+    let rejected = response(&invoke(&db, &request.to_string()));
+    assert_eq!(error_code(&rejected), "INVALID_REQUEST");
+}
+
+// BLOCKER B-04: get_store_status is explicitly a v0.2 operation.
+#[test]
+fn v02_get_store_status_returns_not_found_with_v02_envelope() {
+    let db = database_path("v02-status");
+    let _cleanup = Removal(db.clone());
+    let request = serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": "req_v02_status",
+        "operation": "get_store_status",
+        "payload": {
+            "work_item_id": work_item(),
+            "session_id": "session-001",
+            "idempotency_key": "stable-key",
+            "payload_digest": "0".repeat(64)
+        }
+    });
+
+    let status = response(&invoke(&db, &request.to_string()));
+    assert_eq!(status["ok"], Value::Bool(true));
+    assert_eq!(status["contract_version"], "0.2");
+    assert_eq!(status["result"]["status"], "NOT_FOUND");
+}
+
+// BLOCKER B-02 / C-10: same caller digest but different canonical bytes conflicts.
+#[test]
+fn v02_same_digest_with_changed_content_is_idempotency_conflict() {
+    let db = database_path("v02-canonical-conflict");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let session = "session-001";
+    let captured_at = "2026-11-21T10:00:00Z";
+    // Contract §8: content, metadata, provenance, session_id, work_item_id.
+    // The reserved `_so_contract` representation is excluded.
+    let canonical = serde_json::to_vec(&serde_json::json!({
+        "content": "canonical alpha",
+        "metadata": {"owner": "so"},
+        "provenance": {
+            "source_type": "execution_result",
+            "source_id": session,
+            "captured_at": captured_at
+        },
+        "session_id": session,
+        "work_item_id": item
+    }))
+    .unwrap();
+    let digest = Sha256::digest(&canonical)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+
+    let mut first: Value = serde_json::from_str(&store_request(
+        "req_v02_first",
+        &item,
+        session,
+        "canonical alpha",
+    ))
+    .unwrap();
+    first["contract_version"] = Value::String("0.2".into());
+    first["payload"]["idempotency_key"] = Value::String("stable-key".into());
+    first["payload"]["payload_digest"] = Value::String(digest.clone());
+    let accepted = response(&invoke(&db, &first.to_string()));
+    assert_eq!(accepted["ok"], Value::Bool(true), "{accepted}");
+
+    let mut second: Value = serde_json::from_str(&store_request(
+        "req_v02_second",
+        &item,
+        session,
+        "canonical beta",
+    ))
+    .unwrap();
+    second["contract_version"] = Value::String("0.2".into());
+    second["payload"]["idempotency_key"] = Value::String("stable-key".into());
+    second["payload"]["payload_digest"] = Value::String(digest);
+    let rejected = response(&invoke(&db, &second.to_string()));
+    assert_eq!(error_code(&rejected), "IDEMPOTENCY_CONFLICT");
+}
+
+// Contract §12: PERSISTED reports the operation_type and the matched digest.
+#[test]
+fn v02_get_store_status_returns_persisted_for_matching_receipt() {
+    let db = database_path("v02-status-persisted");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let session = "session-001";
+    let content = "status persisted";
+    let canonical = serde_json::to_vec(&serde_json::json!({
+        "content": content,
+        "metadata": {"owner": "so"},
+        "provenance": {
+            "source_type": "execution_result",
+            "source_id": session,
+            "captured_at": "2026-11-21T10:00:00Z"
+        },
+        "session_id": session,
+        "work_item_id": item
+    }))
+    .unwrap();
+    let digest = Sha256::digest(&canonical)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+
+    let mut store: Value =
+        serde_json::from_str(&store_request("req_status_store", &item, session, content)).unwrap();
+    store["contract_version"] = Value::String("0.2".into());
+    store["payload"]["idempotency_key"] = Value::String("stable-key".into());
+    store["payload"]["payload_digest"] = Value::String(digest.clone());
+    let stored = response(&invoke(&db, &store.to_string()));
+    assert_eq!(stored["ok"], Value::Bool(true), "{stored}");
+
+    let status_request = serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": "req_status_read",
+        "operation": "get_store_status",
+        "payload": {
+            "work_item_id": item,
+            "session_id": session,
+            "idempotency_key": "stable-key",
+            "payload_digest": digest
+        }
+    });
+    let status = response(&invoke(&db, &status_request.to_string()));
+    assert_eq!(status["ok"], Value::Bool(true), "{status}");
+    assert_eq!(status["contract_version"], "0.2");
+    assert_eq!(status["result"]["status"], "PERSISTED");
+    assert_eq!(status["result"]["operation_type"], "store");
+    assert_eq!(status["result"]["payload_digest"], digest.as_str());
+    assert_eq!(status["result"]["memory_id"], stored["result"]["memory_id"]);
+}
+
+// Contract §12: a mismatched digest MUST NOT be reported as a persisted store
+// and MUST NOT reveal another binding's memory_id.
+#[test]
+fn v02_get_store_status_does_not_report_persisted_for_digest_mismatch() {
+    let db = database_path("v02-status-digest-mismatch");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let session = "session-001";
+    let content = "status mismatch";
+    let canonical = serde_json::to_vec(&serde_json::json!({
+        "content": content,
+        "metadata": {"owner": "so"},
+        "provenance": {
+            "source_type": "execution_result",
+            "source_id": session,
+            "captured_at": "2026-11-21T10:00:00Z"
+        },
+        "session_id": session,
+        "work_item_id": item
+    }))
+    .unwrap();
+    let digest = Sha256::digest(&canonical)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+
+    let mut store: Value = serde_json::from_str(&store_request(
+        "req_mismatch_store",
+        &item,
+        session,
+        content,
+    ))
+    .unwrap();
+    store["contract_version"] = Value::String("0.2".into());
+    store["payload"]["idempotency_key"] = Value::String("stable-key".into());
+    store["payload"]["payload_digest"] = Value::String(digest);
+    let stored = response(&invoke(&db, &store.to_string()));
+    assert_eq!(stored["ok"], Value::Bool(true), "{stored}");
+
+    let status_request = serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": "req_status_mismatch",
+        "operation": "get_store_status",
+        "payload": {
+            "work_item_id": item,
+            "session_id": session,
+            "idempotency_key": "stable-key",
+            "payload_digest": "0".repeat(64)
+        }
+    });
+    let status = response(&invoke(&db, &status_request.to_string()));
+    assert_eq!(status["ok"], Value::Bool(true), "{status}");
+    assert_eq!(
+        status["result"]["status"], "IDEMPOTENCY_CONFLICT",
+        "{status}"
+    );
+    assert!(
+        status["result"].get("memory_id").is_none(),
+        "a digest mismatch must not reveal a memory_id: {status}"
+    );
+    assert!(
+        status["result"].get("payload_digest").is_none(),
+        "a conflict must not echo a digest as if it were a receipt: {status}"
+    );
+}
+
+// Contract §7: the idempotency pair is all-or-nothing and must be strings.
+#[test]
+fn v02_rejects_partial_or_non_string_idempotency_fields() {
+    let db = database_path("v02-idempotency-bounds");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let request = |request_id: &str| -> Value {
+        let mut request: Value = serde_json::from_str(&store_request(
+            request_id,
+            &item,
+            "session-001",
+            "bounds probe",
+        ))
+        .unwrap();
+        request["contract_version"] = Value::String("0.2".into());
+        request
+    };
+
+    let mut key_only = request("req_key_only");
+    key_only["payload"]["idempotency_key"] = Value::String("stable-key".into());
+    assert_eq!(
+        error_code(&response(&invoke(&db, &key_only.to_string()))),
+        "INVALID_REQUEST"
+    );
+
+    let mut digest_only = request("req_digest_only");
+    digest_only["payload"]["payload_digest"] = Value::String("0".repeat(64));
+    assert_eq!(
+        error_code(&response(&invoke(&db, &digest_only.to_string()))),
+        "INVALID_REQUEST"
+    );
+
+    let mut non_string = request("req_non_string_pair");
+    non_string["payload"]["idempotency_key"] = Value::from(1);
+    non_string["payload"]["payload_digest"] = Value::String("0".repeat(64));
+    assert_eq!(
+        error_code(&response(&invoke(&db, &non_string.to_string()))),
+        "INVALID_REQUEST"
+    );
+}
+
+// Contract §7: the server recomputes the digest; a differing caller digest is a
+// request error and must not persist anything.
+#[test]
+fn v02_store_rejects_caller_digest_mismatch() {
+    let db = database_path("v02-digest-mismatch");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let mut request: Value = serde_json::from_str(&store_request(
+        "req_digest_mismatch",
+        &item,
+        "session-001",
+        "digest mismatch probe",
+    ))
+    .unwrap();
+    request["contract_version"] = Value::String("0.2".into());
+    request["payload"]["idempotency_key"] = Value::String("stable-key".into());
+    request["payload"]["payload_digest"] = Value::String("0".repeat(64));
+
+    let rejected = response(&invoke(&db, &request.to_string()));
+    assert_eq!(rejected["ok"], Value::Bool(false), "{rejected}");
+    assert_eq!(error_code(&rejected), "INVALID_REQUEST");
+
+    let retrieve = serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": "req_digest_mismatch_check",
+        "operation": "retrieve",
+        "payload": {
+            "work_item_id": item,
+            "query": "digest mismatch probe",
+            "limit": 10,
+            "threshold": 0.0
+        }
+    });
+    let after = response(&invoke(&db, &retrieve.to_string()));
+    assert_eq!(after["ok"], Value::Bool(true), "{after}");
+    assert_eq!(
+        after["result"]["entries"].as_array().map(Vec::len),
+        Some(0),
+        "a rejected store must not persist a memory: {after}"
+    );
 }

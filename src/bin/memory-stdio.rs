@@ -14,7 +14,7 @@ use ai_memory_adapter::{
     adapter::{AdapterError, MemoryAdapter, MemoryEntry, Query},
     context::CharBudget,
     storage::{
-        sqlite::{lexical_score, tokenize},
+        sqlite::{lexical_score, tokenize, StoreStatusLookup},
         SqliteStorage,
     },
 };
@@ -22,7 +22,8 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-const CONTRACT_VERSION: &str = "0.1";
+const LEGACY_CONTRACT_VERSION: &str = "0.1";
+const IDEMPOTENT_CONTRACT_VERSION: &str = "0.2";
 /// Reserved metadata key that carries SO provenance (contract §7).
 const PROVENANCE_KEY: &str = "_so_contract";
 const SOURCE_TYPES: [&str; 4] = [
@@ -243,18 +244,22 @@ fn database_path() -> Result<String, String> {
     Ok(path)
 }
 
-fn ok_response(request_id: &str, result: Value) -> Value {
+fn error_response(request_id: &str, failure: &Failure) -> Value {
+    error_response_for(LEGACY_CONTRACT_VERSION, request_id, failure)
+}
+
+fn ok_response_for(version: &str, request_id: &str, result: Value) -> Value {
     json!({
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": version,
         "request_id": request_id,
         "ok": true,
         "result": result,
     })
 }
 
-fn error_response(request_id: &str, failure: &Failure) -> Value {
+fn error_response_for(version: &str, request_id: &str, failure: &Failure) -> Value {
     json!({
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": version,
         "request_id": request_id,
         "ok": false,
         "error": {
@@ -284,16 +289,24 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    let Some(version) = object.get("contract_version").and_then(Value::as_str) else {
-        return error_response(
-            request_id,
-            &Failure::new(
-                "INVALID_REQUEST",
-                "contract_version is required and must be a string",
-            ),
-        );
+    // Contract §5/§19: `contract_version` is required. An absent version is an
+    // invalid request, never an implicit v0.1 selection.
+    let version = match object.get("contract_version") {
+        Some(Value::String(version)) => version.as_str(),
+        Some(_) => {
+            return error_response(
+                request_id,
+                &Failure::new("INVALID_REQUEST", "contract_version must be a string"),
+            )
+        }
+        None => {
+            return error_response(
+                request_id,
+                &Failure::new("INVALID_REQUEST", "contract_version is required"),
+            )
+        }
     };
-    if version != CONTRACT_VERSION {
+    if version != LEGACY_CONTRACT_VERSION && version != IDEMPOTENT_CONTRACT_VERSION {
         return error_response(
             request_id,
             &Failure::new(
@@ -303,7 +316,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
         );
     }
     if request_id.trim().is_empty() {
-        return error_response(
+        return error_response_for(
+            version,
             "",
             &Failure::new(
                 "INVALID_REQUEST",
@@ -312,14 +326,16 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
         );
     }
     if request_id.len() > MAX_REQUEST_ID_BYTES {
-        return error_response(
+        return error_response_for(
+            version,
             "",
             &Failure::new("INVALID_REQUEST", "request_id exceeds the 128-byte limit"),
         );
     }
 
     let Some(operation) = object.get("operation").and_then(Value::as_str) else {
-        return error_response(
+        return error_response_for(
+            version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -327,8 +343,16 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     };
-    if operation != "store" && operation != "retrieve" && operation != "get_store_status" {
-        return error_response(
+    let operation_supported = match version {
+        LEGACY_CONTRACT_VERSION => operation == "store" || operation == "retrieve",
+        IDEMPOTENT_CONTRACT_VERSION => {
+            operation == "store" || operation == "retrieve" || operation == "get_store_status"
+        }
+        _ => false,
+    };
+    if !operation_supported {
+        return error_response_for(
+            version,
             request_id,
             &Failure::new(
                 "INVALID_OPERATION",
@@ -338,7 +362,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
     }
 
     let Some(payload) = object.get("payload").and_then(Value::as_object) else {
-        return error_response(
+        return error_response_for(
+            version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -352,7 +377,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
         .and_then(Value::as_object)
         .is_some_and(|m| m.len() > MAX_METADATA_PROPERTIES)
     {
-        return error_response(
+        return error_response_for(
+            version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -366,7 +392,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             .and_then(Value::as_str)
             .is_some_and(|v| v.len() > MAX_CONTENT_BYTES)
     {
-        return error_response(
+        return error_response_for(
+            version,
             request_id,
             &Failure::new(
                 "INVALID_CONTENT",
@@ -380,7 +407,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             .and_then(Value::as_str)
             .is_some_and(|v| v.len() > MAX_QUERY_BYTES)
     {
-        return error_response(
+        return error_response_for(
+            version,
             request_id,
             &Failure::new("INVALID_REQUEST", "query exceeds the 8192-byte UTF-8 limit"),
         );
@@ -391,7 +419,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             .and_then(Value::as_u64)
             .is_some_and(|v| v > MAX_RESULTS as u64)
     {
-        return error_response(
+        return error_response_for(
+            version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -400,16 +429,30 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
         );
     }
 
+    if version == LEGACY_CONTRACT_VERSION
+        && operation == "store"
+        && (payload.contains_key("idempotency_key") || payload.contains_key("payload_digest"))
+    {
+        return error_response_for(
+            version,
+            request_id,
+            &Failure::new(
+                "INVALID_REQUEST",
+                "idempotency fields require contract_version 0.2",
+            ),
+        );
+    }
+
     let result = match operation {
-        "store" => store(payload, db_path, storage).await,
+        "store" => store(payload, db_path, storage, version).await,
         "retrieve" => retrieve(payload, db_path, storage).await,
         "get_store_status" => get_store_status(payload, db_path, storage).await,
         _ => unreachable!(),
     };
 
     match result {
-        Ok(result) => ok_response(request_id, result),
-        Err(failure) => error_response(request_id, &failure),
+        Ok(result) => ok_response_for(version, request_id, result),
+        Err(failure) => error_response_for(version, request_id, &failure),
     }
 }
 
@@ -417,6 +460,7 @@ async fn store(
     payload: &Map<String, Value>,
     db_path: &str,
     slot: &mut Option<SqliteStorage>,
+    contract_version: &str,
 ) -> Result<Value, Failure> {
     let work_item_id = work_item_scope(payload)?;
     let session_id = required_str(payload, "session_id")?;
@@ -464,25 +508,38 @@ async fn store(
         last_accessed: now,
     };
 
+    // BLOCKER B-02 / N-01: the canonical bytes are derived from `entry` inside
+    // the storage layer (contract §8), so the receipt can never describe content
+    // other than the memory actually persisted.
     let storage = open_storage(db_path, slot).await?;
     let memory_id = match (
         payload.get("idempotency_key"),
         payload.get("payload_digest"),
     ) {
         (None, None) => storage.store(entry).await.map_err(storage_failure)?,
-        (Some(Value::String(key)), Some(Value::String(digest))) => storage
-            .store_idempotent(entry, key, digest)
-            .await
-            .map_err(|error| match error {
+        (Some(Value::String(key)), Some(Value::String(digest)))
+            if contract_version == IDEMPOTENT_CONTRACT_VERSION =>
+        {
+            storage
+                .store_idempotent(entry, key, digest)
+                .await
+                .map_err(|error| match error {
                 AdapterError::Validation(message) if message == "IDEMPOTENCY_CONFLICT" => {
                     Failure::new("IDEMPOTENCY_CONFLICT", "idempotency key binding conflict")
                 }
-                other => storage_failure(other),
-            })?,
+                AdapterError::Validation(message) if message == "PAYLOAD_DIGEST_MISMATCH" => {
+                    Failure::new(
+                        "INVALID_REQUEST",
+                        "payload_digest does not match the canonical store payload",
+                    )
+                }
+                    other => storage_failure(other),
+                })?
+        }
         _ => {
             return Err(Failure::new(
                 "INVALID_REQUEST",
-                "idempotency_key and payload_digest must be supplied together as strings",
+                "idempotency_key and payload_digest must be supplied together as strings in contract_version 0.2",
             ))
         }
     };
@@ -505,8 +562,19 @@ async fn get_store_status(
         .await
         .map_err(storage_failure)?;
     Ok(match receipt {
-        Some(id) => json!({ "status": "PERSISTED", "memory_id": id.to_string() }),
-        None => json!({ "status": "NOT_FOUND" }),
+        // Contract §12: only a persisted receipt exposes a memory_id and its
+        // stored digest; a conflict reports the status alone.
+        StoreStatusLookup::Persisted {
+            memory_id,
+            payload_digest,
+        } => json!({
+            "status": "PERSISTED",
+            "operation_type": "store",
+            "memory_id": memory_id.to_string(),
+            "payload_digest": payload_digest,
+        }),
+        StoreStatusLookup::IdempotencyConflict => json!({ "status": "IDEMPOTENCY_CONFLICT" }),
+        StoreStatusLookup::NotFound => json!({ "status": "NOT_FOUND" }),
     })
 }
 
