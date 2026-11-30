@@ -375,6 +375,164 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .await
         .map_err(storage_error)?;
 
+        // WI-07 convergence control data is additive. These tables are
+        // created inside the existing BEGIN IMMEDIATE migration transaction.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS convergence_events (
+                event_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL CHECK(sequence > 0),
+                state TEXT NOT NULL CHECK(state IN (
+                    'INTAKE', 'SPEC_FROZEN', 'IMPLEMENTING', 'CI_VERIFYING',
+                    'INDEPENDENT_REVIEW', 'BOUNDED_FIX', 'MERGE_GATED', 'MERGED'
+                )),
+                recorded_at TEXT NOT NULL,
+                source TEXT NOT NULL,
+                base_sha TEXT,
+                head_sha TEXT,
+                vector_json TEXT NOT NULL,
+                fix_round INTEGER NOT NULL CHECK(fix_round >= 0),
+                error_fingerprints_json TEXT NOT NULL,
+                fuse_state_json TEXT NOT NULL,
+                UNIQUE(work_item_id, sequence)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_convergence_events_work_item_sequence
+             ON convergence_events(work_item_id, sequence)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS convergence_fix_rounds (
+                record_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                fix_round INTEGER NOT NULL CHECK(fix_round > 0),
+                attempt_record_id TEXT NOT NULL,
+                head_sha TEXT,
+                recorded_at TEXT NOT NULL,
+                UNIQUE(work_item_id, fix_round)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_convergence_fix_rounds_work_item
+             ON convergence_fix_rounds(work_item_id, fix_round)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS convergence_fingerprints (
+                work_item_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL
+                    CHECK(length(fingerprint) = 64
+                      AND fingerprint NOT GLOB '*[^0-9a-f]*'),
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(work_item_id, fingerprint)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS convergence_fingerprint_occurrences (
+                occurrence_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                attempt_record_id TEXT,
+                anchor_id TEXT,
+                observed_at TEXT NOT NULL,
+                source_event_id TEXT,
+                FOREIGN KEY(work_item_id, fingerprint)
+                    REFERENCES convergence_fingerprints(work_item_id, fingerprint)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_convergence_fingerprint_occurrences_lookup
+             ON convergence_fingerprint_occurrences(
+                 work_item_id, fingerprint, observed_at, occurrence_id
+             )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS convergence_fuses (
+                fuse_event_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL CHECK(sequence > 0),
+                status TEXT NOT NULL CHECK(status IN ('armed', 'triggered', 'released')),
+                reason TEXT CHECK(reason IS NULL OR reason IN (
+                    'max_fix_rounds', 'error_fingerprint_repeat',
+                    'session_rotate', 'owner_override'
+                )),
+                recorded_at TEXT NOT NULL,
+                triggered_at TEXT,
+                trigger_event_id TEXT,
+                related_fingerprint TEXT,
+                policy_reference TEXT,
+                originating_session TEXT,
+                trigger_fuse_id TEXT,
+                UNIQUE(work_item_id, sequence),
+                FOREIGN KEY(trigger_fuse_id)
+                    REFERENCES convergence_fuses(fuse_event_id)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_convergence_fuses_work_item_sequence
+             ON convergence_fuses(work_item_id, sequence)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        // Every convergence record is immutable, including logical fingerprint
+        // identities. Corrections are represented by additional records.
+        for table in [
+            "convergence_events",
+            "convergence_fix_rounds",
+            "convergence_fingerprints",
+            "convergence_fingerprint_occurrences",
+            "convergence_fuses",
+        ] {
+            for operation in ["UPDATE", "DELETE"] {
+                let trigger_name =
+                    format!("trg_{}_{}_immutable", table, operation.to_ascii_lowercase());
+                let trigger_sql = format!(
+                    "CREATE TRIGGER IF NOT EXISTS {trigger_name}
+                     BEFORE {operation} ON {table}
+                     BEGIN
+                         SELECT RAISE(ABORT, 'IMMUTABLE_RECORD');
+                     END"
+                );
+                sqlx::query(&trigger_sql)
+                    .execute(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+            }
+        }
+
         // Broker DDL deliberately follows both existing test hooks. It remains
         // inside this transaction so either hook can roll back all schema work.
         crate::broker_store::BrokerStore::initialize_schema_in_transaction(&mut connection)
