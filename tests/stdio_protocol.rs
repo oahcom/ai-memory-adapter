@@ -1474,12 +1474,7 @@ fn legacy_v01_store_unchanged() {
     assert_eq!(stored["contract_version"], "0.1");
     assert_eq!(stored["request_id"], "req_legacy_store");
     assert_eq!(stored["ok"], Value::Bool(true));
-    assert!(Uuid::parse_str(
-        stored["result"]["memory_id"]
-            .as_str()
-            .expect("memory_id")
-    )
-    .is_ok());
+    assert!(Uuid::parse_str(stored["result"]["memory_id"].as_str().expect("memory_id")).is_ok());
 
     let retrieved = response(&invoke(
         &db,
@@ -1493,10 +1488,7 @@ fn legacy_v01_store_unchanged() {
     assert_eq!(entries[0]["work_item_id"], item);
     assert_eq!(entries[0]["session_id"], "session-legacy");
     assert_eq!(entries[0]["content"], "legacy migration completed");
-    assert_eq!(
-        entries[0].as_object().map(serde_json::Map::len),
-        Some(7)
-    );
+    assert_eq!(entries[0].as_object().map(serde_json::Map::len), Some(7));
 }
 
 // V2-AT-002: the v0.1 Retrieve operation retains its original response shape.
@@ -1552,11 +1544,21 @@ fn legacy_v01_session_scope_unchanged() {
 
     invoke(
         &db,
-        &store_request("req_scope_a", &item, "session-a", "migration completed alpha"),
+        &store_request(
+            "req_scope_a",
+            &item,
+            "session-a",
+            "migration completed alpha",
+        ),
     );
     invoke(
         &db,
-        &store_request("req_scope_b", &item, "session-b", "migration completed beta"),
+        &store_request(
+            "req_scope_b",
+            &item,
+            "session-b",
+            "migration completed beta",
+        ),
     );
 
     let all = response(&invoke(
@@ -1591,11 +1593,21 @@ fn legacy_v01_cross_session_scope() {
 
     invoke(
         &db,
-        &store_request("req_cross_a", &first, "session-a", "first work item content"),
+        &store_request(
+            "req_cross_a",
+            &first,
+            "session-a",
+            "first work item content",
+        ),
     );
     invoke(
         &db,
-        &store_request("req_cross_b", &second, "session-b", "second work item content"),
+        &store_request(
+            "req_cross_b",
+            &second,
+            "session-b",
+            "second work item content",
+        ),
     );
 
     let retrieved = response(&invoke(
@@ -1728,12 +1740,7 @@ fn jsonl_no_eof_wait() {
     let _cleanup = Removal(db.clone());
     let item = work_item();
 
-    let request = store_request(
-        "req_no_eof",
-        &item,
-        "session-no-eof",
-        "response before EOF",
-    );
+    let request = store_request("req_no_eof", &item, "session-no-eof", "response before EOF");
 
     let mut child = Command::new(binary())
         .arg("--db")
@@ -1771,8 +1778,8 @@ fn jsonl_no_eof_wait() {
     assert!(read_result.expect("stdout read must succeed") > 0);
     assert!(!line.trim().is_empty(), "response line must not be empty");
 
-    let parsed: Value = serde_json::from_str(line.trim())
-        .expect("response received before EOF must be valid JSON");
+    let parsed: Value =
+        serde_json::from_str(line.trim()).expect("response received before EOF must be valid JSON");
 
     assert_eq!(parsed["contract_version"], "0.1");
     assert_eq!(parsed["request_id"], "req_no_eof");
@@ -1814,8 +1821,8 @@ fn jsonl_single_response() {
         outcome.stdout
     );
 
-    let parsed: Value = serde_json::from_str(lines[0])
-        .expect("the only stdout line must be valid JSON");
+    let parsed: Value =
+        serde_json::from_str(lines[0]).expect("the only stdout line must be valid JSON");
 
     assert_eq!(parsed["request_id"], "req_single_response");
     assert_eq!(parsed["ok"], Value::Bool(true));
@@ -1847,8 +1854,8 @@ fn jsonl_stdout_protocol_only() {
     let lines: Vec<&str> = outcome.stdout.lines().collect();
     assert_eq!(lines.len(), 1, "stdout must contain one protocol line");
 
-    let parsed: Value = serde_json::from_str(lines[0])
-        .expect("stdout must contain valid protocol JSON");
+    let parsed: Value =
+        serde_json::from_str(lines[0]).expect("stdout must contain valid protocol JSON");
 
     assert_eq!(parsed["ok"], Value::Bool(true));
     assert_eq!(parsed["request_id"], "req_protocol_only");
@@ -1963,11 +1970,7 @@ fn v01_v02_version_separation() {
                 })
             })
             .collect();
-        normalized.sort_by(|a, b| {
-            a["content"]
-                .as_str()
-                .cmp(&b["content"].as_str())
-        });
+        normalized.sort_by(|a, b| a["content"].as_str().cmp(&b["content"].as_str()));
         normalized
     };
 
@@ -2007,8 +2010,7 @@ fn v01_v02_version_separation() {
             let rejected = response(&invoke(&db, &request.to_string()));
 
             assert_eq!(
-                rejected["contract_version"],
-                version,
+                rejected["contract_version"], version,
                 "response must echo requested version for {operation}"
             );
             assert_eq!(

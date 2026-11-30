@@ -878,23 +878,11 @@ mod tests {
 
     #[test]
     fn response_version_echoes_request_and_defaults_to_v01() {
-        assert_eq!(
-            response_version(&json!({"contract_version": "0.2"})),
-            "0.2"
-        );
-        assert_eq!(
-            response_version(&json!({"contract_version": "0.1"})),
-            "0.1"
-        );
-        assert_eq!(
-            response_version(&json!({"contract_version": "9.9"})),
-            "9.9"
-        );
+        assert_eq!(response_version(&json!({"contract_version": "0.2"})), "0.2");
+        assert_eq!(response_version(&json!({"contract_version": "0.1"})), "0.1");
+        assert_eq!(response_version(&json!({"contract_version": "9.9"})), "9.9");
         assert_eq!(response_version(&json!({})), "0.1");
-        assert_eq!(
-            response_version(&json!({"contract_version": null})),
-            "0.1"
-        );
+        assert_eq!(response_version(&json!({"contract_version": null})), "0.1");
     }
 }
 
