@@ -5,6 +5,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +18,7 @@ from workitem_scheduler import (
     Scheduler,
     SchedulerError,
     deterministic_event_id,
+    deterministic_retry_failure_event_id,
     empty_state,
     paths_overlap,
 )
@@ -253,6 +255,134 @@ class SchedulerTests(unittest.TestCase):
                 "merge_sha": merge_sha or "a" * 40,
             },
         }
+
+    def test_merged_event_contract_is_unchanged(self):
+        self.configure([self.item("AID-2026-501", ["src/core"])])
+        event = self.make_merge_event("AID-2026-501")
+
+        result = self.scheduler.apply_event(event)
+        state = self.scheduler.load_state()
+        config = self.scheduler.load_config()
+
+        self.assertEqual(result["status"], "APPLIED")
+        self.assertEqual(result["event_id"], event["event_id"])
+        self.assertEqual(result["work_item_id"], "AID-2026-501")
+        self.assertEqual(result["merge_sha"], "a" * 40)
+        self.assertEqual(result["revision"], 1)
+        self.assertIn(event["event_id"], state["events"]["consumed"])
+        self.assertEqual(state["events"]["failures"], [])
+        self.assertEqual(config["items"][0]["status"], "MERGED")
+
+    def test_retry_failure_event_is_persisted(self):
+        item_id = "AID-2026-001"
+        self.configure([self.item(item_id, ["src/core"])])
+
+        result = self.scheduler.record_retry_failure(
+            item_id, "ci:test", 1,
+            "2026-11-30T10:00:00+00:00",
+        )
+        state = self.scheduler.load_state()
+
+        self.assertEqual(result["status"], "RECORDED")
+        self.assertEqual(result["revision"], 1)
+        self.assertEqual(len(state["events"]["failures"]), 1)
+        self.assertEqual(
+            state["events"]["failures"][0]["event_id"],
+            "evt-802b5873acdff2aeb5998f267cd35a46e8b5d7949953fc5c8a2af0d302b3de98",
+        )
+        self.assertEqual(
+            state["events"]["failures"][0]["payload"],
+            {"failure_signature": "ci:test", "round": 1},
+        )
+
+    def test_retry_failure_idempotency_key_vector(self):
+        self.assertEqual(
+            deterministic_retry_failure_event_id(
+                "AID-2026-001", "ci:test", 1
+            ),
+            "evt-802b5873acdff2aeb5998f267cd35a46e8b5d7949953fc5c8a2af0d302b3de98",
+        )
+
+    def test_retry_failure_replay_does_not_duplicate_or_increment_revision(self):
+        item_id = "AID-2026-002"
+        self.configure([self.item(item_id, ["src/core"])])
+
+        first = self.scheduler.record_retry_failure(item_id, "ci:test", 1)
+        second = self.scheduler.record_retry_failure(
+            item_id, "ci:test", 1,
+            "2026-11-30T11:00:00+00:00",
+        )
+        state = self.scheduler.load_state()
+
+        self.assertEqual(first["status"], "RECORDED")
+        self.assertEqual(second["status"], "REPLAYED")
+        self.assertEqual(first["event_id"], second["event_id"])
+        self.assertEqual(first["revision"], second["revision"])
+        self.assertEqual(len(state["events"]["failures"]), 1)
+
+    def test_retry_failure_different_rounds_have_distinct_ids(self):
+        item_id = "AID-2026-003"
+        self.configure([self.item(item_id, ["src/core"])])
+
+        first = self.scheduler.record_retry_failure(item_id, "ci:test", 1)
+        second = self.scheduler.record_retry_failure(item_id, "ci:test", 2)
+
+        self.assertNotEqual(first["event_id"], second["event_id"])
+        self.assertEqual(
+            len(self.scheduler.load_state()["events"]["failures"]), 2
+        )
+
+    def test_retry_failure_cas_conflict_does_not_write(self):
+        item_id = "AID-2026-004"
+        self.configure([self.item(item_id, ["src/core"])])
+        state_path = self.root / "scheduler" / "state.json"
+        self.assertIsNone(self.scheduler.load_state()["events"]["pending"])
+
+        with patch.object(self.scheduler, "_disk_revision", return_value=99):
+            with self.assertRaises(SchedulerError) as caught:
+                self.scheduler.record_retry_failure(item_id, "ci:test", 1)
+
+        self.assertEqual(caught.exception.code, EXIT_CONFLICT)
+        state = self.scheduler.load_state()
+        self.assertEqual(state["events"]["failures"], [])
+        self.assertFalse(state_path.exists())
+
+    def test_existing_v2_without_failures_is_read_only_compatible(self):
+        state_path = self.root / "scheduler" / "state.json"
+        legacy_v2 = empty_state()
+        del legacy_v2["events"]["failures"]
+        state_path.write_text(
+            json.dumps(legacy_v2, sort_keys=True), encoding="utf-8"
+        )
+        before = state_path.read_bytes()
+
+        loaded = self.scheduler.load_state()
+
+        self.assertNotIn("failures", loaded["events"])
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_apply_event_rejects_retry_failure_without_consuming_it(self):
+        item_id = "AID-2026-005"
+        self.configure([self.item(item_id, ["src/core"])])
+        event = {
+            "schema_version": 1,
+            "event_id": deterministic_retry_failure_event_id(
+                item_id, "ci:test", 1
+            ),
+            "event_type": "RETRY_FAILURE",
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+            "work_item_id": item_id,
+            "payload": {"failure_signature": "ci:test", "round": 1},
+        }
+
+        with self.assertRaises(SchedulerError) as caught:
+            self.scheduler.apply_event(event)
+
+        self.assertEqual(caught.exception.code, EXIT_BLOCKED)
+        state = self.scheduler.load_state()
+        self.assertEqual(state["events"]["consumed"], {})
+        self.assertEqual(state["events"]["failures"], [])
+        self.assertEqual(self.scheduler.load_config()["items"][0]["status"], "READY")
 
     def test_duplicate_event_is_idempotent(self):
         self.configure([
@@ -497,6 +627,7 @@ class SchedulerTests(unittest.TestCase):
             migrated["events"]["dead_letters"],
             [],
         )
+        self.assertEqual(migrated["events"]["failures"], [])
         self.assertIsNone(migrated["events"]["pending"])
         self.assertIn(
             "legacy-event",
@@ -511,6 +642,7 @@ class SchedulerTests(unittest.TestCase):
             state_path.read_text(encoding="utf-8")
         )
         self.assertEqual(persisted["schema_version"], 2)
+        self.assertEqual(persisted["events"]["failures"], [])
 
         migrated_again = self.scheduler.load_state()
         self.assertEqual(migrated_again, migrated)

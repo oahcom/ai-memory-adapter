@@ -22,7 +22,7 @@ from pathlib import Path
 AID_RE = re.compile(r"^AID-[0-9]{4}-[0-9]{3}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
 EVENT_ID_RE = re.compile(r"^evt-[0-9a-f]{64}$")
-EVENT_TYPES = {"WORK_ITEM_MERGED"}
+EVENT_TYPES = {"WORK_ITEM_MERGED", "RETRY_FAILURE"}
 
 TTL_SECONDS = 1800
 RENEW_INTERVAL_SECONDS = 600
@@ -266,6 +266,7 @@ def empty_state() -> dict:
             "schema_version": 1,
             "consumed": {},
             "dead_letters": [],
+            "failures": [],
             "pending": None,
         },
         "reports": {},
@@ -274,6 +275,17 @@ def empty_state() -> dict:
 
 def deterministic_event_id(work_item_id: str, event_type: str) -> str:
     canonical = f"{work_item_id}:{event_type}".encode("utf-8")
+    return "evt-" + hashlib.sha256(canonical).hexdigest()
+
+
+def deterministic_retry_failure_event_id(
+    work_item_id: str,
+    failure_signature: str,
+    round_number: int,
+) -> str:
+    canonical = (
+        f"{work_item_id}:RETRY_FAILURE:{round_number}:{failure_signature}"
+    ).encode("utf-8")
     return "evt-" + hashlib.sha256(canonical).hexdigest()
 
 
@@ -303,7 +315,22 @@ def validate_event(event: object) -> dict:
     if not isinstance(item_id, str) or not AID_RE.fullmatch(item_id):
         raise SchedulerError("invalid event work_item_id")
 
-    expected_id = deterministic_event_id(item_id, event_type)
+    if event_type == "WORK_ITEM_MERGED":
+        expected_id = deterministic_event_id(item_id, event_type)
+    else:
+        payload_for_id = event["payload"]
+        if not isinstance(payload_for_id, dict):
+            raise SchedulerError("invalid RETRY_FAILURE payload")
+        signature_for_id = payload_for_id.get("failure_signature")
+        round_for_id = payload_for_id.get("round")
+        if (
+            not isinstance(signature_for_id, str)
+            or type(round_for_id) is not int
+        ):
+            raise SchedulerError("invalid RETRY_FAILURE payload")
+        expected_id = deterministic_retry_failure_event_id(
+            item_id, signature_for_id, round_for_id
+        )
     if event["event_id"] != expected_id:
         raise SchedulerError("non-canonical event_id")
 
@@ -320,12 +347,28 @@ def validate_event(event: object) -> dict:
         raise SchedulerError("invalid occurred_at") from exc
 
     payload = event["payload"]
-    if not isinstance(payload, dict) or set(payload) != {"merge_sha"}:
-        raise SchedulerError("invalid WORK_ITEM_MERGED payload")
+    if not isinstance(payload, dict):
+        raise SchedulerError(f"invalid {event_type} payload")
 
-    merge_sha = payload["merge_sha"]
-    if not isinstance(merge_sha, str) or not SHA_RE.fullmatch(merge_sha):
-        raise SchedulerError("invalid merge_sha")
+    if event_type == "WORK_ITEM_MERGED":
+        if set(payload) != {"merge_sha"}:
+            raise SchedulerError("invalid WORK_ITEM_MERGED payload")
+        merge_sha = payload["merge_sha"]
+        if not isinstance(merge_sha, str) or not SHA_RE.fullmatch(merge_sha):
+            raise SchedulerError("invalid merge_sha")
+    else:
+        if set(payload) != {"failure_signature", "round"}:
+            raise SchedulerError("invalid RETRY_FAILURE payload")
+        signature = payload["failure_signature"]
+        round_number = payload["round"]
+        if (
+            not isinstance(signature, str)
+            or not signature.strip()
+            or len(signature) > 512
+        ):
+            raise SchedulerError("invalid failure_signature")
+        if type(round_number) is not int or round_number < 1:
+            raise SchedulerError("invalid retry round")
 
     return event
 
@@ -432,6 +475,7 @@ class Scheduler:
                 "schema_version": 1,
                 "consumed": consumed,
                 "dead_letters": [],
+                "failures": [],
                 "pending": None,
             },
             "reports": data["reports"],
@@ -677,6 +721,93 @@ class Scheduler:
             })
             self.save_state(state, expected_revision=state["revision"])
 
+    def record_retry_failure(
+        self,
+        item_id: str,
+        failure_signature: str,
+        round_number: int,
+        occurred_at: str | None = None,
+    ) -> dict:
+        stamp = occurred_at or datetime.now().astimezone().isoformat()
+        event = {
+            "schema_version": 1,
+            "event_id": deterministic_retry_failure_event_id(
+                item_id, failure_signature, round_number
+            ),
+            "event_type": "RETRY_FAILURE",
+            "occurred_at": stamp,
+            "work_item_id": item_id,
+            "payload": {
+                "failure_signature": failure_signature,
+                "round": round_number,
+            },
+        }
+        validate_event(event)
+
+        with self.mutex():
+            self._recover_pending()
+            config = self.load_config()
+            by_id = {item["id"]: item for item in config["items"]}
+            item = by_id.get(item_id)
+            if item is None:
+                raise SchedulerError(f"unknown WorkItem: {item_id}")
+            if item["status"] == "MERGED":
+                raise SchedulerError(
+                    "cannot record retry failure for MERGED WorkItem",
+                    EXIT_BLOCKED,
+                )
+
+            state = self.load_state()
+            failures = state["events"].get("failures")
+            if failures is None:
+                failures = []
+                state["events"]["failures"] = failures
+            if not isinstance(failures, list):
+                raise SchedulerError(
+                    "invalid retry failure history", EXIT_INTEGRITY
+                )
+
+            for previous in failures:
+                if not isinstance(previous, dict):
+                    raise SchedulerError(
+                        "invalid retry failure history record", EXIT_INTEGRITY
+                    )
+                if previous.get("event_id") != event["event_id"]:
+                    continue
+                identity = (
+                    previous.get("event_type"),
+                    previous.get("work_item_id"),
+                    previous.get("payload"),
+                )
+                expected_identity = (
+                    event["event_type"],
+                    event["work_item_id"],
+                    event["payload"],
+                )
+                if identity != expected_identity:
+                    raise SchedulerError(
+                        "retry failure replay payload mismatch", EXIT_BLOCKED
+                    )
+                return {
+                    "status": "REPLAYED",
+                    "event_id": event["event_id"],
+                    "work_item_id": item_id,
+                    "failure_signature": failure_signature,
+                    "round": round_number,
+                    "revision": state["revision"],
+                }
+
+            failures.append(event)
+            self.save_state(state, expected_revision=state["revision"])
+            return {
+                "status": "RECORDED",
+                "event_id": event["event_id"],
+                "work_item_id": item_id,
+                "failure_signature": failure_signature,
+                "round": round_number,
+                "revision": state["revision"],
+            }
+
     def apply_event(
         self,
         raw_event: object,
@@ -690,6 +821,12 @@ class Scheduler:
             except SchedulerError:
                 pass
             raise
+
+        if event["event_type"] != "WORK_ITEM_MERGED":
+            raise SchedulerError(
+                "RETRY_FAILURE events must use record_retry_failure",
+                EXIT_BLOCKED,
+            )
 
         with self.mutex():
             self._recover_pending()
@@ -919,6 +1056,12 @@ def main() -> int:
     show = event_sub.add_parser("show")
     show.add_argument("event_id")
 
+    record_failure = event_sub.add_parser("record-failure")
+    record_failure.add_argument("--item", required=True)
+    record_failure.add_argument("--signature", required=True)
+    record_failure.add_argument("--round", required=True, type=int)
+    record_failure.add_argument("--occurred-at", default=None)
+
     args = parser.parse_args()
     scheduler = Scheduler(args.root)
 
@@ -963,6 +1106,16 @@ def main() -> int:
         if args.command == "event" and args.event_command == "show":
             result = scheduler.show_event(args.event_id)
             print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "event" and args.event_command == "record-failure":
+            result = scheduler.record_retry_failure(
+                args.item,
+                args.signature,
+                args.round,
+                args.occurred_at,
+            )
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             return 0
 
     except SchedulerError as exc:
