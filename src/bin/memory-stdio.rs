@@ -916,7 +916,7 @@ async fn retrieve_v2(
 
             let records = if let Some(memory_id) = memory_id {
                 let record = storage
-                    .get_engineering_memory(&work_item_id, memory_id)
+                    .get_engineering_memory(work_item_id, memory_id)
                     .await
                     .map_err(map_typed_error)?;
 
@@ -937,7 +937,7 @@ async fn retrieve_v2(
                     offset,
                 };
                 storage
-                    .list_engineering_memories(&work_item_id, filter)
+                    .list_engineering_memories(work_item_id, filter)
                     .await
                     .map_err(map_typed_error)?
             };

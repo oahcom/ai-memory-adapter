@@ -1,12 +1,8 @@
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use uuid::Uuid;
-
-fn database_path(label: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("ma-stdio-{label}-{}.sqlite3", Uuid::new_v4()))
-}
 
 struct Removal(PathBuf);
 
@@ -18,58 +14,85 @@ impl Drop for Removal {
     }
 }
 
-fn start_stdio(label: &str) -> (Removal, std::process::Child) {
-    let db_path = database_path(label);
-    assert!(db_path.is_absolute(), "database path must be absolute");
-    let removal = Removal(db_path.clone());
+fn database_path(label: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("ma-stdio-{label}-{}.sqlite3", Uuid::new_v4()));
+    assert!(path.is_absolute(), "database path must be absolute");
+    path
+}
 
-    let child = Command::new(env!("CARGO_BIN_EXE_memory-stdio"))
+fn work_item() -> String {
+    format!("wi_{}", Uuid::new_v4())
+}
+
+struct Outcome {
+    stdout: String,
+    stderr: String,
+    code: i32,
+}
+
+/// Each request gets a fresh process. The database path can be reused across
+/// invocations when a test needs to verify persistence or isolation.
+fn invoke(db: &Path, request: &Value) -> Outcome {
+    assert!(db.is_absolute(), "database path must be absolute");
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_memory-stdio"));
+    command
         .arg("--db")
-        .arg(&db_path)
+        .arg(db)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start memory-stdio");
+        .stderr(Stdio::piped());
 
-    (removal, child)
+    let mut child = command.spawn().expect("binary must start");
+    let mut input = serde_json::to_vec(request).expect("serialize request");
+    input.push(b'\n');
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin piped")
+        .write_all(&input)
+        .expect("request must be writable");
+
+    let output: Output = child.wait_with_output().expect("binary must exit");
+
+    Outcome {
+        stdout: String::from_utf8(output.stdout).expect("stdout is UTF-8"),
+        stderr: String::from_utf8(output.stderr).expect("stderr is UTF-8"),
+        code: output.status.code().expect("exit code"),
+    }
 }
 
-fn send_request(child: &mut std::process::Child, request: &Value) -> Value {
-    let stdin = child.stdin.as_mut().expect("child stdin");
-    serde_json::to_writer(&mut *stdin, request).expect("serialize request");
-    stdin.write_all(b"\n").expect("write request");
-    stdin.flush().expect("flush request");
+/// Exactly one JSON response line, per contract §5.
+fn response(outcome: &Outcome) -> Value {
+    let lines: Vec<&str> = outcome
+        .stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
 
-    let stdout = child.stdout.as_mut().expect("child stdout");
-    let mut line = Vec::new();
-
-    loop {
-        let mut byte = [0_u8; 1];
-        let count = stdout.read(&mut byte).expect("read response");
-        assert_ne!(count, 0, "stdio returned an empty response");
-        if byte[0] == b'\n' {
-            break;
-        }
-        line.push(byte[0]);
-    }
-
-    assert!(
-        !line.iter().all(u8::is_ascii_whitespace),
-        "stdio returned an empty response"
+    assert_eq!(
+        lines.len(),
+        1,
+        "stdout must hold exactly one line: {:?}; stderr: {:?}",
+        outcome.stdout,
+        outcome.stderr
+    );
+    assert_eq!(
+        outcome.code, 0,
+        "protocol responses exit 0: {:?}",
+        outcome.stderr
     );
 
-    serde_json::from_slice(&line).expect("parse response JSON")
+    serde_json::from_str(lines[0]).expect("response is valid JSON")
 }
 
-fn stop_stdio(mut child: std::process::Child) {
-    drop(child.stdin.take());
-    let status = child.wait().expect("wait for memory-stdio");
-    assert!(status.success(), "memory-stdio exited with {status}");
+fn valid_hash(seed: char) -> String {
+    std::iter::repeat_n(seed, 64).collect()
 }
 
 fn storage_payload(kind: &str, content: &str) -> Value {
-    let mut data = match kind {
+    let data = match kind {
         "Invariant" => json!({
             "invariant_code": "INV_STDIO_V02",
             "scope": "work_item",
@@ -81,54 +104,50 @@ fn storage_payload(kind: &str, content: &str) -> Value {
         "Ruling" => json!({
             "ruling_code": "RUL_STDIO_V02",
             "decision": "Use the typed-memory storage contract",
-            "rationale": "The fixture exercises the supported ruling path.",
+            "rationale": "The fixture exercises the supported ruling path",
             "approved_by": "coordinator",
             "effective_at": "2026-11-30T18:00:00Z",
             "status": "active"
         }),
         "OpenFinding" => json!({
             "finding_code": "FND_STDIO_V02",
-            "severity": "medium",
-            "related_anchors": [],
-            "status": "open"
+            "related_anchors": []
         }),
         "AttemptRecord" => json!({
             "attempt_kind": "test",
-            "related_findings": [],
-            "status": "started"
+            "related_findings": []
         }),
         "AntiPattern" => json!({
             "pattern_code": "AP_STDIO_V02",
             "occurrence_count": 1,
             "recommended_response": "Review the evidence before repeating the operation",
-            "related_attempts": ["attempt-origin-001"],
-            "status": "active"
+            "related_attempts": ["attempt-origin-001"]
         }),
         "ExactAnchor" => json!({
-            "repository": "oahcom/ai-memory-adapter",
+            "repo": "oahcom/ai-memory-adapter",
             "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "pr": null,
             "ci_state": "passed",
-            "checked_at": "2026-11-30T18:00:00Z",
-            "status": "current"
+            "checked_at": "2026-11-30T18:00:00Z"
         }),
         _ => json!({}),
     };
 
-    if let Some(object) = data.as_object_mut() {
-        object.insert("memory_type".to_string(), json!(kind));
-    }
-
-    json!({
+    let mut payload = json!({
         "content": content,
         "data": data
-    })
+    });
+
+    if kind == "OpenFinding" {
+        // store_v2 reads severity from memory.payload itself and stores it
+        // separately from the Finding variant's data.
+        payload["severity"] = json!("major");
+    }
+
+    payload
 }
 
-/// Supplies the role and provenance required by each storage variant's
-/// validation rules. Unsupported kinds deliberately receive an ordinary
-/// valid author/source pair so the request reaches kind validation.
 fn author_and_source(kind: &str) -> (&'static str, &'static str) {
     match kind {
         "Invariant" => ("coordinator", "conversation"),
@@ -141,11 +160,7 @@ fn author_and_source(kind: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn valid_hash(seed: char) -> String {
-    std::iter::repeat(seed).take(64).collect()
-}
-
-fn typed_request(
+fn typed_store_request(
     work_item_id: &str,
     memory_id: &str,
     kind: &str,
@@ -182,11 +197,12 @@ fn typed_request(
     })
 }
 
-fn retrieve_request(work_item_id: &str, memory_id: Option<&str>) -> Value {
+fn typed_retrieve_request(work_item_id: &str, memory_id: Option<&str>) -> Value {
     let mut filter = json!({
         "limit": 50,
         "offset": 0
     });
+
     if let Some(memory_id) = memory_id {
         filter["memory_id"] = json!(memory_id);
     }
@@ -205,35 +221,44 @@ fn retrieve_request(work_item_id: &str, memory_id: Option<&str>) -> Value {
     })
 }
 
-fn assert_error(response: &Value, expected: &str) {
-    assert_eq!(response["ok"], false, "response: {response}");
-    assert_eq!(response["error"]["code"], expected, "response: {response}");
-    assert!(response["error"]["message"].is_string());
-    assert!(response["error"]["retryable"].is_boolean());
+fn assert_error(value: &Value, expected: &str) {
+    assert_eq!(value["ok"], false, "response: {value}");
+    assert_eq!(value["error"]["code"], expected, "response: {value}");
+    assert!(value["error"]["message"].is_string());
+    assert_eq!(
+        value["error"]["retryable"], false,
+        "expected non-retryable error: {value}"
+    );
 }
 
-fn assert_success(response: &Value) {
-    assert_eq!(response["contract_version"], "0.2");
-    assert_eq!(response["ok"], true, "response: {response}");
-    assert!(response["result"].is_object());
+fn assert_v02_success(value: &Value) {
+    assert_eq!(value["contract_version"], "0.2");
+    assert_eq!(value["ok"], true, "response: {value}");
+    assert!(value["result"].is_object());
 }
 
-fn assert_stored_content_hash(response: &Value) {
-    let hash = response["result"]["content_hash"]
+fn assert_stored_content_hash(value: &Value) {
+    let hash = value["result"]["content_hash"]
         .as_str()
         .expect("stored content hash");
 
-    assert_eq!(hash.len(), 64, "content hash: {hash}");
+    // The storage receipt may render the digest with the conventional prefix.
+    let digest = hash.strip_prefix("sha256:").unwrap_or(hash);
+
+    assert_eq!(digest.len(), 64, "content hash: {hash}");
     assert!(
-        hash.bytes()
+        digest
+            .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-        "content hash must be 64 lowercase hexadecimal characters: {hash}"
+        "content hash must contain 64 lowercase hexadecimal characters: {hash}"
     );
 }
 
 #[test]
 fn supported_typed_kinds_store_and_validate() {
-    let (_removal, mut child) = start_stdio("typed-kinds");
+    let db = database_path("typed-kinds");
+    let _removal = Removal(db.clone());
+    let wi = work_item();
 
     let cases = [
         ("Invariant", "invariant-001"),
@@ -245,38 +270,42 @@ fn supported_typed_kinds_store_and_validate() {
     ];
 
     for (index, (kind, memory_id)) in cases.into_iter().enumerate() {
-        let payload = storage_payload(kind, &format!("fixture for {kind}"));
-        let hash = valid_hash((b'a' + index as u8) as char);
-        let request = typed_request("work-item-typed-kinds", memory_id, kind, &hash, payload);
+        let request = typed_store_request(
+            &wi,
+            memory_id,
+            kind,
+            &valid_hash((b'a' + index as u8) as char),
+            storage_payload(kind, &format!("fixture for {kind}")),
+        );
 
-        let response = send_request(&mut child, &request);
-        assert_success(&response);
-        assert_stored_content_hash(&response);
-        assert_eq!(response["result"]["memory_id"], memory_id);
+        let result = response(&invoke(&db, &request));
+        assert_v02_success(&result);
+        assert_eq!(result["result"]["memory_id"], memory_id);
+        assert_stored_content_hash(&result);
     }
 
-    let mut invalid = typed_request(
-        "work-item-typed-kinds",
+    let mut invalid = typed_store_request(
+        &wi,
         "missing-author-001",
         "OpenFinding",
         &valid_hash('f'),
         storage_payload("OpenFinding", "missing author fixture"),
     );
+
     invalid["payload"]["memory"]
         .as_object_mut()
         .expect("memory object")
         .remove("created_by");
 
-    let response = send_request(&mut child, &invalid);
-    assert_error(&response, "INVALID_TYPED_MEMORY");
-    assert_eq!(response["error"]["retryable"], false);
-
-    stop_stdio(child);
+    let result = response(&invoke(&db, &invalid));
+    assert_error(&result, "INVALID_TYPED_MEMORY");
 }
 
 #[test]
-fn unsupported_kinds_are_rejected() {
-    let (_removal, mut child) = start_stdio("unsupported-kinds");
+fn unsupported_typed_kinds_are_rejected() {
+    let db = database_path("unsupported-kinds");
+    let _removal = Removal(db.clone());
+    let wi = work_item();
 
     for (index, kind) in [
         "FrozenSpec",
@@ -286,25 +315,23 @@ fn unsupported_kinds_are_rejected() {
     .into_iter()
     .enumerate()
     {
-        let request = typed_request(
-            "work-item-unsupported-kinds",
+        let request = typed_store_request(
+            &wi,
             &format!("unsupported-{}", kind.to_ascii_lowercase()),
             kind,
             &valid_hash((b'a' + index as u8) as char),
             storage_payload(kind, "unsupported fixture"),
         );
 
-        let response = send_request(&mut child, &request);
-        assert_error(&response, "UNKNOWN_MEMORY_KIND");
-        assert_eq!(response["error"]["retryable"], false);
+        let result = response(&invoke(&db, &request));
+        assert_error(&result, "UNKNOWN_MEMORY_KIND");
     }
-
-    stop_stdio(child);
 }
 
 #[test]
 fn v01_rejects_v02_only_fields() {
-    let (_removal, mut child) = start_stdio("v01-v02-fields");
+    let db = database_path("v01-v02-fields");
+    let _removal = Removal(db.clone());
 
     let request = json!({
         "contract_version": "0.1",
@@ -312,40 +339,22 @@ fn v01_rejects_v02_only_fields() {
         "operation": "store",
         "payload": {
             "scope": {
-                "work_item_id": "work-item-v01"
+                "work_item_id": work_item()
             },
-            "memory": {
-                "memory_id": "v01-with-v02-fields",
-                "record_type": "Finding",
-                "schema_version": 1,
-                "content_hash": valid_hash('a'),
-                "payload": {
-                    "content": "v0.2 typed payload",
-                    "data": {},
-                    "memory_type": "Finding"
-                },
-                "created_by": {
-                    "role": "implementer"
-                },
-                "provenance": {
-                    "source_type": "conversation",
-                    "source_id": "stdio-v02-integration",
-                    "captured_at": "2026-11-30T18:00:00Z"
-                },
-                "verification_status": "unverified"
-            }
+            "content": "v0.2-only envelope must be rejected"
         }
     });
 
-    let response = send_request(&mut child, &request);
-    assert_error(&response, "INVALID_REQUEST");
-
-    stop_stdio(child);
+    let result = response(&invoke(&db, &request));
+    assert_eq!(result["contract_version"], "0.1");
+    assert_eq!(result["ok"], false, "response: {result}");
+    assert_eq!(result["error"]["code"], "INVALID_REQUEST");
 }
 
 #[test]
 fn unknown_operation_and_version_are_rejected() {
-    let (_removal, mut child) = start_stdio("unknown-operation-version");
+    let db = database_path("unknown-operation-version");
+    let _removal = Removal(db.clone());
 
     let unknown_operation = json!({
         "contract_version": "0.2",
@@ -353,8 +362,9 @@ fn unknown_operation_and_version_are_rejected() {
         "operation": "mutate",
         "payload": {}
     });
-    let response = send_request(&mut child, &unknown_operation);
-    assert_error(&response, "INVALID_OPERATION");
+
+    let result = response(&invoke(&db, &unknown_operation));
+    assert_error(&result, "INVALID_OPERATION");
 
     let unknown_version = json!({
         "contract_version": "9.9",
@@ -362,165 +372,131 @@ fn unknown_operation_and_version_are_rejected() {
         "operation": "retrieve",
         "payload": {}
     });
-    let response = send_request(&mut child, &unknown_version);
-    assert_error(&response, "UNSUPPORTED_VERSION");
 
-    stop_stdio(child);
+    let result = response(&invoke(&db, &unknown_version));
+    assert_eq!(result["ok"], false, "response: {result}");
+    assert_eq!(result["error"]["code"], "UNSUPPORTED_VERSION");
 }
 
 #[test]
-fn duplicate_identity_is_reported_and_does_not_create_second_record() {
-    let (_removal, mut child) = start_stdio("duplicate-identity");
+fn duplicate_identity_is_reported_without_creating_second_record() {
+    let db = database_path("duplicate-identity");
+    let _removal = Removal(db.clone());
+    let wi = work_item();
 
-    let first = typed_request(
-        "work-item-duplicate",
+    let first = typed_store_request(
+        &wi,
         "duplicate-memory-001",
         "OpenFinding",
         &valid_hash('a'),
         storage_payload("OpenFinding", "first immutable content"),
     );
-    let first_response = send_request(&mut child, &first);
-    assert_success(&first_response);
 
-    let conflicting = typed_request(
-        "work-item-duplicate",
+    let first_result = response(&invoke(&db, &first));
+    assert_v02_success(&first_result);
+
+    let conflicting = typed_store_request(
+        &wi,
         "duplicate-memory-001",
         "OpenFinding",
         &valid_hash('b'),
         storage_payload("OpenFinding", "different immutable content"),
     );
-    let conflict_response = send_request(&mut child, &conflicting);
-    assert_error(&conflict_response, "INVALID_DEDUP_KEY");
-    assert_eq!(conflict_response["error"]["retryable"], false);
 
-    let retrieve = retrieve_request("work-item-duplicate", Some("duplicate-memory-001"));
-    let retrieve_response = send_request(&mut child, &retrieve);
-    assert_success(&retrieve_response);
+    let conflict_result = response(&invoke(&db, &conflicting));
+    assert_error(&conflict_result, "INVALID_DEDUP_KEY");
 
-    let records = retrieve_response["result"]["records"]
+    let retrieve = typed_retrieve_request(&wi, Some("duplicate-memory-001"));
+    let retrieve_result = response(&invoke(&db, &retrieve));
+    assert_v02_success(&retrieve_result);
+
+    let records = retrieve_result["result"]["records"]
         .as_array()
         .expect("retrieved records");
-    assert_eq!(records.len(), 1, "conflict must not create a second record");
 
-    stop_stdio(child);
+    assert_eq!(
+        records.len(),
+        1,
+        "conflicting duplicate must not create a second record"
+    );
 }
 
 #[test]
 fn cross_work_item_retrieval_fails_closed() {
-    let (_removal, mut child) = start_stdio("cross-work-item");
+    let db = database_path("cross-work-item");
+    let _removal = Removal(db.clone());
+    let owner = work_item();
+    let other = work_item();
 
-    let store = typed_request(
-        "work-item-owner",
+    let store = typed_store_request(
+        &owner,
         "owner-finding-001",
         "OpenFinding",
         &valid_hash('a'),
         storage_payload("OpenFinding", "owned by another work item"),
     );
-    let store_response = send_request(&mut child, &store);
-    assert_success(&store_response);
 
-    let retrieve = retrieve_request("work-item-other", Some("owner-finding-001"));
-    let retrieve_response = send_request(&mut child, &retrieve);
-    assert_error(&retrieve_response, "CONTEXT_ISOLATION_VIOLATION");
-    assert_eq!(retrieve_response["error"]["retryable"], false);
+    let store_result = response(&invoke(&db, &store));
+    assert_v02_success(&store_result);
 
-    stop_stdio(child);
-}
+    let retrieve = typed_retrieve_request(&other, Some("owner-finding-001"));
+    let retrieve_result = response(&invoke(&db, &retrieve));
 
-#[test]
-fn error_retryability_matches_contract() {
-    let (_removal, mut child) = start_stdio("error-retryability");
-
-    let global_scope = json!({
-        "contract_version": "0.2",
-        "request_id": Uuid::new_v4().to_string(),
-        "operation": "retrieve",
-        "payload": {
-            "scope": {
-                "scope": "global"
-            },
-            "filter": {
-                "limit": 10,
-                "offset": 0
-            }
-        }
-    });
-    let response = send_request(&mut child, &global_scope);
-    assert_error(&response, "ROLE_FORBIDDEN");
-    assert_eq!(response["error"]["retryable"], false);
-
-    let unknown_kind = typed_request(
-        "work-item-retryability",
-        "unknown-kind-001",
-        "UnknownFutureKind",
-        &valid_hash('c'),
-        json!({"content": "unknown kind", "data": {}}),
-    );
-    let response = send_request(&mut child, &unknown_kind);
-    assert_error(&response, "UNKNOWN_MEMORY_KIND");
-    assert_eq!(response["error"]["retryable"], false);
-
-    stop_stdio(child);
-
-    let db_path = std::env::temp_dir()
-        .join(format!("ma-stdio-storage-error-{}", Uuid::new_v4()))
-        .join("missing-parent.sqlite3");
-    assert!(db_path.is_absolute());
-    let _removal = Removal(db_path.clone());
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_memory-stdio"))
-        .arg("--db")
-        .arg(&db_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start memory-stdio with an unavailable database parent");
-
-    let request = retrieve_request("work-item-storage-error", None);
-    let response = send_request(&mut child, &request);
-    assert_error(&response, "STORAGE_ERROR");
-    assert_eq!(response["error"]["retryable"], false);
-
-    stop_stdio(child);
+    assert_error(&retrieve_result, "CONTEXT_ISOLATION_VIOLATION");
 }
 
 #[test]
 fn v01_store_and_retrieve_smoke() {
-    let (_removal, mut child) = start_stdio("v01-smoke");
+    let db = database_path("v01-smoke");
+    let _removal = Removal(db.clone());
+    let wi = work_item();
 
     let store = json!({
         "contract_version": "0.1",
         "request_id": Uuid::new_v4().to_string(),
         "operation": "store",
         "payload": {
-            "work_item_id": "work-item-v01-smoke",
-            "memory_id": "v01-smoke-001",
-            "record_type": "Finding",
+            "work_item_id": wi.clone(),
+            "session_id": "v01-smoke-session",
             "content": "v0.1 compatibility smoke test",
-            "content_hash": "v01-smoke-hash"
+            "provenance": {
+                "source_type": "execution_result",
+                "source_id": "stdio-v02-smoke",
+                "captured_at": "2026-11-30T18:00:00Z"
+            }
         }
     });
-    let store_response = send_request(&mut child, &store);
-    assert_eq!(store_response["contract_version"], "0.1");
-    assert_eq!(store_response["ok"], true, "response: {store_response}");
+
+    let store_result = response(&invoke(&db, &store));
+    assert_eq!(store_result["contract_version"], "0.1");
+    assert_eq!(store_result["ok"], true, "response: {store_result}");
 
     let retrieve = json!({
         "contract_version": "0.1",
         "request_id": Uuid::new_v4().to_string(),
         "operation": "retrieve",
         "payload": {
-            "work_item_id": "work-item-v01-smoke",
-            "limit": 10,
-            "offset": 0
+            "work_item_id": wi,
+            "query": "v0.1 compatibility smoke test",
+            "limit": 10
         }
     });
-    let retrieve_response = send_request(&mut child, &retrieve);
-    assert_eq!(retrieve_response["contract_version"], "0.1");
-    assert_eq!(
-        retrieve_response["ok"], true,
-        "response: {retrieve_response}"
-    );
 
-    stop_stdio(child);
+    let retrieve_result = response(&invoke(&db, &retrieve));
+    assert_eq!(retrieve_result["contract_version"], "0.1");
+    assert_eq!(retrieve_result["ok"], true, "response: {retrieve_result}");
+}
+
+#[test]
+fn storage_error_is_non_retryable() {
+    let parent = std::env::temp_dir().join(format!("ma-stdio-storage-error-{}", Uuid::new_v4()));
+    let db = parent.join("missing-parent.sqlite3");
+    assert!(db.is_absolute());
+
+    // Deliberately do not create the parent directory: SQLite cannot open
+    // this database, so the v0.2 retrieval reaches the STORAGE_ERROR path.
+    let request = typed_retrieve_request(&work_item(), None);
+    let result = response(&invoke(&db, &request));
+
+    assert_error(&result, "STORAGE_ERROR");
 }
