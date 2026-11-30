@@ -1078,10 +1078,10 @@ pub fn run_dry_run_with_read_side<P: SessionOpsReadPort>(
     // transition logic is introduced here.
     let run = run_dry_run(input, authority, remote)?;
 
-    if run.terminal_state != LoopState::MergeGated
-        || run.broker_plan.is_none()
-        || run.failure.is_some()
-    {
+    // A MergeGated result still requires read-side merge receipt validation.
+    // The absence of a broker plan is not evidence of a completed merge and
+    // must not bypass the fail-closed receipt checks below.
+    if run.terminal_state != LoopState::MergeGated || run.failure.is_some() {
         return Ok(run);
     }
 
@@ -1148,3 +1148,4 @@ pub fn run_dry_run_with_read_side<P: SessionOpsReadPort>(
         )),
     }
 }
+
