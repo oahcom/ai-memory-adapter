@@ -461,6 +461,8 @@ class Audit:
             "remote_state": state,
             "remote_merged": merged,
             "head_sha": head["sha"],
+            "mergeable": pr.get("mergeable"),
+            "mergeable_state": pr.get("mergeable_state"),
             "merge_commit_sha": pr.get("merge_commit_sha"),
             "merged_at": pr.get("merged_at"),
         }
@@ -598,6 +600,204 @@ class Audit:
                 )
 
         return all_runs
+
+    def _pr_readiness(
+        self,
+        item: dict,
+        pr_check: dict,
+    ) -> dict:
+        """检查开放 PR 当前 head 的合并准备状态。"""
+        item_id = item["id"]
+
+        def readiness(
+            state: str,
+            status: str,
+            reason: str,
+            evidence: dict | None = None,
+        ) -> dict:
+            details = dict(evidence or {})
+            details["readiness"] = state
+            return self._check(
+                "pr_readiness",
+                status,
+                f"{state}: {reason}",
+                item_id,
+                details,
+            )
+
+        if pr_check.get("status") != STATUS_OK:
+            return readiness(
+                "UNKNOWN_EVIDENCE",
+                STATUS_UNKNOWN,
+                "无法取得可信的 PR 状态",
+            )
+
+        pr_evidence = pr_check.get("evidence")
+        if not isinstance(pr_evidence, dict):
+            return readiness(
+                "UNKNOWN_EVIDENCE",
+                STATUS_UNKNOWN,
+                "PR evidence 缺失或无效",
+            )
+
+        if pr_evidence.get("remote_state") != "open":
+            return readiness(
+                "UNKNOWN_EVIDENCE",
+                STATUS_UNKNOWN,
+                "PR 不处于开放状态",
+            )
+
+        head_sha = pr_evidence.get("head_sha")
+        if not self._valid_sha(head_sha):
+            return readiness(
+                "UNKNOWN_EVIDENCE",
+                STATUS_UNKNOWN,
+                "当前 PR head.sha 缺失或无效",
+            )
+
+        mergeable = pr_evidence.get("mergeable")
+        if not isinstance(mergeable, bool):
+            return readiness(
+                "UNKNOWN_EVIDENCE",
+                STATUS_UNKNOWN,
+                "GitHub mergeable 字段不是明确的布尔值",
+                {"head_sha": head_sha},
+            )
+
+        try:
+            # 必须查询 PR 当前 head.sha，不能使用 merge SHA。
+            runs = self._check_runs(head_sha)
+        except (TransportError, KeyError, TypeError) as exc:
+            return readiness(
+                "UNKNOWN_EVIDENCE",
+                STATUS_UNKNOWN,
+                f"当前 PR head check-runs 证据不可用: {exc}",
+                {"head_sha": head_sha},
+            )
+
+        evidence = {
+            "head_sha": head_sha,
+            "mergeable": mergeable,
+            "check_runs": len(runs),
+        }
+
+        # 每条记录必须确实属于当前 PR head。
+        for run in runs:
+            if (
+                run.get("head_sha") != head_sha
+                or not isinstance(run.get("name"), str)
+                or not run.get("name")
+                or run.get("status") not in (
+                    "queued",
+                    "in_progress",
+                    "completed",
+                )
+            ):
+                return readiness(
+                    "UNKNOWN_EVIDENCE",
+                    STATUS_UNKNOWN,
+                    "check-runs 存在 SHA 不匹配或字段无效的记录",
+                    evidence,
+                )
+
+            if run["status"] == "completed":
+                conclusion = run.get("conclusion")
+                if (
+                    not isinstance(conclusion, str)
+                    or conclusion not in (
+                        "success",
+                        "failure",
+                        "neutral",
+                        "cancelled",
+                        "timed_out",
+                        "action_required",
+                        "stale",
+                        "skipped",
+                    )
+                ):
+                    return readiness(
+                        "UNKNOWN_EVIDENCE",
+                        STATUS_UNKNOWN,
+                        "completed check-run 缺少有效 conclusion",
+                        evidence,
+                    )
+
+        # mergeable=false 且完整分页结果为空，是 STUCK_NO_CI
+        # 的唯一判定条件。
+        if not runs and mergeable is False:
+            return readiness(
+                "STUCK_NO_CI",
+                STATUS_DRIFT,
+                "PR 不可合并且当前 head 没有任何 CI check-runs",
+                evidence,
+            )
+
+        # mergeable=false 但存在检查记录，不能误判为无 CI。
+        if mergeable is False:
+            return readiness(
+                "MERGE_CONFLICT",
+                STATUS_DRIFT,
+                "PR 当前不可合并，且已有 check-runs 证据",
+                evidence,
+            )
+
+        if not runs:
+            return readiness(
+                "UNKNOWN_EVIDENCE",
+                STATUS_UNKNOWN,
+                "当前 head 没有 CI check-runs，无法证明 CI 已通过",
+                evidence,
+            )
+
+        failed = [
+            run for run in runs
+            if (
+                run["status"] == "completed"
+                and run["conclusion"] != "success"
+            )
+        ]
+
+        if failed:
+            evidence["failed"] = len(failed)
+            return readiness(
+                "CI_FAILED",
+                STATUS_DRIFT,
+                "当前 head 存在非 success 的已完成检查",
+                evidence,
+            )
+
+        pending = [
+            run for run in runs
+            if run["status"] != "completed"
+        ]
+
+        if pending:
+            evidence["pending"] = len(pending)
+            return readiness(
+                "CI_PENDING",
+                STATUS_UNKNOWN,
+                "当前 head 仍有未完成的 CI 检查",
+                evidence,
+            )
+
+        if all(
+            run["status"] == "completed"
+            and run["conclusion"] == "success"
+            for run in runs
+        ):
+            return readiness(
+                "OK",
+                STATUS_OK,
+                "当前 head 的全部 check-runs 均成功且 PR 可合并",
+                evidence,
+            )
+
+        return readiness(
+            "UNKNOWN_EVIDENCE",
+            STATUS_UNKNOWN,
+            "无法将当前 head 的 CI 证据归类",
+            evidence,
+        )
 
     def _merge_ci(
         self,
@@ -1210,6 +1410,10 @@ class Audit:
 
             pr_check = self._remote_pr(item)
             checks.append(pr_check)
+
+            checks.append(
+                self._pr_readiness(item, pr_check)
+            )
 
             checks.append(
                 self._merge_ci(item, pr_check)
