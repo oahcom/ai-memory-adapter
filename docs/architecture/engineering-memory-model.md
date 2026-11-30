@@ -607,9 +607,7 @@ CREATE TABLE engineering_memories (
             'anti_pattern',
             'anchor'
         )
-    ),
-
-    UNIQUE(work_item_id, content_hash)
+    )
 );
 ```
 
@@ -647,7 +645,7 @@ ON engineering_memories(
 1. `type_data_json` 保存类型专属字段。
 2. 公共字段必须独立持久化。
 3. `work_item_id` 必须 `NOT NULL`。
-4. `content_hash` 用于持久幂等。
+4. `content_hash` 仅作为内容摘要与一致性核对字段，不承担持久幂等；持久幂等由回执表按 request digest 与 scope 绑定实现。
 5. `supersedes` 保留业务版本关系。
 6. 角色身份必须能够追溯到服务端认证来源。
 7. JSON 内部字段仍须执行 Schema 验证，不能因为存储为 JSON 就取消类型检查。
@@ -662,7 +660,13 @@ CREATE TABLE engineering_memory_receipts (
 
     work_item_id TEXT NOT NULL,
 
-    memory_id TEXT NOT NULL,
+    memory_id TEXT NOT NULL UNIQUE,
+
+    request_id TEXT NOT NULL,
+
+    request_digest TEXT NOT NULL,
+
+    scope_key TEXT NOT NULL,
 
     content_hash TEXT NOT NULL,
 
@@ -670,7 +674,7 @@ CREATE TABLE engineering_memory_receipts (
 
     created_at TEXT NOT NULL,
 
-    UNIQUE(work_item_id, content_hash),
+    UNIQUE(work_item_id, request_id),
 
     FOREIGN KEY(memory_id)
         REFERENCES engineering_memories(memory_id)
@@ -760,7 +764,7 @@ memories
 v0.2 新路径：
 
 ```text
-v0.2 store_engineering_memory
+v0.2 store (typed envelope)
      |
      v
 engineering_memories
@@ -768,18 +772,20 @@ engineering_memories
      v
 engineering_memory_receipts
 
-v0.2 retrieve_engineering_memory
+v0.2 retrieve
      |
      v
 engineering_memories
 
-v0.2 compile_context
+internal MA Rust API: compile_context_for_role(records, role, budget)
      |
      v
 Role Filter
      |
      v
 Deterministic Compiler
+
+编译不是 memory-stdio operation，没有协议层请求/响应信封。
 ```
 
 禁止：
@@ -1098,7 +1104,7 @@ Attempts / AntiPatterns
 以下为算法规范，不是要求复制到生产代码的具体实现。
 
 ```text
-function compile_context(request):
+function compile_context_for_role(records, role, budget):  # internal MA API, not a memory-stdio operation
 
     validate_work_item_id(request.work_item_id)
     validate_role_capability(request.role)
@@ -1688,7 +1694,7 @@ Given:
   Implementer stores a secret implementation narrative.
 
 When:
-  Reviewer requests compile_context.
+  Reviewer requests role-scoped compilation through the internal MA API.
 
 Then:
   The narrative must not appear in:
@@ -1926,11 +1932,10 @@ MA v0.2 只有同时满足以下条件，才可以认为工程工作记忆内核
 
 该文件定义：
 
-- `store_engineering_memory`
-- `retrieve_engineering_memory`
-- `compile_context`
+- `store`（v0.2 typed envelope）
+- `retrieve`
 
-本文件定义这些 operation 背后的工程记忆模型、角色语义、存储映射和编译规则。
+本文件定义这两个 operation 背后的工程记忆模型、角色语义、存储映射和编译规则。上下文编译属于 MA 内部 Rust API，不是 memory-stdio operation。
 
 两份文档必须保持一致。
 
