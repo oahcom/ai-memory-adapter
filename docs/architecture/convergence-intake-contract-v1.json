@@ -1,0 +1,219 @@
+{
+  "contract": "ai-memory-adapter/convergence-intake",
+  "version": 1,
+  "purpose": "Convert a complete, locally captured repository snapshot into deterministic input for convergence::evaluate.",
+  "execution": {
+    "network": false,
+    "clock": false,
+    "randomness": false,
+    "subprocesses": false,
+    "new_dependencies": false,
+    "locale_dependent_ordering": false
+  },
+  "time_window": {
+    "arguments": ["since", "until"],
+    "format": "UTC RFC3339 timestamp ending in Z",
+    "inclusive": true,
+    "clock_source": "caller",
+    "ordering": "timestamp ascending; source array index breaks equal-timestamp ties"
+  },
+  "event_sources": {
+    "authoritative_trigger": {
+      "file": "transitions.json",
+      "record": "transitions[]",
+      "trigger": "Each valid transition whose at timestamp is within the inclusive requested time window produces exactly one gate event.",
+      "required_fields": ["from", "to", "round", "at"],
+      "authority": "The explicit transition journal is authoritative. Current pull-request state is not used to reconstruct historical transitions."
+    },
+    "pull_request": {
+      "file": "pull-request.json",
+      "role": "Repository and pull-request identity, current head/base SHA, and current PR metadata. It enriches evidence and scopes check-run selection; it does not trigger events."
+    },
+    "check_runs": {
+      "file": "check-runs.json",
+      "role": "Select the latest run for each (name, head_sha) pair within the requested time window and current PR head SHA. A selected run with a failure conclusion contributes a CI failure record."
+    },
+    "annotations": {
+      "file": "annotations.json",
+      "role": "Completeness-checked annotation evidence associated with selected check runs. Only failure-level annotations can produce findings."
+    },
+    "review_comments": {
+      "file": "review-comments.json",
+      "role": "Review-comment evidence. A comment produces a finding only when its body contains an explicit supported severity marker."
+    },
+    "reviews": {
+      "file": "reviews.json",
+      "role": "Review-state and commit evidence validation. Reviews do not independently trigger events."
+    },
+    "findings": {
+      "file": "findings.json",
+      "role": "Explicit finding records included in event evidence and frozen finding sets."
+    },
+    "changed_paths": {
+      "file": "changed-paths.json",
+      "role": "Changed-path evidence. For BOUNDED_FIX transitions, every changed path must belong to the frozen finding path set."
+    }
+  },
+  "capture_fact_identity": {
+    "purpose": "Deduplicate immutable source-delivery facts at the capture boundary before producing local snapshots.",
+    "github_delivery_key": "github:{repository_id}:{delivery_id}",
+    "components": ["provider", "repository_id", "delivery_id"],
+    "uniqueness_scope": "One GitHub webhook delivery within one repository.",
+    "rule": "A repeated delivery key represents the same capture fact and must not be ingested as a second distinct delivery. Different delivery IDs remain distinct even when their payloads are equivalent.",
+    "boundary": "This key is capture metadata; it is not a convergence event ID and does not replace transition-journal ordering."
+  },
+  "snapshot_files": {
+    "pull-request.json": {
+      "required": true,
+      "fields": ["repository_id", "number", "state", "draft", "merged", "head_sha", "base_sha"]
+    },
+    "check-runs.json": {
+      "required": true,
+      "shape": {"check_runs": []},
+      "fields": ["id", "name", "status", "conclusion", "started_at", "completed_at", "details_url", "head_sha", "output.annotations_count", "output.summary"]
+    },
+    "annotations.json": {
+      "required": true,
+      "shape": {"annotations": []},
+      "fields": ["check_run_id", "available", "items"],
+      "completeness": "For each relevant check run, available must be true and items length must equal output.annotations_count. A missing or incomplete annotation capture is INCOMPLETE, never an empty annotation set."
+    },
+    "review-comments.json": {
+      "required": true,
+      "shape": {"comments": []},
+      "fields": ["id", "body", "path", "created_at", "commit_id"]
+    },
+    "reviews.json": {
+      "required": true,
+      "shape": {"reviews": []},
+      "fields": ["id", "state", "submitted_at", "commit_id", "body"]
+    },
+    "findings.json": {
+      "required": true,
+      "shape": {"findings": []},
+      "fields": ["severity", "code", "path"]
+    },
+    "changed-paths.json": {
+      "required": true,
+      "shape": {"changed_paths": []}
+    },
+    "transitions.json": {
+      "required": true,
+      "shape": {"transitions": []},
+      "fields": ["from", "to", "round", "at", "head_sha"],
+      "ordering": "The transition array is authoritative for equal timestamps. Entries are never reordered by state names."
+    }
+  },
+  "states": [
+    "INTAKE",
+    "SPEC_FROZEN",
+    "IMPLEMENTING",
+    "CI_VERIFYING",
+    "INDEPENDENT_REVIEW",
+    "BOUNDED_FIX",
+    "MERGE_GATED",
+    "MERGED"
+  ],
+  "event_fields": [
+    "from",
+    "to",
+    "round",
+    "artifact",
+    "findings",
+    "changed_paths",
+    "ci_failures",
+    "error_fingerprints"
+  ],
+  "artifact": {
+    "fields": ["path", "type", "sha256", "producer"],
+    "path_base": "directory containing generated gate input",
+    "sha256": "lowercase SHA-256 of exact evidence artifact bytes"
+  },
+  "finding_identity": "severity|code|path",
+  "finding_severities": ["BLOCKER", "MAJOR", "MINOR"],
+  "annotation_policy": {
+    "failure": "May produce a finding when path and stable code can be established.",
+    "warning": "Does not produce a finding.",
+    "notice": "Does not produce a finding.",
+    "unknown": "Does not produce a finding."
+  },
+  "review_comment_policy": {
+    "severity_markers": ["[BLOCKER]", "[MAJOR]", "[MINOR]", "BLOCKER:", "MAJOR:", "MINOR:"],
+    "code_marker": "CODE:<stable-code>",
+    "unmarked_severity": "Does not produce a finding",
+    "unmarked_code": "Stable SHA-256-derived review code"
+  },
+  "check_run_policy": {
+    "latest_key": ["name", "head_sha"],
+    "latest_order": ["completed_at", "id"],
+    "failure_conclusions": ["failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"],
+    "fingerprint_source": "Latest failed check-run summary and failure annotations only"
+  },
+  "fingerprint": {
+    "prefix": "failure-fingerprint-v1:",
+    "volatile_token_rules": {
+      "ansi": "Remove ANSI CSI and OSC escape sequences.",
+      "timestamps": "Replace complete UTC timestamps ending in Z with <TIMESTAMP>.",
+      "line_and_column": "Replace source-location line and optional column numbers with <LINE> and <COLUMN>.",
+      "durations": "Replace numeric durations with ms, s, m, or h units, including fractional values, with <DURATION>.",
+      "memory_addresses": "Replace 0x-prefixed hexadecimal addresses containing at least six hexadecimal digits with <ADDRESS>.",
+      "uuids": "Replace canonical 36-character UUID tokens with <UUID>.",
+      "temporary_paths": "Replace recognized /tmp, /var/tmp, C:\\Windows\\Temp, and C:\\Users path tokens with <TEMP_PATH>.",
+      "long_hex_identifiers": "Replace standalone hexadecimal tokens of at least 16 characters with <HEX>. Do not replace arbitrary ASCII hexadecimal characters or shorter hexadecimal substrings."
+    },
+    "algorithm": [
+      "Remove ANSI CSI and OSC escape sequences.",
+      "Normalize CRLF and CR to LF.",
+      "Replace only the volatile token classes explicitly defined by volatile_token_rules.",
+      "Trim lines and collapse repeated whitespace.",
+      "Remove empty lines, sort lines lexicographically, and deduplicate lines.",
+      "SHA-256 the resulting UTF-8 bytes."
+    ]
+  },
+  "processing_boundaries": {
+    "capture": {
+      "responsibility": "An external capture adapter obtains GitHub source data and writes the eight required local snapshot files. Capture deduplicates GitHub delivery facts using github:{repository_id}:{delivery_id}.",
+      "network_owner": "The capture adapter is the only layer permitted to communicate with GitHub.",
+      "intake_input": "Intake reads only the completed local snapshot directory."
+    },
+    "intake": {
+      "responsibility": "Validate, normalize, deterministically order, and convert local snapshot evidence into gate events and an evidence sidecar.",
+      "network": false,
+      "clock": false,
+      "randomness": false,
+      "subprocesses": false,
+      "persistent_writes": "Only the caller-designated gate-input file and evidence sidecar are written."
+    },
+    "loop_driver": {
+      "responsibility": "Coordinate deterministic workflow state and invoke the appropriate ports.",
+      "llm_calls": false,
+      "rule": "LoopDriver does not call an LLM directly."
+    },
+    "broker": {
+      "responsibility": "Isolate external service operations behind Port traits.",
+      "github_sdk_boundary": "The Broker depends on GitHub-facing Port traits; GitHub SDK types and calls remain behind the adapter implementing those ports.",
+      "rule": "Core orchestration and intake code do not depend directly on a GitHub SDK."
+    },
+    "persistence": {
+      "new_tables": false,
+      "memories_table": "Unchanged. This contract does not add columns, alter schema, or change the semantics of the existing memories table.",
+      "rule": "The snapshot and evidence sidecar are filesystem artifacts, not new database tables."
+    },
+    "read_boundary": {
+      "rule": "The convergence gate reads the generated gate-input JSON and referenced evidence artifact according to the existing artifact contract. Intake does not bypass or modify convergence::evaluate."
+    }
+  },
+  "incomplete_behavior": {
+    "exit_code": 2,
+    "gate_input": {"schema_version": 1, "events": []},
+    "meaning": "Required evidence is missing or cannot be proven complete."
+  },
+  "invalid_behavior": {
+    "exit_code": 1,
+    "meaning": "Malformed, contradictory, unsafe, or out-of-contract input."
+  },
+  "success_behavior": {
+    "exit_code": 0,
+    "meaning": "A complete gate input was generated."
+  }
+}
