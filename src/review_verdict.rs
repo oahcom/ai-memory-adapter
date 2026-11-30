@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::loop_driver::AllowedAction;
-use crate::review_context::{valid_git_sha, ReviewerContext};
+use crate::review_context::{valid_git_sha, verify_context_hash, ReviewerContext};
 
 pub const REVIEW_VERDICT_SCHEMA_VERSION: u64 = 1;
 
@@ -176,6 +176,8 @@ impl ReviewVerdict {
         if self.reviewed_head_sha != current_head_sha || context.head_sha != current_head_sha {
             return Err(ReviewVerdictError::HeadShaMismatch);
         }
+
+        verify_context_hash(context).map_err(|_| ReviewVerdictError::ContextHashMismatch)?;
 
         if self.context_hash != context.context_hash {
             return Err(ReviewVerdictError::ContextHashMismatch);

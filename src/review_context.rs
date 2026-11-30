@@ -373,6 +373,10 @@ pub enum ReviewContextError {
     IncompleteSourceSet,
     #[error("evidence source is not trusted")]
     UntrustedSource,
+    #[error("author role cannot be verified")]
+    UnverifiedAuthorRole,
+    #[error("context hash does not match its contents")]
+    ContextHashMismatch,
     #[error("invalid Git SHA")]
     InvalidGitSha,
     #[error("evidence does not match the requested head SHA")]
@@ -422,6 +426,23 @@ fn stable_hash<T: Serialize>(value: &T) -> Result<String, ReviewContextError> {
     Ok(sha256(&encoded))
 }
 
+/// Recomputes the context hash from the complete context payload.
+///
+/// The stored `context_hash` field is cleared before hashing because the
+/// compiler creates the original hash over the context with that field empty.
+pub fn verify_context_hash(context: &ReviewerContext) -> Result<(), ReviewContextError> {
+    let mut unhashed_context = context.clone();
+    unhashed_context.context_hash.clear();
+
+    let expected_hash = stable_hash(&unhashed_context)?;
+
+    if context.context_hash != expected_hash {
+        return Err(ReviewContextError::ContextHashMismatch);
+    }
+
+    Ok(())
+}
+
 pub fn compile_context(
     input: ReviewContextInput,
     options: CompileOptions,
@@ -456,6 +477,17 @@ pub fn compile_context(
 
     for check in &input.checks {
         check.validate(&input.head_sha)?;
+    }
+
+    // An unknown author role is not equivalent to a non-reviewer role:
+    // provenance cannot be established, so reject the input instead of
+    // silently treating the record as ordinary filtered material.
+    if input
+        .records
+        .iter()
+        .any(|record| record.author_role == AuthorRole::Unknown)
+    {
+        return Err(ReviewContextError::UnverifiedAuthorRole);
     }
 
     let mut findings: Vec<ContextRecord> = input

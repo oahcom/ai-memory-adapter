@@ -1,8 +1,8 @@
 use ai_memory_adapter::review_context::{
-    compile_context, independent_identity, Anchor, AnchorKind, AuthorRole, CompileOptions,
-    ContextRecord, DeterministicCheck, EvidenceDocument, EvidenceSource, FindingState,
-    IsolationAttestation, RecordKind, ReviewContextError, ReviewContextInput, ReviewIdentity,
-    REVIEWER_POLICY_VERSION,
+    compile_context, independent_identity, verify_context_hash, Anchor, AnchorKind, AuthorRole,
+    CompileOptions, ContextRecord, DeterministicCheck, EvidenceDocument, EvidenceSource,
+    FindingState, IsolationAttestation, RecordKind, ReviewContextError, ReviewContextInput,
+    ReviewIdentity, REVIEWER_POLICY_VERSION,
 };
 
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -208,11 +208,38 @@ fn reviewer_cannot_override_visibility_with_include_attempts() {
 #[test]
 fn unverified_author_role_fails_closed() {
     let mut value = input();
+    value.records.push(finding(
+        "unknown-author-finding",
+        RecordKind::Finding,
+        AuthorRole::Unknown,
+        EvidenceSource::TrustedReviewer,
+    ));
+
+    assert_eq!(
+        compile(value).unwrap_err(),
+        ReviewContextError::UnverifiedAuthorRole
+    );
+}
+
+#[test]
+fn unverified_account_binding_fails_closed() {
+    let mut value = input();
     value.identity.independent_account_binding = false;
 
     assert_eq!(
         compile(value).unwrap_err(),
         ReviewContextError::UnverifiedAccountBinding
+    );
+}
+
+#[test]
+fn unverified_session_creation_fails_closed() {
+    let mut value = input();
+    value.identity.independent_session_created = false;
+
+    assert_eq!(
+        compile(value).unwrap_err(),
+        ReviewContextError::UnverifiedSessionCreation
     );
 }
 
@@ -281,6 +308,16 @@ fn context_hash_is_stable_for_identical_inputs() {
     let second = compile(input()).unwrap();
 
     assert_eq!(first.context_hash, second.context_hash);
+    assert_eq!(verify_context_hash(&first), Ok(()));
+    assert_eq!(verify_context_hash(&second), Ok(()));
+
+    let mut tampered = first.clone();
+    tampered.repository_id.push_str("-tampered");
+
+    assert_eq!(
+        verify_context_hash(&tampered),
+        Err(ReviewContextError::ContextHashMismatch)
+    );
 }
 
 #[test]

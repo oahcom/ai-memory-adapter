@@ -180,6 +180,15 @@ fn verdict_rejects_context_hash_mismatch() {
         value.validate_for_context(&context(), BASE, HEAD),
         Err(ReviewVerdictError::ContextHashMismatch)
     );
+
+    let valid_verdict = verdict(HopVerdict::Approve);
+    let mut tampered_context = context();
+    tampered_context.repository_id.push_str("-tampered");
+
+    assert_eq!(
+        valid_verdict.validate_for_context(&tampered_context, BASE, HEAD),
+        Err(ReviewVerdictError::ContextHashMismatch)
+    );
 }
 
 #[test]
