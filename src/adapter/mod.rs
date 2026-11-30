@@ -3,6 +3,7 @@
 pub mod error;
 pub mod models;
 pub mod typed;
+pub mod typed_payload;
 
 pub use error::{AdapterError, AdapterResult};
 pub use models::{MemoryEntry, Query};

@@ -272,3 +272,76 @@ async fn legacy_memories_table_remains_readable() {
         row.get::<String, _>("name") == "session_id"
     }));
 }
+
+#[tokio::test]
+async fn receipt_insert_failure_rolls_back_typed_memory_insert() {
+    let (db, _) = db().await;
+
+    sqlx::query(
+        r#"
+        CREATE TRIGGER fail_store_receipt_insert
+        BEFORE INSERT ON store_receipts
+        BEGIN
+            SELECT RAISE(ABORT, 'injected store_receipts insert failure');
+        END;
+        "#,
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let item = envelope(
+        "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "hash-rollback",
+        "finding-rollback",
+    );
+    let attempted_memory_id = item.memory_id.clone();
+
+    let receipt_count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM store_receipts")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    let memory_count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM typed_memories")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    let error = db
+        .store_with_receipt(write(
+            "req-receipt-insert-failure",
+            "digest-receipt-insert-failure",
+            "scope-receipt-insert-failure",
+            item,
+        ))
+        .await
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("injected store_receipts insert failure"),
+        "expected the injected receipt INSERT error, got: {error}"
+    );
+
+    let memory_count_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM typed_memories")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    let receipt_count_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM store_receipts")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    let attempted_memory_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM typed_memories WHERE memory_id = ?")
+            .bind(&attempted_memory_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+
+    assert_eq!(memory_count_after, memory_count_before);
+    assert_eq!(receipt_count_after, receipt_count_before);
+    assert_eq!(attempted_memory_count, 0);
+}

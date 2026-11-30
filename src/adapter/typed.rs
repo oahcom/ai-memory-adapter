@@ -225,7 +225,8 @@ pub fn validate_memory(value: &Value) -> Result<TypedMemoryInput, String> {
         return Err("created_by, provenance, and payload must be JSON objects".into());
     }
 
-    // §6 kind-specific payload validation is deliberately not guessed here.
+    crate::adapter::typed_payload::validate_payload(memory.kind, &memory.payload)?;
+
     Ok(memory)
 }
 
