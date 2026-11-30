@@ -28,30 +28,44 @@ jobs:
     - uses: actions-rust-lang/setup-rust-toolchain@v1
     - name: Test Convergence Capture and Intake/Gate integration
       run: python scripts/test_convergence_capture.py
-    - run: cargo build --verbose
-    - run: cargo test --verbose
-    - run: cargo clippy --all-targets -- -D warnings
-    - run: cargo fmt --all -- --check
-    # These regression tests install a global fault-injection hook and are
-    # intentionally run one at a time. Parse the stable libtest summary rather
-    # than trusting Cargo's exit code alone: a zero-match filter exits 0.
-    - name: Run ignored SQLite rollback tests
+    - name: Build
+      run: cargo build --verbose
+    - name: Test
+      run: cargo test --verbose
+    - name: Clippy
+      run: cargo clippy --all-targets -- -D warnings
+    - name: Format
+      run: cargo fmt --all -- --check
+    - name: Verify test-support retrieval observer
+      run: cargo test --features test-support --test retrieval_bias
+    # Run the complete default suite repeatedly with libtest's normal
+    # parallel execution. Each run must execute all three newly enabled
+    # regressions and produce the exact expected aggregate test summary.
+    # The expected total is 403 on ubuntu-latest: 399 portable tests plus the
+    # four unix-only SQLite permission tests in sqlite_permissions.rs.
+    - name: Verify parallel SQLite regression isolation
       shell: bash
       run: |
         set -euo pipefail
 
-        run_ignored_test() {
-          local filter="$1"
-          local output rc summary passed failed ignored actual
+        run_parallel_suite() {
+          local iteration="$1"
+          local output rc summary passed failed ignored
 
-          # Capture Cargo's output and exact exit status without set -e
-          # terminating the command substitution assignment.
+          echo "=== default parallel cargo test run ${iteration}/3 ==="
+
           set +e
-          output="$(cargo test --lib "$filter" -- --ignored --test-threads=1 2>&1)"
+          output="$(cargo test --verbose 2>&1)"
           rc=$?
           set -e
 
           printf '%s\n' "$output"
+
+          if (( rc != 0 )); then
+            printf 'ERROR: cargo test failed on parallel run %s (exit=%s)\n' \
+              "$iteration" "$rc" >&2
+            return "$rc"
+          fi
 
           summary="$(
             printf '%s\n' "$output" |
@@ -68,47 +82,47 @@ jobs:
                     invalid = 1
                     next
                   }
-                  passed = $4
-                  failed = $6
-                  ignored = $8
+                  passed += $4
+                  failed += $6
+                  ignored += $8
                 }
                 END {
-                  if (count == 1 && !invalid)
-                    printf "%s %s %s\n", passed, failed, ignored
+                  if (count > 0 && !invalid)
+                    printf "%d %d %d\n", passed, failed, ignored
                 }
               '
           )"
 
           if [[ -z "$summary" ]]; then
-            printf 'ERROR: %s expected=1 actual=unparsed cargo_exit=%s (missing or malformed test result line)\n' "$filter" "$rc" >&2
-            if (( rc != 0 )); then
-              return "$rc"
-            fi
+            printf 'ERROR: run %s has missing or malformed test summaries\n' \
+              "$iteration" >&2
             return 1
           fi
 
           read -r passed failed ignored <<<"$summary"
-          actual=$((passed + failed + ignored))
-          printf 'CHECK: %s expected=1 actual=%s passed=%s failed=%s ignored=%s cargo_exit=%s\n' \
-            "$filter" "$actual" "$passed" "$failed" "$ignored" "$rc"
 
-          if (( rc != 0 )); then
-            printf 'ERROR: %s cargo exited nonzero (cargo_exit=%s)\n' "$filter" "$rc" >&2
-            return "$rc"
-          fi
-          if (( actual != 1 || passed != 1 || failed != 0 || ignored != 0 )); then
-            printf 'ERROR: %s expected exactly one passed test and zero failed/ignored tests\n' "$filter" >&2
+          printf 'CHECK: run=%s passed=%s failed=%s ignored=%s expected=403/0/2\n' \
+            "$iteration" "$passed" "$failed" "$ignored"
+
+          if (( passed != 403 || failed != 0 || ignored != 2 )); then
+            printf 'ERROR: unexpected test totals on run %s\n' "$iteration" >&2
             return 1
           fi
+
+          for test_name in \
+            "storage::sqlite::tests::query_max_candidate_limit_1000_is_enforced" \
+            "storage::sqlite::tests::initialize_schema_rolls_back_ddl_failure_after_alter" \
+            "storage::sqlite::tests::initialize_schema_rolls_back_index_failure_after_first_index"
+          do
+            if ! grep -F "$test_name" <<<"$output" |
+                 grep -F " ok" >/dev/null; then
+              printf 'ERROR: regression test did not visibly pass: %s\n' \
+                "$test_name" >&2
+              return 1
+            fi
+          done
         }
 
-        overall_rc=0
-        run_ignored_test "storage::sqlite::tests::initialize_schema_rolls_back_ddl_failure_after_alter" || {
-          rc=$?
-          if (( overall_rc == 0 )); then overall_rc=$rc; fi
-        }
-        run_ignored_test "storage::sqlite::tests::initialize_schema_rolls_back_index_failure_after_first_index" || {
-          rc=$?
-          if (( overall_rc == 0 )); then overall_rc=$rc; fi
-        }
-        exit "$overall_rc"
+        for iteration in 1 2 3; do
+          run_parallel_suite "$iteration"
+        done
