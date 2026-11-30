@@ -18,14 +18,6 @@ pub enum PublishAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FencingToken {
-    pub work_item_id: String,
-    pub worker_id: String,
-    pub value: u64,
-    pub expires_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PublishRequest {
     pub idempotency_key: String,
     pub work_item_id: String,
@@ -104,8 +96,6 @@ pub enum BrokerPortError {
     StorageUnavailable,
     #[error("requested record not found")]
     NotFound,
-    #[error("fencing token counter exhausted")]
-    FencingTokenExhausted,
 }
 
 pub fn validate_relative_path(path: &str) -> Result<(), BrokerErrorCode> {
@@ -140,6 +130,8 @@ fn path_allowed(path: &str, allowed_paths: &[String]) -> bool {
 }
 
 /// Pure deterministic fencing evaluator. Validation order is contractual.
+/// Non-authoritative local precheck only. An Approved plan is advisory data;
+/// it is never a lease, grant, dispatch capability, or publication authorization.
 pub fn evaluate_publish(
     request: &PublishRequest,
     snapshot: &AuthoritySnapshot,
@@ -222,13 +214,6 @@ pub fn evaluate_publish(
 /// WorkItem authority port. Preserved as a synchronous compatibility API.
 pub trait WorkItemPort {
     fn snapshot(&self, work_item_id: &str) -> Result<AuthoritySnapshot, BrokerPortError>;
-
-    fn issue_token(
-        &mut self,
-        work_item_id: &str,
-        worker_id: &str,
-        expires_at: i64,
-    ) -> Result<FencingToken, BrokerPortError>;
 }
 
 /// In-memory plan port. It is not a GitHub fact source.
@@ -240,18 +225,10 @@ pub trait GitHubPort {
 #[derive(Debug, Default)]
 pub struct MemoryWorkItemPort {
     snapshots: HashMap<String, AuthoritySnapshot>,
-    counters: HashMap<String, u64>,
 }
 
 impl MemoryWorkItemPort {
     pub fn insert(&mut self, snapshot: AuthoritySnapshot) {
-        self.counters
-            .entry(snapshot.work_item_id.clone())
-            .and_modify(|counter| {
-                *counter = (*counter).max(snapshot.current_fencing_token);
-            })
-            .or_insert(snapshot.current_fencing_token);
-
         self.snapshots
             .insert(snapshot.work_item_id.clone(), snapshot);
     }
@@ -263,38 +240,6 @@ impl WorkItemPort for MemoryWorkItemPort {
             .get(work_item_id)
             .cloned()
             .ok_or(BrokerPortError::NotFound)
-    }
-
-    fn issue_token(
-        &mut self,
-        work_item_id: &str,
-        worker_id: &str,
-        expires_at: i64,
-    ) -> Result<FencingToken, BrokerPortError> {
-        let counter = self.counters.entry(work_item_id.to_owned()).or_insert(0);
-        *counter = counter
-            .checked_add(1)
-            .ok_or(BrokerPortError::FencingTokenExhausted)?;
-
-        let snapshot = self
-            .snapshots
-            .get_mut(work_item_id)
-            .ok_or(BrokerPortError::NotFound)?;
-
-        snapshot.current_worker_id = worker_id.to_owned();
-        snapshot.current_fencing_token = *counter;
-        snapshot.lease_expires_at = expires_at;
-        snapshot.state_version = snapshot
-            .state_version
-            .checked_add(1)
-            .ok_or(BrokerPortError::FencingTokenExhausted)?;
-
-        Ok(FencingToken {
-            work_item_id: work_item_id.to_owned(),
-            worker_id: worker_id.to_owned(),
-            value: *counter,
-            expires_at,
-        })
     }
 }
 
@@ -342,8 +287,8 @@ pub fn plan_with_ports<W: WorkItemPort, G: GitHubPort>(
     Ok(evaluate_publish(request, &snapshot, now))
 }
 
-/// Legacy synchronous facade. It records an inert plan only.
-pub fn record_approved_plan<G: GitHubPort>(
+/// Records an advisory local precheck plan only; it grants no SO-MCP authority.
+pub fn record_advisory_precheck_plan<G: GitHubPort>(
     decision: &PublishDecision,
     github: &mut G,
 ) -> Result<(), BrokerPortError> {

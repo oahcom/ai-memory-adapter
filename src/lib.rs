@@ -15,6 +15,7 @@ pub mod review_context;
 pub mod review_verdict;
 pub mod rotate;
 pub mod sandbox_broker;
+pub mod so_mcp_authority;
 pub mod storage;
 
 #[cfg(any(test, feature = "test-support"))]
