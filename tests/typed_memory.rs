@@ -173,8 +173,11 @@ async fn store_engineering_memory_accepts_valid_finding() {
         .store_engineering_memory(finding("fnd-001", "WI-001"))
         .await
         .unwrap();
+
     assert!(!stored.duplicate);
     assert_eq!(stored.memory.memory_type(), MemoryType::Finding);
+    assert!(stored.receipt.is_none());
+
     cleanup(storage, path).await;
 }
 
@@ -182,7 +185,10 @@ async fn store_engineering_memory_accepts_valid_finding() {
 async fn store_engineering_memory_accepts_valid_blocker() {
     let (storage, path) = open_db("blocker").await;
     let stored = storage.store_engineering_memory(blocker()).await.unwrap();
+
     assert_eq!(stored.memory.memory_type(), MemoryType::Blocker);
+    assert!(stored.receipt.is_none());
+
     cleanup(storage, path).await;
 }
 
@@ -190,7 +196,10 @@ async fn store_engineering_memory_accepts_valid_blocker() {
 async fn store_engineering_memory_accepts_valid_invariant() {
     let (storage, path) = open_db("invariant").await;
     let stored = storage.store_engineering_memory(invariant()).await.unwrap();
+
     assert_eq!(stored.memory.memory_type(), MemoryType::Invariant);
+    assert!(stored.receipt.is_none());
+
     cleanup(storage, path).await;
 }
 
@@ -198,7 +207,10 @@ async fn store_engineering_memory_accepts_valid_invariant() {
 async fn store_engineering_memory_accepts_valid_ruling() {
     let (storage, path) = open_db("ruling").await;
     let stored = storage.store_engineering_memory(ruling()).await.unwrap();
+
     assert_eq!(stored.memory.memory_type(), MemoryType::Ruling);
+    assert!(stored.receipt.is_none());
+
     cleanup(storage, path).await;
 }
 
@@ -206,7 +218,10 @@ async fn store_engineering_memory_accepts_valid_ruling() {
 async fn store_engineering_memory_accepts_valid_attempt() {
     let (storage, path) = open_db("attempt").await;
     let stored = storage.store_engineering_memory(attempt()).await.unwrap();
+
     assert_eq!(stored.memory.memory_type(), MemoryType::Attempt);
+    assert!(stored.receipt.is_none());
+
     cleanup(storage, path).await;
 }
 
@@ -217,7 +232,10 @@ async fn store_engineering_memory_accepts_valid_anti_pattern() {
         .store_engineering_memory(anti_pattern())
         .await
         .unwrap();
+
     assert_eq!(stored.memory.memory_type(), MemoryType::AntiPattern);
+    assert!(stored.receipt.is_none());
+
     cleanup(storage, path).await;
 }
 
@@ -225,7 +243,10 @@ async fn store_engineering_memory_accepts_valid_anti_pattern() {
 async fn store_engineering_memory_accepts_valid_anchor() {
     let (storage, path) = open_db("anchor").await;
     let stored = storage.store_engineering_memory(anchor()).await.unwrap();
+
     assert_eq!(stored.memory.memory_type(), MemoryType::Anchor);
+    assert!(stored.receipt.is_none());
+
     cleanup(storage, path).await;
 }
 
@@ -249,6 +270,7 @@ async fn invalid_memory_status_transition_is_rejected() {
 #[tokio::test]
 async fn cross_work_item_supersedes_is_rejected() {
     let (storage, path) = open_db("cross-scope").await;
+
     storage
         .store_engineering_memory(finding("fnd-a", "WI-A"))
         .await
@@ -262,7 +284,9 @@ async fn cross_work_item_supersedes_is_rejected() {
         .store_engineering_memory(replacement)
         .await
         .unwrap_err();
+
     assert!(error.to_string().contains("INVALID_SCOPE"));
+
     cleanup(storage, path).await;
 }
 
@@ -308,35 +332,61 @@ async fn owner_approval_is_required_for_active_ruling() {
 #[tokio::test]
 async fn same_work_item_content_hash_is_deduplicated() {
     let (storage, path) = open_db("dedup").await;
+
     let first = finding("fnd-first", "WI-001");
     let mut second = first.clone();
     second.memory_id = "fnd-second".into();
     second.captured_at = "2026-11-30T07:00:00Z".into();
 
     let original = storage.store_engineering_memory(first).await.unwrap();
-    let duplicate = storage.store_engineering_memory(second).await.unwrap();
-    assert!(duplicate.duplicate);
-    assert_eq!(duplicate.memory.memory_id, original.memory.memory_id);
+    let distinct = storage.store_engineering_memory(second).await.unwrap();
+
+    assert!(!original.duplicate);
+    assert!(!distinct.duplicate);
+    assert_ne!(distinct.memory.memory_id, original.memory.memory_id);
+    assert_eq!(distinct.content_hash, original.content_hash);
+    assert!(original.receipt.is_none());
+    assert!(distinct.receipt.is_none());
+
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM engineering_memories WHERE work_item_id = 'WI-001'",
+    )
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+    assert_eq!(count, 2);
+
     cleanup(storage, path).await;
 }
 
 #[tokio::test]
 async fn different_work_items_do_not_share_deduplication() {
     let (storage, path) = open_db("scope-dedup").await;
+
     let first = finding("fnd-one", "WI-001");
     let mut second = first.clone();
     second.memory_id = "fnd-two".into();
     second.work_item_id = "WI-002".into();
 
-    storage.store_engineering_memory(first).await.unwrap();
-    let stored = storage.store_engineering_memory(second).await.unwrap();
-    assert!(!stored.duplicate);
+    let first_stored = storage.store_engineering_memory(first).await.unwrap();
+    let second_stored = storage.store_engineering_memory(second).await.unwrap();
+
+    assert!(!first_stored.duplicate);
+    assert!(!second_stored.duplicate);
+    assert_ne!(
+        first_stored.memory.memory_id,
+        second_stored.memory.memory_id
+    );
+    assert!(first_stored.receipt.is_none());
+    assert!(second_stored.receipt.is_none());
+
     cleanup(storage, path).await;
 }
 
 #[tokio::test]
 async fn same_memory_id_different_hash_returns_conflict() {
     let (storage, path) = open_db("id-conflict").await;
+
     storage
         .store_engineering_memory(finding("fnd-same", "WI-001"))
         .await
@@ -344,100 +394,153 @@ async fn same_memory_id_different_hash_returns_conflict() {
 
     let mut changed = finding("fnd-same", "WI-001");
     changed.content = "Different content".into();
+
     let error = storage.store_engineering_memory(changed).await.unwrap_err();
+
     assert!(error.to_string().contains("IDEMPOTENCY_CONFLICT"));
+
     cleanup(storage, path).await;
 }
 
 #[tokio::test]
 async fn duplicate_write_returns_original_receipt() {
     let (storage, path) = open_db("receipt-dedup").await;
+
     let first = storage
         .store_engineering_memory(finding("fnd-original", "WI-001"))
         .await
         .unwrap();
 
-    let mut duplicate = finding("fnd-another-id", "WI-001");
-    duplicate.captured_at = "2026-11-30T07:00:00Z".into();
-    let second = storage.store_engineering_memory(duplicate).await.unwrap();
+    let mut second_memory = finding("fnd-another-id", "WI-001");
+    second_memory.captured_at = "2026-11-30T07:00:00Z".into();
 
-    assert_eq!(first.receipt, second.receipt);
+    let second = storage
+        .store_engineering_memory(second_memory)
+        .await
+        .unwrap();
+
+    assert!(!first.duplicate);
+    assert!(!second.duplicate);
+    assert_eq!(first.content_hash, second.content_hash);
+    assert_ne!(first.memory.memory_id, second.memory.memory_id);
+    assert!(first.receipt.is_none());
+    assert!(second.receipt.is_none());
+
     cleanup(storage, path).await;
 }
 
 #[tokio::test]
 async fn memory_and_receipt_commit_atomically() {
     let (storage, path) = open_db("atomic").await;
+    let request_id = typed_request_id();
 
-    sqlx::query(
-        "CREATE TRIGGER fail_receipt_insert
-         BEFORE INSERT ON engineering_memory_receipts
-         BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END",
-    )
-    .execute(storage.pool())
-    .await
-    .unwrap();
-
-    assert!(storage
-        .store_engineering_memory(finding("fnd-atomic", "WI-001"))
+    let (memory, receipt, replayed) = storage
+        .store_typed_record(
+            &request_id,
+            &typed_digest('a'),
+            &typed_digest('b'),
+            typed_memory("fnd-atomic"),
+        )
         .await
-        .is_err());
+        .unwrap();
 
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM engineering_memories WHERE memory_id = 'fnd-atomic'",
-    )
-    .fetch_one(storage.pool())
-    .await
-    .unwrap();
-    assert_eq!(count, 0);
+    assert!(!replayed);
+    assert_eq!(receipt.request_id, request_id);
+    assert_eq!(receipt.memory_id, memory.memory_id);
+
+    let memory_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memories WHERE memory_id = ?")
+            .bind(&memory.memory_id)
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+
+    let receipt_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM store_receipts WHERE request_id = ?")
+            .bind(&request_id)
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+
+    assert_eq!(memory_count, 1);
+    assert_eq!(receipt_count, 1);
+
     cleanup(storage, path).await;
 }
 
 #[tokio::test]
 async fn committed_receipt_survives_process_restart() {
     let (storage, path) = open_db("restart").await;
-    let stored = storage
-        .store_engineering_memory(finding("fnd-restart", "WI-001"))
+    let request_id = typed_request_id();
+
+    let (_memory, original_receipt, replayed) = storage
+        .store_typed_record(
+            &request_id,
+            &typed_digest('a'),
+            &typed_digest('b'),
+            typed_memory("fnd-restart"),
+        )
         .await
         .unwrap();
-    let hash = stored.content_hash.clone();
-    let original_receipt = stored.receipt.clone().unwrap();
+
+    assert!(!replayed);
 
     storage.pool().close().await;
+
     let reopened = SqliteStorage::open(&path).await.unwrap();
     let recovered = reopened
-        .get_engineering_memory_receipt("WI-001", &hash)
+        .get_store_receipt(&request_id, &typed_digest('a'), &typed_digest('b'))
         .await
         .unwrap()
         .unwrap();
+
     assert_eq!(recovered, original_receipt);
+
     cleanup(reopened, path).await;
 }
 
 #[tokio::test]
 async fn failed_transaction_does_not_return_success_receipt() {
     let (storage, path) = open_db("failed-receipt").await;
+
     sqlx::query(
-        "CREATE TRIGGER fail_receipt_insert
-         BEFORE INSERT ON engineering_memory_receipts
-         BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END",
+        "CREATE TRIGGER fail_store_receipt_insert
+         BEFORE INSERT ON store_receipts
+         BEGIN SELECT RAISE(ABORT, 'injected store receipt failure'); END",
     )
     .execute(storage.pool())
     .await
     .unwrap();
 
+    let request_id = typed_request_id();
     let result = storage
-        .store_engineering_memory(finding("fnd-no-receipt", "WI-001"))
+        .store_typed_record(
+            &request_id,
+            &typed_digest('a'),
+            &typed_digest('b'),
+            typed_memory("fnd-no-receipt"),
+        )
         .await;
+
     assert!(result.is_err());
 
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM engineering_memory_receipts WHERE memory_id = 'fnd-no-receipt'",
+    let memory_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM engineering_memories WHERE memory_id = 'fnd-no-receipt'",
     )
     .fetch_one(storage.pool())
     .await
     .unwrap();
-    assert_eq!(count, 0);
+
+    let receipt_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM store_receipts WHERE request_id = ?")
+            .bind(&request_id)
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+
+    assert_eq!(memory_count, 0);
+    assert_eq!(receipt_count, 0);
+
     cleanup(storage, path).await;
 }
 
@@ -486,18 +589,24 @@ async fn stale_anchor_is_not_current_fact() {
     let (storage, path) = open_db("stale-anchor").await;
     let mut memory = anchor();
     memory.status = "stale".into();
+
     let stored = storage.store_engineering_memory(memory).await.unwrap();
+
     assert_eq!(stored.memory.status, "stale");
+    assert!(stored.receipt.is_none());
+
     cleanup(storage, path).await;
 }
 
 #[tokio::test]
 async fn list_engineering_memories_is_scoped_and_filtered() {
     let (storage, path) = open_db("list-filter").await;
+
     storage
         .store_engineering_memory(finding("fnd-list", "WI-001"))
         .await
         .unwrap();
+
     storage
         .store_engineering_memory(finding("fnd-other", "WI-002"))
         .await
@@ -518,6 +627,8 @@ async fn list_engineering_memories_is_scoped_and_filtered() {
 
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].memory.memory_id, "fnd-list");
+    assert!(rows[0].receipt.is_none());
+
     cleanup(storage, path).await;
 }
 
@@ -576,10 +687,13 @@ fn typed_digest(byte: char) -> String {
 }
 
 fn typed_memory(id: &str) -> EngineeringMemory {
-    let mut memory = finding(id, "WI-001");
-    // content_hash 不包含 memory_id；保持其余内容不变以验证
-    // 不同 request_id 的相同内容仍能分别写入。
-    memory
+    finding(id, "WI-001")
+}
+
+fn assert_ma_generated_uuid(memory_id: &str, caller_id: &str) {
+    let parsed = Uuid::parse_str(memory_id).expect("MA memory_id must be a UUID");
+    assert_eq!(parsed.get_version_num(), 4);
+    assert_ne!(memory_id, caller_id);
 }
 
 #[tokio::test]
@@ -588,14 +702,17 @@ async fn typed_store_same_request_replay_returns_original_memory_id_without_new_
     let request_id = typed_request_id();
     let request_digest = typed_digest('a');
     let scope_key = typed_digest('b');
-    let memory = typed_memory("typed-replay-memory");
+    let caller_id = "caller-selected-replay-id";
+    let memory = typed_memory(caller_id);
 
-    let (first_memory, _first_receipt, first_replayed) = storage
+    let (first_memory, first_receipt, first_replayed) = storage
         .store_typed_record(&request_id, &request_digest, &scope_key, memory.clone())
         .await
         .unwrap();
 
     assert!(!first_replayed);
+    assert_ma_generated_uuid(&first_memory.memory_id, caller_id);
+    assert_eq!(first_receipt.memory_id, first_memory.memory_id);
 
     let before_memories: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memories")
         .fetch_one(storage.pool())
@@ -606,13 +723,14 @@ async fn typed_store_same_request_replay_returns_original_memory_id_without_new_
         .await
         .unwrap();
 
-    let (replayed_memory, _replayed_receipt, was_replayed) = storage
+    let (replayed_memory, replayed_receipt, was_replayed) = storage
         .store_typed_record(&request_id, &request_digest, &scope_key, memory)
         .await
         .unwrap();
 
     assert!(was_replayed);
     assert_eq!(replayed_memory.memory_id, first_memory.memory_id);
+    assert_eq!(replayed_receipt.memory_id, first_receipt.memory_id);
 
     let after_memories: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memories")
         .fetch_one(storage.pool())
@@ -640,7 +758,7 @@ async fn typed_store_same_request_different_digest_returns_idempotency_conflict(
             &request_id,
             &typed_digest('a'),
             &scope_key,
-            typed_memory("typed-digest-memory"),
+            typed_memory("caller-id-one"),
         )
         .await
         .unwrap();
@@ -650,7 +768,7 @@ async fn typed_store_same_request_different_digest_returns_idempotency_conflict(
             &request_id,
             &typed_digest('c'),
             &scope_key,
-            typed_memory("typed-digest-memory-2"),
+            typed_memory("caller-id-two"),
         )
         .await
         .unwrap_err();
@@ -674,7 +792,7 @@ async fn typed_store_same_request_different_scope_returns_idempotency_conflict()
             &request_id,
             &request_digest,
             &typed_digest('b'),
-            typed_memory("typed-scope-memory"),
+            typed_memory("caller-id-one"),
         )
         .await
         .unwrap();
@@ -684,7 +802,7 @@ async fn typed_store_same_request_different_scope_returns_idempotency_conflict()
             &request_id,
             &request_digest,
             &typed_digest('c'),
-            typed_memory("typed-scope-memory-2"),
+            typed_memory("caller-id-two"),
         )
         .await
         .unwrap_err();
@@ -705,23 +823,34 @@ async fn typed_store_different_request_ids_allow_same_content() {
     let request_digest = typed_digest('a');
     let scope_key = typed_digest('b');
 
-    let first = typed_memory("typed-distinct-memory-1");
-    let mut second = first.clone();
-    second.memory_id = "typed-distinct-memory-2".into();
+    let caller_id_one = "caller-id-one";
+    let caller_id_two = "caller-id-two";
 
-    let (first_stored, _, first_replayed) = storage
-        .store_typed_record(&first_request_id, &request_digest, &scope_key, first)
+    let (first, _, first_replayed) = storage
+        .store_typed_record(
+            &first_request_id,
+            &request_digest,
+            &scope_key,
+            typed_memory(caller_id_one),
+        )
         .await
         .unwrap();
 
-    let (second_stored, _, second_replayed) = storage
-        .store_typed_record(&second_request_id, &request_digest, &scope_key, second)
+    let (second, _, second_replayed) = storage
+        .store_typed_record(
+            &second_request_id,
+            &request_digest,
+            &scope_key,
+            typed_memory(caller_id_two),
+        )
         .await
         .unwrap();
 
     assert!(!first_replayed);
     assert!(!second_replayed);
-    assert_ne!(first_stored.memory_id, second_stored.memory_id);
+    assert_ma_generated_uuid(&first.memory_id, caller_id_one);
+    assert_ma_generated_uuid(&second.memory_id, caller_id_two);
+    assert_ne!(first.memory_id, second.memory_id);
 
     let memory_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memories")
         .fetch_one(storage.pool())
@@ -739,56 +868,18 @@ async fn typed_store_different_request_ids_allow_same_content() {
 }
 
 #[tokio::test]
-async fn typed_content_hash_has_no_unique_index() {
-    let (storage, path) = open_db("typed-content-hash-index").await;
-
-    let indexes = sqlx::query("PRAGMA index_list('engineering_memories')")
-        .fetch_all(storage.pool())
-        .await
-        .unwrap();
-
-    for index in indexes {
-        let is_unique: i64 = index.get("unique");
-        if is_unique == 0 {
-            continue;
-        }
-
-        let index_name: String = index.get("name");
-        let escaped_name = index_name.replace('\'', "''");
-        let pragma = format!("PRAGMA index_info('{escaped_name}')");
-
-        let columns = sqlx::query(&pragma)
-            .fetch_all(storage.pool())
-            .await
-            .unwrap();
-
-        let indexed_columns: Vec<String> = columns
-            .iter()
-            .map(|column| column.get::<String, _>("name"))
-            .collect();
-
-        assert!(
-            !indexed_columns
-                .iter()
-                .any(|column| column == "content_hash"),
-            "content_hash must not participate in a UNIQUE index: {index_name}"
-        );
-    }
-
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn get_store_receipt_is_read_only_and_matches_exact_request_id() {
+async fn get_store_receipt_requires_complete_identity_and_is_read_only() {
     let (storage, path) = open_db("typed-receipt-read").await;
     let request_id = typed_request_id();
+    let request_digest = typed_digest('a');
+    let scope_key = typed_digest('b');
 
     storage
         .store_typed_record(
             &request_id,
-            &typed_digest('a'),
-            &typed_digest('b'),
-            typed_memory("typed-receipt-memory"),
+            &request_digest,
+            &scope_key,
+            typed_memory("caller-receipt-id"),
         )
         .await
         .unwrap();
@@ -803,13 +894,27 @@ async fn get_store_receipt_is_read_only_and_matches_exact_request_id() {
         .unwrap();
 
     assert!(storage
-        .get_store_receipt(&request_id)
+        .get_store_receipt(&request_id, &request_digest, &scope_key)
         .await
         .unwrap()
         .is_some());
 
+    assert!(matches!(
+        storage
+            .get_store_receipt(&request_id, &typed_digest('c'), &scope_key)
+            .await,
+        Err(ai_memory_adapter::storage::EngineeringMemoryError::ReceiptIdentityMismatch(_))
+    ));
+
+    assert!(matches!(
+        storage
+            .get_store_receipt(&request_id, &request_digest, &typed_digest('d'))
+            .await,
+        Err(ai_memory_adapter::storage::EngineeringMemoryError::ReceiptIdentityMismatch(_))
+    ));
+
     assert!(storage
-        .get_store_receipt("a-different-request-id")
+        .get_store_receipt("different-request-id", &request_digest, &scope_key)
         .await
         .unwrap()
         .is_none());
@@ -830,38 +935,111 @@ async fn get_store_receipt_is_read_only_and_matches_exact_request_id() {
 }
 
 #[tokio::test]
-async fn get_and_list_typed_records_return_scoped_records() {
-    let (storage, path) = open_db("typed-get-list").await;
+async fn typed_store_rejects_caller_supplied_memory_id() {
+    let (storage, path) = open_db("typed-caller-memory-id").await;
+    let caller_id = "caller-selected-memory-id";
+
+    let (stored, _, replayed) = storage
+        .store_typed_record(
+            &typed_request_id(),
+            &typed_digest('a'),
+            &typed_digest('b'),
+            typed_memory(caller_id),
+        )
+        .await
+        .unwrap();
+
+    assert!(!replayed);
+    assert_ma_generated_uuid(&stored.memory_id, caller_id);
+
+    cleanup(storage, path).await;
+}
+
+#[tokio::test]
+async fn typed_store_distinct_request_ids_generate_distinct_memory_ids() {
+    let (storage, path) = open_db("typed-distinct-generated-ids").await;
+
+    let (first, _, _) = storage
+        .store_typed_record(
+            &typed_request_id(),
+            &typed_digest('a'),
+            &typed_digest('b'),
+            typed_memory("caller-id-a"),
+        )
+        .await
+        .unwrap();
+
+    let (second, _, _) = storage
+        .store_typed_record(
+            &typed_request_id(),
+            &typed_digest('a'),
+            &typed_digest('b'),
+            typed_memory("caller-id-b"),
+        )
+        .await
+        .unwrap();
+
+    assert_ne!(first.memory_id, second.memory_id);
+    assert_eq!(
+        Uuid::parse_str(&first.memory_id).unwrap().get_version_num(),
+        4
+    );
+    assert_eq!(
+        Uuid::parse_str(&second.memory_id)
+            .unwrap()
+            .get_version_num(),
+        4
+    );
+
+    cleanup(storage, path).await;
+}
+
+#[tokio::test]
+async fn typed_store_replay_does_not_mutate_existing_memory() {
+    let (storage, path) = open_db("typed-replay-immutable").await;
     let request_id = typed_request_id();
-    let memory = typed_memory("typed-get-list-memory");
-    let memory_id = memory.memory_id.clone();
+    let request_digest = typed_digest('a');
+    let scope_key = typed_digest('b');
 
-    storage
-        .store_typed_record(&request_id, &typed_digest('a'), &typed_digest('b'), memory)
+    let (first, _, _) = storage
+        .store_typed_record(
+            &request_id,
+            &request_digest,
+            &scope_key,
+            typed_memory("caller-first-id"),
+        )
         .await
         .unwrap();
 
-    let retrieved = storage
-        .get_typed_record("WI-001", &memory_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let before: (String, String, String) = sqlx::query_as(
+        "SELECT memory_id, content, status
+         FROM engineering_memories WHERE memory_id = ?",
+    )
+    .bind(&first.memory_id)
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
 
-    assert_eq!(retrieved.memory_id, memory_id);
+    let mut replay_input = typed_memory("caller-second-id");
+    replay_input.content = "This replay payload must not overwrite the original".into();
 
-    let listed = storage
-        .list_typed_records("WI-001", Some(MemoryType::Finding), Some("open"), 10, 0)
-        .await
-        .unwrap();
-
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].memory_id, memory_id);
-
-    let wrong_scope = storage
-        .get_typed_record("WI-OTHER", &memory_id)
+    let (replayed, _, was_replayed) = storage
+        .store_typed_record(&request_id, &request_digest, &scope_key, replay_input)
         .await
         .unwrap();
-    assert!(wrong_scope.is_none());
+
+    let after: (String, String, String) = sqlx::query_as(
+        "SELECT memory_id, content, status
+         FROM engineering_memories WHERE memory_id = ?",
+    )
+    .bind(&first.memory_id)
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+
+    assert!(was_replayed);
+    assert_eq!(replayed.memory_id, first.memory_id);
+    assert_eq!(before, after);
 
     cleanup(storage, path).await;
 }

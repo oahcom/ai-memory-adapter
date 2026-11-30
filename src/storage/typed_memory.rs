@@ -6,7 +6,7 @@ use chrono::{DateTime, FixedOffset, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
+use sqlx::Row;
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -423,6 +423,7 @@ impl MemoryTypeData {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineeringMemory {
+    #[serde(default)]
     pub memory_id: String,
     pub work_item_id: String,
     pub schema_version: u32,
@@ -629,6 +630,8 @@ pub enum EngineeringMemoryError {
     MemoryConflict(String),
     #[error("IDEMPOTENCY_CONFLICT: {0}")]
     IdempotencyConflict(String),
+    #[error("RECEIPT_IDENTITY_MISMATCH: {0}")]
+    ReceiptIdentityMismatch(String),
     #[error("STORAGE_ERROR: {0}")]
     Storage(String),
     #[error("SERIALIZATION_ERROR: {0}")]
@@ -841,10 +844,9 @@ impl SqliteStorage {
     ) -> Result<StoredEngineeringMemory, EngineeringMemoryError> {
         memory.validate_for_create()?;
         let hash = memory.content_hash()?;
-        let pool: &SqlitePool = self.pool();
+        let mut tx = self.pool().begin().await.map_err(storage_error)?;
 
-        let mut tx = pool.begin().await.map_err(storage_error)?;
-
+        // 旧 API 只保留 memory_id 的主键冲突语义，不按内容哈希去重。
         if let Some(row) = sqlx::query("SELECT * FROM engineering_memories WHERE memory_id = ?")
             .bind(&memory.memory_id)
             .fetch_optional(&mut *tx)
@@ -859,53 +861,40 @@ impl SqliteStorage {
             }
 
             let existing = decode_memory(&row)?;
-            let receipt =
-                get_receipt_in_tx(&mut tx, &existing.work_item_id, &existing_hash).await?;
+            let superseded_by = sqlx::query_scalar::<_, String>(
+                "SELECT memory_id
+             FROM engineering_memories
+             WHERE work_item_id = ? AND supersedes = ?",
+            )
+            .bind(&existing.work_item_id)
+            .bind(&existing.memory_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+
             tx.commit().await.map_err(storage_error)?;
 
             return Ok(StoredEngineeringMemory {
                 memory: existing,
                 content_hash: existing_hash,
-                superseded_by: None,
-                receipt,
-                duplicate: true,
-            });
-        }
-
-        if let Some(row) = sqlx::query(
-            "SELECT * FROM engineering_memories WHERE work_item_id = ? AND content_hash = ?",
-        )
-        .bind(&memory.work_item_id)
-        .bind(&hash)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage_error)?
-        {
-            let existing = decode_memory(&row)?;
-            let receipt = get_receipt_in_tx(&mut tx, &existing.work_item_id, &hash).await?;
-            tx.commit().await.map_err(storage_error)?;
-
-            return Ok(StoredEngineeringMemory {
-                memory: existing,
-                content_hash: hash,
-                superseded_by: None,
-                receipt,
+                superseded_by,
+                receipt: None,
                 duplicate: true,
             });
         }
 
         if let Some(previous_id) = &memory.supersedes {
             let previous = sqlx::query(
-                "SELECT work_item_id, memory_type, status FROM engineering_memories WHERE memory_id = ?",
+                "SELECT work_item_id, memory_type
+             FROM engineering_memories
+             WHERE memory_id = ?",
             )
             .bind(previous_id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(storage_error)?
             .ok_or_else(|| {
-                EngineeringMemoryError::MemoryConflict(
-                    "supersedes target does not exist".into(),
-                )
+                EngineeringMemoryError::MemoryConflict("supersedes target does not exist".into())
             })?;
 
             let previous_work_item: String =
@@ -924,7 +913,9 @@ impl SqliteStorage {
             }
 
             let existing_successor = sqlx::query(
-                "SELECT memory_id FROM engineering_memories WHERE work_item_id = ? AND supersedes = ?",
+                "SELECT memory_id
+             FROM engineering_memories
+             WHERE work_item_id = ? AND supersedes = ?",
             )
             .bind(&memory.work_item_id)
             .bind(previous_id)
@@ -949,7 +940,9 @@ impl SqliteStorage {
                 }
 
                 cursor = sqlx::query_scalar::<_, Option<String>>(
-                    "SELECT supersedes FROM engineering_memories WHERE memory_id = ?",
+                    "SELECT supersedes
+                 FROM engineering_memories
+                 WHERE memory_id = ?",
                 )
                 .bind(id)
                 .fetch_optional(&mut *tx)
@@ -969,21 +962,13 @@ impl SqliteStorage {
             .map_err(|e| EngineeringMemoryError::Serialization(e.to_string()))?;
 
         let created_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let receipt = EngineeringMemoryReceipt {
-            receipt_id: Uuid::new_v4().to_string(),
-            work_item_id: memory.work_item_id.clone(),
-            memory_id: memory.memory_id.clone(),
-            content_hash: hash.clone(),
-            write_status: "created".into(),
-            created_at,
-        };
 
         sqlx::query(
             "INSERT INTO engineering_memories (
-                memory_id, work_item_id, memory_type, schema_version, content,
-                status, source_type, source_id, author_role, captured_at,
-                content_hash, supersedes, type_data_json, metadata_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            memory_id, work_item_id, memory_type, schema_version, content,
+            status, source_type, source_id, author_role, captured_at,
+            content_hash, supersedes, type_data_json, metadata_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&memory.memory_id)
         .bind(&memory.work_item_id)
@@ -999,14 +984,16 @@ impl SqliteStorage {
         .bind(&memory.supersedes)
         .bind(type_data_json)
         .bind(metadata_json)
-        .bind(&receipt.created_at)
+        .bind(&created_at)
         .execute(&mut *tx)
         .await
         .map_err(storage_error)?;
 
         if let Some(previous_id) = &memory.supersedes {
             sqlx::query(
-                "UPDATE engineering_memories SET status = 'superseded' WHERE memory_id = ?",
+                "UPDATE engineering_memories
+             SET status = 'superseded'
+             WHERE memory_id = ?",
             )
             .bind(previous_id)
             .execute(&mut *tx)
@@ -1014,28 +1001,13 @@ impl SqliteStorage {
             .map_err(storage_error)?;
         }
 
-        sqlx::query(
-            "INSERT INTO engineering_memory_receipts (
-                receipt_id, work_item_id, memory_id, content_hash, write_status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&receipt.receipt_id)
-        .bind(&receipt.work_item_id)
-        .bind(&receipt.memory_id)
-        .bind(&receipt.content_hash)
-        .bind(&receipt.write_status)
-        .bind(&receipt.created_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage_error)?;
-
         tx.commit().await.map_err(storage_error)?;
 
         Ok(StoredEngineeringMemory {
             memory,
             content_hash: hash,
             superseded_by: None,
-            receipt: Some(receipt),
+            receipt: None,
             duplicate: false,
         })
     }
@@ -1049,7 +1021,8 @@ impl SqliteStorage {
         validate_identifier(work_item_id, "work_item_id", MAX_WORK_ITEM_ID_BYTES)?;
 
         let row = sqlx::query(
-            "SELECT * FROM engineering_memories WHERE work_item_id = ? AND memory_id = ?",
+            "SELECT * FROM engineering_memories
+         WHERE work_item_id = ? AND memory_id = ?",
         )
         .bind(work_item_id)
         .bind(memory_id)
@@ -1063,10 +1036,11 @@ impl SqliteStorage {
 
         let memory = decode_memory(&row)?;
         let content_hash: String = row.try_get("content_hash").map_err(storage_error)?;
-        let receipt = get_receipt(self.pool(), work_item_id, &content_hash).await?;
 
         let superseded_by = sqlx::query_scalar::<_, String>(
-            "SELECT memory_id FROM engineering_memories WHERE work_item_id = ? AND supersedes = ?",
+            "SELECT memory_id
+         FROM engineering_memories
+         WHERE work_item_id = ? AND supersedes = ?",
         )
         .bind(work_item_id)
         .bind(memory_id)
@@ -1078,7 +1052,7 @@ impl SqliteStorage {
             memory,
             content_hash,
             superseded_by,
-            receipt,
+            receipt: None,
             duplicate: false,
         }))
     }
@@ -1113,11 +1087,11 @@ impl SqliteStorage {
 
         let rows = sqlx::query(
             "SELECT * FROM engineering_memories
-             WHERE work_item_id = ?
-               AND (? IS NULL OR memory_type = ?)
-               AND (? IS NULL OR status = ?)
-             ORDER BY captured_at DESC, memory_id ASC
-             LIMIT ? OFFSET ?",
+         WHERE work_item_id = ?
+           AND (? IS NULL OR memory_type = ?)
+           AND (? IS NULL OR status = ?)
+         ORDER BY captured_at DESC, memory_id ASC
+         LIMIT ? OFFSET ?",
         )
         .bind(work_item_id)
         .bind(filter.memory_type.map(MemoryType::as_str))
@@ -1135,10 +1109,11 @@ impl SqliteStorage {
         for row in rows {
             let memory = decode_memory(&row)?;
             let content_hash: String = row.try_get("content_hash").map_err(storage_error)?;
-            let receipt = get_receipt(self.pool(), work_item_id, &content_hash).await?;
 
             let superseded_by = sqlx::query_scalar::<_, String>(
-                "SELECT memory_id FROM engineering_memories WHERE work_item_id = ? AND supersedes = ?",
+                "SELECT memory_id
+             FROM engineering_memories
+             WHERE work_item_id = ? AND supersedes = ?",
             )
             .bind(work_item_id)
             .bind(&memory.memory_id)
@@ -1150,7 +1125,7 @@ impl SqliteStorage {
                 memory,
                 content_hash,
                 superseded_by,
-                receipt,
+                receipt: None,
                 duplicate: false,
             });
         }
@@ -1165,13 +1140,14 @@ impl SqliteStorage {
         request_id: &str,
         request_digest: &str,
         scope_key: &str,
-        memory: EngineeringMemory,
+        mut memory: EngineeringMemory,
     ) -> Result<(EngineeringMemory, StoreReceipt, bool), EngineeringMemoryError> {
         if request_id.trim().is_empty() || request_id.len() > 128 {
             return Err(EngineeringMemoryError::InvalidMemory(
                 "request_id must contain 1..=128 UTF-8 bytes".into(),
             ));
         }
+
         for (name, value) in [("request_digest", request_digest), ("scope_key", scope_key)] {
             if value.len() != 64
                 || !value
@@ -1184,27 +1160,37 @@ impl SqliteStorage {
             }
         }
 
+        // Replay is checked before generating a new identity. The original record's
+        // memory_id is returned unchanged; no UUID is generated on this path.
+        match self
+            .get_store_receipt(request_id, request_digest, scope_key)
+            .await
+        {
+            Ok(Some(receipt)) => {
+                let existing = self
+                    .get_typed_record(&receipt.work_item_id, &receipt.memory_id)
+                    .await?
+                    .ok_or_else(|| {
+                        EngineeringMemoryError::Storage(
+                            "receipt exists but its memory record is missing".into(),
+                        )
+                    })?;
+                return Ok((existing, receipt, true));
+            }
+            Ok(None) => {}
+            Err(EngineeringMemoryError::ReceiptIdentityMismatch(message)) => {
+                return Err(EngineeringMemoryError::IdempotencyConflict(message));
+            }
+            Err(error) => return Err(error),
+        }
+
+        // V2-TM-02: the MA generates the identity. The caller's memory_id is never
+        // persisted or used to select a record identity.
+        memory.memory_id = Uuid::new_v4().to_string();
         memory.validate_for_create()?;
+
         let content_hash = memory.content_hash()?;
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-
-        // 先做只读身份检查。SQLite 写事务仍会在 INSERT 唯一键竞争后复核。
-        if let Some(receipt) = self.get_store_receipt(request_id).await? {
-            if receipt.scope_key != scope_key || receipt.request_digest != request_digest {
-                return Err(EngineeringMemoryError::IdempotencyConflict(
-                    "request_id already exists with a different scope_key or request_digest".into(),
-                ));
-            }
-            let existing = self
-                .get_typed_record(&receipt.work_item_id, &receipt.memory_id)
-                .await?
-                .ok_or_else(|| {
-                    EngineeringMemoryError::Storage(
-                        "receipt exists but its memory record is missing".into(),
-                    )
-                })?;
-            return Ok((existing, receipt, true));
-        }
 
         let mut tx = self.pool().begin().await.map_err(storage_error)?;
 
@@ -1213,6 +1199,7 @@ impl SqliteStorage {
             data: memory.data.clone(),
         })
         .map_err(|e| EngineeringMemoryError::Serialization(e.to_string()))?;
+
         let metadata_json = serde_json::to_string(&memory.metadata)
             .map_err(|e| EngineeringMemoryError::Serialization(e.to_string()))?;
 
@@ -1248,7 +1235,8 @@ impl SqliteStorage {
 
         if let Some(previous_id) = &memory.supersedes {
             let previous = sqlx::query(
-                "SELECT work_item_id, memory_type FROM engineering_memories WHERE memory_id = ?",
+                "SELECT work_item_id, memory_type
+                 FROM engineering_memories WHERE memory_id = ?",
             )
             .bind(previous_id)
             .fetch_optional(&mut *tx)
@@ -1271,7 +1259,8 @@ impl SqliteStorage {
             }
 
             sqlx::query(
-                "UPDATE engineering_memories SET status = 'superseded' WHERE memory_id = ?",
+                "UPDATE engineering_memories
+                 SET status = 'superseded' WHERE memory_id = ?",
             )
             .bind(previous_id)
             .execute(&mut *tx)
@@ -1306,12 +1295,15 @@ impl SqliteStorage {
         .await;
 
         if let Err(error) = insert_receipt {
-            // 任何唯一键竞争都先回滚，再按 request_id 重读。
-            // 只有三元组完全相等才是 replay；其他唯一键错误不能伪装成 replay。
             let _ = tx.rollback().await;
 
-            if let Some(existing) = self.get_store_receipt(request_id).await? {
-                if existing.scope_key == scope_key && existing.request_digest == request_digest {
+            // Re-read after rollback to resolve a concurrent request_id race.
+            // Only the exact complete identity is a replay.
+            match self
+                .get_store_receipt(request_id, request_digest, scope_key)
+                .await
+            {
+                Ok(Some(existing)) => {
                     let existing_memory = self
                         .get_typed_record(&existing.work_item_id, &existing.memory_id)
                         .await?
@@ -1322,34 +1314,52 @@ impl SqliteStorage {
                         })?;
                     return Ok((existing_memory, existing, true));
                 }
-                return Err(EngineeringMemoryError::IdempotencyConflict(
-                    "request_id was concurrently committed with a different identity".into(),
-                ));
+                Err(EngineeringMemoryError::ReceiptIdentityMismatch(message)) => {
+                    return Err(EngineeringMemoryError::IdempotencyConflict(message));
+                }
+                Ok(None) => return Err(storage_error(error)),
+                Err(other) => return Err(other),
             }
-
-            return Err(storage_error(error));
         }
 
         tx.commit().await.map_err(storage_error)?;
-
         Ok((memory, receipt, false))
     }
 
     pub async fn get_store_receipt(
         &self,
         request_id: &str,
+        request_digest: &str,
+        scope_key: &str,
     ) -> Result<Option<StoreReceipt>, EngineeringMemoryError> {
         let row = sqlx::query(
             "SELECT request_id, request_digest, scope_key, memory_id,
                     work_item_id, content_hash, created_at
-             FROM store_receipts WHERE request_id = ?",
+             FROM store_receipts
+             WHERE request_id = ?",
         )
         .bind(request_id)
         .fetch_optional(self.pool())
         .await
         .map_err(storage_error)?;
 
-        row.map(decode_store_receipt).transpose()
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let receipt = decode_store_receipt(row)?;
+
+        if receipt.request_id != request_id
+            || receipt.request_digest != request_digest
+            || receipt.scope_key != scope_key
+        {
+            return Err(EngineeringMemoryError::ReceiptIdentityMismatch(
+                "the supplied request_id, request_digest and scope_key do not identify this receipt"
+                    .into(),
+            ));
+        }
+
+        Ok(Some(receipt))
     }
 
     pub async fn get_typed_record(
@@ -1439,64 +1449,6 @@ impl SqliteStorage {
 
         rows.iter().map(decode_memory).collect()
     }
-
-    /// Find the durable receipt for a WorkItem/content hash pair.
-    pub async fn get_engineering_memory_receipt(
-        &self,
-        work_item_id: &str,
-        content_hash: &str,
-    ) -> Result<Option<EngineeringMemoryReceipt>, EngineeringMemoryError> {
-        get_receipt(self.pool(), work_item_id, content_hash).await
-    }
-}
-
-async fn get_receipt(
-    pool: &SqlitePool,
-    work_item_id: &str,
-    content_hash: &str,
-) -> Result<Option<EngineeringMemoryReceipt>, EngineeringMemoryError> {
-    let row = sqlx::query(
-        "SELECT receipt_id, work_item_id, memory_id, content_hash, write_status, created_at
-         FROM engineering_memory_receipts WHERE work_item_id = ? AND content_hash = ?",
-    )
-    .bind(work_item_id)
-    .bind(content_hash)
-    .fetch_optional(pool)
-    .await
-    .map_err(storage_error)?;
-
-    row.map(decode_receipt).transpose()
-}
-
-async fn get_receipt_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    work_item_id: &str,
-    content_hash: &str,
-) -> Result<Option<EngineeringMemoryReceipt>, EngineeringMemoryError> {
-    let row = sqlx::query(
-        "SELECT receipt_id, work_item_id, memory_id, content_hash, write_status, created_at
-         FROM engineering_memory_receipts WHERE work_item_id = ? AND content_hash = ?",
-    )
-    .bind(work_item_id)
-    .bind(content_hash)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(storage_error)?;
-
-    row.map(decode_receipt).transpose()
-}
-
-fn decode_receipt(
-    row: sqlx::sqlite::SqliteRow,
-) -> Result<EngineeringMemoryReceipt, EngineeringMemoryError> {
-    Ok(EngineeringMemoryReceipt {
-        receipt_id: row.try_get("receipt_id").map_err(storage_error)?,
-        work_item_id: row.try_get("work_item_id").map_err(storage_error)?,
-        memory_id: row.try_get("memory_id").map_err(storage_error)?,
-        content_hash: row.try_get("content_hash").map_err(storage_error)?,
-        write_status: row.try_get("write_status").map_err(storage_error)?,
-        created_at: row.try_get("created_at").map_err(storage_error)?,
-    })
 }
 
 fn normalize_nfc(value: &Value) -> Result<Value, EngineeringMemoryError> {

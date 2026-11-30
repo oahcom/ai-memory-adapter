@@ -133,29 +133,241 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         // Keep this DDL inside the same BEGIN IMMEDIATE transaction as
         // the legacy schema migration so a failure rolls back both changes.
 
-    let old_receipt_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master
-         WHERE type = 'table' AND name = 'engineering_memory_receipts'",
+    // Typed engineering memory is an additive v0.2 migration.
+    // This code must remain inside the existing BEGIN IMMEDIATE transaction.
+    // Do not COMMIT between the legacy-table rename and the final checks.
+
+    // 归档回执自检：区分全新库、首次迁移、已迁移库及异常组合。
+    let source_receipts_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM sqlite_master
+             WHERE type = 'table' AND name = 'engineering_memory_receipts'
+         )",
     )
     .fetch_one(&mut *connection)
     .await
     .map_err(storage_error)?;
 
-    let old_receipt_rows: i64 = if old_receipt_count == 1 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memory_receipts")
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(storage_error)?
+    let legacy_receipts_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM sqlite_master
+             WHERE type = 'table' AND name = 'engineering_memory_receipts_legacy'
+         )",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(storage_error)?;
+
+    let legacy_meta_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM sqlite_master
+             WHERE type = 'table' AND name = 'engineering_memory_receipts_legacy_meta'
+         )",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(storage_error)?;
+
+    let recorded_rows: i64 = if legacy_meta_exists {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM engineering_memory_receipts_legacy_meta",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(storage_error)?
     } else {
         0
     };
 
-    // 先删除旧 receipt 表，解除它对 engineering_memories 的外键依赖。
-    // 旧 receipt 缺少 request identity，不能伪造 request_id/request_digest。
-    sqlx::query("DROP TABLE IF EXISTS engineering_memory_receipts")
+    // 状态 1：旧表与归档表同时存在，说明迁移状态不确定，拒绝继续。
+    if source_receipts_exists && legacy_receipts_exists {
+        return Err(AdapterError::Storage(
+            "receipt archive state invalid: both engineering_memory_receipts and \
+             engineering_memory_receipts_legacy exist"
+                .into(),
+        ));
+    }
+
+    // 状态 2：全新库。三个对象均不存在，不创建归档表，也不写审计记录。
+    if !source_receipts_exists && !legacy_receipts_exists && recorded_rows == 0 {
+        // No legacy receipt data exists; nothing to archive or audit.
+    } else if source_receipts_exists {
+        // 首次迁移：有旧表、无归档表，且不能已有审计记录。
+        if recorded_rows != 0 {
+            return Err(AdapterError::Storage(format!(
+                "receipt archive state invalid: source table exists but \
+                 legacy audit already has {recorded_rows} row(s)"
+            )));
+        }
+
+        // 在 RENAME 前保留源表快照，用于双向 EXCEPT 校验。
+        sqlx::query("DROP TABLE IF EXISTS temp.engineering_memory_receipts_snapshot")
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE TEMP TABLE engineering_memory_receipts_snapshot AS
+             SELECT receipt_id, work_item_id, memory_id, content_hash,
+                    write_status, created_at
+             FROM engineering_memory_receipts",
+        )
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+
+        let expected_legacy_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM engineering_memory_receipts_snapshot",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        // 原表改名归档；不丢弃任何历史回执。
+        sqlx::query(
+            "ALTER TABLE engineering_memory_receipts
+             RENAME TO engineering_memory_receipts_legacy",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        // 审计表只在确实发生归档时创建。
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS engineering_memory_receipts_legacy_meta (
+                archive_name TEXT PRIMARY KEY NOT NULL,
+                row_count INTEGER NOT NULL CHECK(row_count >= 0)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "INSERT INTO engineering_memory_receipts_legacy_meta
+                (archive_name, row_count)
+             VALUES ('engineering_memory_receipts_legacy', ?)",
+        )
+        .bind(expected_legacy_rows)
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        let archived_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM engineering_memory_receipts_legacy",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        if archived_rows != expected_legacy_rows {
+            return Err(AdapterError::Storage(format!(
+                "receipt archive row count mismatch after rename: \
+                 snapshot={expected_legacy_rows}, archived={archived_rows}"
+            )));
+        }
+
+        // 双向 EXCEPT：同时检查归档表没有丢行，也没有多出或改变的行。
+        let missing_from_archive: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM (
+                 SELECT receipt_id, work_item_id, memory_id, content_hash,
+                        write_status, created_at
+                 FROM engineering_memory_receipts_snapshot
+                 EXCEPT
+                 SELECT receipt_id, work_item_id, memory_id, content_hash,
+                        write_status, created_at
+                 FROM engineering_memory_receipts_legacy
+             )",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        let extra_in_archive: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM (
+                 SELECT receipt_id, work_item_id, memory_id, content_hash,
+                        write_status, created_at
+                 FROM engineering_memory_receipts_legacy
+                 EXCEPT
+                 SELECT receipt_id, work_item_id, memory_id, content_hash,
+                        write_status, created_at
+                 FROM engineering_memory_receipts_snapshot
+             )",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        if missing_from_archive != 0 || extra_in_archive != 0 {
+            return Err(AdapterError::Storage(format!(
+                "receipt archive content mismatch: \
+                 missing_from_archive={missing_from_archive}, \
+                 extra_in_archive={extra_in_archive}"
+            )));
+        }
+
+        sqlx::query("DROP TABLE temp.engineering_memory_receipts_snapshot")
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+    } else {
+        // 状态 3：旧表不存在但归档表存在，必须有且仅有一条审计记录。
+        if !legacy_receipts_exists {
+            return Err(AdapterError::Storage(format!(
+                "receipt archive state invalid: audit has {recorded_rows} row(s) \
+                 but engineering_memory_receipts_legacy is missing"
+            )));
+        }
+
+        if !legacy_meta_exists || recorded_rows == 0 {
+            return Err(AdapterError::Storage(
+                "receipt archive state invalid: engineering_memory_receipts_legacy \
+                 exists but its audit record is missing"
+                    .into(),
+            ));
+        }
+
+        if recorded_rows != 1 {
+            return Err(AdapterError::Storage(format!(
+                "receipt archive state invalid: expected exactly one audit row, \
+                 found {recorded_rows}"
+            )));
+        }
+
+        let audit_row = sqlx::query(
+            "SELECT archive_name, row_count
+             FROM engineering_memory_receipts_legacy_meta",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        let archive_name: String = audit_row.try_get("archive_name").map_err(storage_error)?;
+        let expected_legacy_rows: i64 =
+            audit_row.try_get("row_count").map_err(storage_error)?;
+
+        if archive_name != "engineering_memory_receipts_legacy" {
+            return Err(AdapterError::Storage(format!(
+                "receipt archive state invalid: unexpected audit archive_name={archive_name}"
+            )));
+        }
+
+        let archived_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM engineering_memory_receipts_legacy",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        if archived_rows != expected_legacy_rows {
+            return Err(AdapterError::Storage(format!(
+                "receipt archive row count mismatch on reopen: \
+                 audit={expected_legacy_rows}, archived={archived_rows}"
+            )));
+        }
+    }
+
+    // 后续迁移继续执行；全新库不会被强制要求存在 legacy 归档表或审计行。
 
     let memory_columns = sqlx::query("PRAGMA table_info(engineering_memories)")
         .fetch_all(&mut *connection)
@@ -170,52 +382,34 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
             .await
             .map_err(storage_error)?;
 
-        let has_legacy_unique = indexes.iter().any(|row| {
-            let unique: i64 = row.try_get("unique").unwrap_or(0);
-            if unique != 1 {
-                return false;
-            }
-            let name: String = row.try_get("name").unwrap_or_default();
-            // SQLite autoindex 名称不稳定；用 index_info 精确识别列组合。
-            name.starts_with("sqlite_autoindex_")
-        });
-
         let mut has_work_item_content_unique = false;
-        if has_legacy_unique {
-            for row in indexes {
-                let name: String = row.try_get("name").unwrap_or_default();
-                let unique: i64 = row.try_get("unique").unwrap_or(0);
-                if unique != 1 {
-                    continue;
-                }
 
-                let escaped = name.replace('"', "\"\"");
-                let info = sqlx::query(&format!("PRAGMA index_info(\"{escaped}\")"))
-                    .fetch_all(&mut *connection)
-                    .await
-                    .map_err(storage_error)?;
+        for row in indexes {
+            let name: String = row.try_get("name").map_err(storage_error)?;
+            let unique: i64 = row.try_get("unique").map_err(storage_error)?;
+            if unique != 1 {
+                continue;
+            }
 
-                let mut names = info
-                    .iter()
-                    .filter_map(|r| r.try_get::<String, _>("name").ok())
-                    .collect::<Vec<_>>();
-                names.sort();
+            let escaped = name.replace('"', "\"\"");
+            let info = sqlx::query(&format!("PRAGMA index_info(\"{escaped}\")"))
+                .fetch_all(&mut *connection)
+                .await
+                .map_err(storage_error)?;
 
-                if names == vec!["content_hash".to_owned(), "work_item_id".to_owned()] {
-                    has_work_item_content_unique = true;
-                    break;
-                }
+            let mut names = info
+                .iter()
+                .filter_map(|r| r.try_get::<String, _>("name").ok())
+                .collect::<Vec<_>>();
+            names.sort();
+
+            if names == vec!["content_hash".to_owned(), "work_item_id".to_owned()] {
+                has_work_item_content_unique = true;
+                break;
             }
         }
 
         if has_work_item_content_unique {
-            // 重建顺序：
-            // 1. 已删除旧 receipt 外键表；
-            // 2. 删除旧索引，避免重命名后索引名称冲突；
-            // 3. 创建无 content_hash 唯一约束的新表；
-            // 4. 原样复制数据；
-            // 5. 行数校验；
-            // 6. 删除旧表并重建普通索引。
             sqlx::query("DROP INDEX IF EXISTS idx_eng_memory_work_item_type_status")
                 .execute(&mut *connection)
                 .await
@@ -297,10 +491,13 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
                 .await
                 .map_err(storage_error)?;
 
-            sqlx::query("ALTER TABLE engineering_memories_new RENAME TO engineering_memories")
-                .execute(&mut *connection)
-                .await
-                .map_err(storage_error)?;
+            sqlx::query(
+                "ALTER TABLE engineering_memories_new
+                 RENAME TO engineering_memories",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
         }
     } else {
         sqlx::query(
@@ -333,7 +530,7 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .map_err(storage_error)?;
     }
 
-    // 普通索引不承担内容去重语义。
+    // Ordinary indexes only; content_hash is deliberately not unique.
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_eng_memory_work_item_type_status
          ON engineering_memories(work_item_id, memory_type, status, memory_id)",
@@ -358,8 +555,9 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
     .await
     .map_err(storage_error)?;
 
-    // 新回执身份：request_id 全局唯一；scope_key/request_id 复合唯一；
-    // memory_id 唯一；content_hash 明确不设唯一约束。
+    // request_id is globally unique. Reuse from any other scope conflicts.
+    // No composite UNIQUE(scope_key, request_id): request_id PRIMARY KEY already
+    // enforces the global uniqueness requirement. memory_id is also unique.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS store_receipts (
             request_id TEXT PRIMARY KEY NOT NULL,
@@ -369,7 +567,6 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
             work_item_id TEXT NOT NULL,
             content_hash TEXT NOT NULL,
             created_at TEXT NOT NULL,
-            UNIQUE(scope_key, request_id),
             FOREIGN KEY(memory_id)
                 REFERENCES engineering_memories(memory_id)
         )",
@@ -385,85 +582,6 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
     .execute(&mut *connection)
     .await
     .map_err(storage_error)?;
-
-    // 旧回执已明确 DROP。确认 DROP 后行数为零，防止迁移过程遗漏旧表。
-    let remaining_old_receipt_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master
-         WHERE type = 'table' AND name = 'engineering_memory_receipts'",
-    )
-    .fetch_one(&mut *connection)
-    .await
-    .map_err(storage_error)?;
-
-    if remaining_old_receipt_rows != 0 {
-        return Err(AdapterError::Storage(
-            "legacy engineering_memory_receipts table still exists after migration".into(),
-        ));
-    }
-
-    // PRAGMA 自检：无旧内容唯一索引，新表唯一键及外键必须存在。
-    let memory_indexes = sqlx::query("PRAGMA index_list(engineering_memories)")
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(storage_error)?;
-
-    for index in memory_indexes {
-        let name: String = index.try_get("name").map_err(storage_error)?;
-        let unique: i64 = index.try_get("unique").map_err(storage_error)?;
-        if unique == 1 {
-            let escaped = name.replace('"', "\"\"");
-            let info = sqlx::query(&format!("PRAGMA index_info(\"{escaped}\")"))
-                .fetch_all(&mut *connection)
-                .await
-                .map_err(storage_error)?;
-            let mut columns = info
-                .iter()
-                .filter_map(|r| r.try_get::<String, _>("name").ok())
-                .collect::<Vec<_>>();
-            columns.sort();
-            if columns == vec!["content_hash".to_owned(), "work_item_id".to_owned()] {
-                return Err(AdapterError::Storage(
-                    "legacy UNIQUE(work_item_id, content_hash) remains".into(),
-                ));
-            }
-        }
-    }
-
-    let receipt_columns = sqlx::query("PRAGMA table_info(store_receipts)")
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(storage_error)?;
-    let required_receipt_columns = [
-        "request_id",
-        "request_digest",
-        "scope_key",
-        "memory_id",
-        "work_item_id",
-        "content_hash",
-        "created_at",
-    ];
-    for required in required_receipt_columns {
-        if !receipt_columns
-            .iter()
-            .any(|r| r.try_get::<String, _>("name").is_ok_and(|n| n == required))
-        {
-            return Err(AdapterError::Storage(format!(
-                "store_receipts missing required column {required}"
-            )));
-        }
-    }
-
-    let foreign_keys = sqlx::query("PRAGMA foreign_key_check")
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(storage_error)?;
-    if !foreign_keys.is_empty() {
-        return Err(AdapterError::Storage(
-            "foreign_key_check failed after typed-memory migration".into(),
-        ));
-    }
-
-    let _ = old_receipt_rows; // retained for migration diagnostics; legacy rows are intentionally retired.
 
         // Rotation state is authoritative and independent of memories.
         sqlx::query(
