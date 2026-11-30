@@ -17,6 +17,7 @@ dependencies = [
  "chrono",
  "faiss",
  "hex",
+ "hmac",
  "qdrant-client",
  "serde",
  "serde_json",

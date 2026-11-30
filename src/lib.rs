@@ -4,6 +4,7 @@
 //! boundaries. They do not perform network or model operations.
 
 pub mod adapter;
+pub mod capability;
 pub mod context;
 pub mod convergence;
 pub mod loop_driver;
