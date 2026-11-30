@@ -1,0 +1,17 @@
+{
+  "check_runs": [
+    {
+      "id": 142073933224,
+      "name": "test",
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2026-11-30T18:17:50Z",
+      "completed_at": "2026-11-30T18:18:47Z",
+      "details_url": "https://github.com/oahcom/ai-memory-adapter/actions/runs/46482690149/job/142073933224",
+      "head_sha": "858de4c1ac57f5e0066fe7e84efac4ba11a28576",
+      "output": {
+        "annotations_count": 5
+      }
+    }
+  ]
+}
