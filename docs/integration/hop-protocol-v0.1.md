@@ -3800,13 +3800,13 @@ Hop Result 不得包含 `MERGED`、`ESCALATED` 或 `ABANDONED`。`none` 和 `esc
 
 其中：
 
-- `PersistedResult`：Hop Result 已持久化。
+- `PersistedResult`：Hop Result 已持久化，且必须是 §5.3.1.3 定义的合法关闭结果；非终结结果 `blocked` 不得作为 Hop Close Result 持久化，也不得写入 `hop.closed` 事件或终结摘要。
 - `BudgetSettledOrRecoveryOwned`：预算已结算，或未知执行相关 Reservation 仍由 Recovery Controller 持久化接管。
 - `LeaseReleasedOrTransferred`：Lease 已释放，或已通过合法转移交给下一责任主体。
 - `PendingActionsResolved`：不存在未登记的执行请求。
 - `OutboxDurable`：需要发送的结果 Event 已持久化到 Outbox。
 
-当 Recovery Record 为 `open` 时，Hop 可以以 `blocked` 关闭，但不得将相关预算错误地标记为已全部结算。
+当 Recovery Record 为 `open` 时，Hop 必须保持未关闭状态，Action Result 为 Unknown 时对应的 Hop Result 为 `blocked`，并继续由 Recovery Controller 接管相关执行事实与预算 Reservation。只有权威恢复结果确定后，才能依据 §5.3.1.2 的对应 Action 映射提交合法关闭结果；不得以 `blocked` 关闭 Hop，不得将 `hop_result=blocked` 写入关闭事件或终结摘要。
 
 ## 6.6 execution.unknown 的 Hop 处理
 
