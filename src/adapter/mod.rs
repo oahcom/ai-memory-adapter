@@ -1,8 +1,16 @@
 //! Memory adapter contracts and models.
 
+pub mod engineering;
 pub mod error;
 pub mod models;
 
+pub use engineering::{
+    error_fingerprint_v1, next_failure_streak, normalize_error_v1, sha256_hex, AntiPattern,
+    AntiPatternStatus, AttemptOutcome, AttemptRecord, AttemptResult, CiState, ExactAnchor,
+    FailureGroup, FailureStreak, FindingClosure, FindingStatus, Invariant, InvariantSeverity,
+    InvariantStatus, OpenFinding, RecordContent, RecordState, RecordType, Role, Ruling,
+    TrustedActor, TypedRecord, TypedRecordInput, Visibility,
+};
 pub use error::{AdapterError, AdapterResult};
 pub use models::{MemoryEntry, Query};
 
