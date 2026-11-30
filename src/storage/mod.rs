@@ -1,10 +1,15 @@
 //! Storage backends.
 
+pub mod convergence;
 pub mod sqlite;
 mod sqlite_permissions;
 pub mod structured;
 pub mod typed_memory;
 
+pub use convergence::{
+    AnchorReference, ConvergenceHistory, ConvergenceSnapshot, ConvergenceStore, DefectVector,
+    FingerprintOccurrence, FingerprintSummary, FixRoundRecord, FuseEvent, FuseStateSnapshot,
+};
 pub use sqlite::SqliteStorage;
 pub use structured::{
     MemoryRole, StructuredMemory, StructuredMemoryStore, StructuredPrincipal,
