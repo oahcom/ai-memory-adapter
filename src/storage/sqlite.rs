@@ -1807,8 +1807,8 @@ mod tests {
         );
         assert_eq!(
             migrated_names.len(),
-            9,
-            "legacy schema must contain its eight original columns plus work_item_id"
+            10,
+            "legacy schema must contain its eight original columns plus work_item_id and content_hash"
         );
         assert_eq!(
             migrated_names
