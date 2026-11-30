@@ -652,32 +652,21 @@ ON engineering_memories(
 
 OPEN: 是否将 Anchor 字段完全拆成关系列，还是在 `type_data_json` 中保存，需要根据 SQLite 查询需求和迁移成本确定。
 
-### 5.4 engineering_memory_receipts 建议字段
+### 5.4 store_receipts 建议字段
 
 ```sql
-CREATE TABLE engineering_memory_receipts (
+CREATE TABLE IF NOT EXISTS store_receipts (
     receipt_id TEXT PRIMARY KEY NOT NULL,
-
-    work_item_id TEXT NOT NULL,
-
-    memory_id TEXT NOT NULL UNIQUE,
-
-    request_id TEXT NOT NULL,
-
+    request_id TEXT NOT NULL UNIQUE,
     request_digest TEXT NOT NULL,
-
     scope_key TEXT NOT NULL,
-
-    content_hash TEXT NOT NULL,
-
-    write_status TEXT NOT NULL,
-
+    memory_id TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
 
-    UNIQUE(work_item_id, request_id),
+    UNIQUE(scope_key, request_id),
 
     FOREIGN KEY(memory_id)
-        REFERENCES engineering_memories(memory_id)
+        REFERENCES typed_memories(memory_id)
 );
 ```
 
@@ -689,9 +678,9 @@ CREATE TABLE engineering_memory_receipts (
 - 避免写入记录成功但回执丢失；
 - 避免失败事务产生虚假的成功响应。
 
-对应 MA Issue #46。
-
-目前 #46 仍为开放 Issue，不能将该结构描述为已实现功能。
+The earlier PR #46 was closed unmerged and is not the implementation authority
+for the v0.2.1 typed Store receipt contract. The required store_receipts
+implementation remains an M0 acceptance item.
 
 ### 5.5 superseded_by 的处理
 
