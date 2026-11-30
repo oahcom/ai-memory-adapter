@@ -59,6 +59,7 @@ impl Failure {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    let require_capability = capability_required();
     let capability_key_path = match capability_key_path() {
         Ok(path) => path,
         Err(message) => {
@@ -121,6 +122,7 @@ async fn main() {
                     &db_path,
                     &mut storage,
                     capability_key_path.as_deref(),
+                    require_capability,
                 )
                 .await
             }
@@ -223,6 +225,16 @@ fn read_request() -> std::io::Result<String> {
     })
 }
 
+fn capability_required() -> bool {
+    let flag_enabled = std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--require-capability");
+
+    let env_enabled = std::env::var("MA_REQUIRE_CAPABILITY").is_ok_and(|value| value == "1");
+
+    flag_enabled || env_enabled
+}
+
 fn capability_key_path() -> Result<Option<String>, String> {
     let mut args = std::env::args().skip(1);
     let mut from_flag = None;
@@ -249,12 +261,8 @@ fn capability_key_path() -> Result<Option<String>, String> {
             .filter(|value| !value.trim().is_empty()),
     };
 
-    if let Some(path) = &path {
-        if !std::path::Path::new(path).is_absolute() {
-            return Err("capability key file path must be absolute".to_owned());
-        }
-    }
-
+    // Deliberately do not validate or open the key path here.
+    // Legacy v0.1 requests without capability must not depend on key setup.
     Ok(path)
 }
 
@@ -282,6 +290,7 @@ fn database_path() -> Result<String, String> {
                     .ok_or_else(|| "--capability-key-file requires a path argument".to_owned())?;
             }
             other if other.starts_with("--capability-key-file=") => {}
+            "--require-capability" => {}
             other => return Err(format!("unrecognized argument: {other}")),
         }
     }
@@ -334,6 +343,7 @@ async fn handle(
     db_path: &str,
     storage: &mut Option<SqliteStorage>,
     capability_key_path: Option<&str>,
+    require_capability: bool,
 ) -> Value {
     let Some(object) = request.as_object() else {
         return error_response(
@@ -355,17 +365,9 @@ async fn handle(
             ),
         );
     };
-    if version != CONTRACT_VERSION {
-        if version == "0.2" && capability_key_path.is_none() {
-            return error_response(
-                request_id,
-                &Failure::new(
-                    "CAPABILITY_KEY_UNAVAILABLE",
-                    "capability verification key is unavailable",
-                ),
-            );
-        }
 
+    // Contract support is independent of capability-key configuration.
+    if version != CONTRACT_VERSION {
         return error_response(
             request_id,
             &Failure::new(
@@ -374,6 +376,7 @@ async fn handle(
             ),
         );
     }
+
     if request_id.trim().is_empty() {
         return error_response(
             "",
@@ -390,9 +393,22 @@ async fn handle(
         );
     }
 
-    // Optional local deployment policy. Requests without capability follow
-    // the original v0.1 execution path without additional validation.
-    if object.contains_key("capability") {
+    let has_capability = object.contains_key("capability");
+
+    if require_capability && !has_capability {
+        return error_response(
+            request_id,
+            &Failure::new(
+                "CAPABILITY_MISSING",
+                "this deployment requires a capability for every request",
+            ),
+        );
+    }
+
+    // A capability-bearing request is always verified, even when the
+    // deployment is in legacy-compatible mode. Only a request with no
+    // capability and require_capability=false takes the original v0.1 path.
+    if has_capability {
         let Some(key_path) = capability_key_path else {
             return error_response(
                 request_id,
@@ -402,6 +418,16 @@ async fn handle(
                 ),
             );
         };
+
+        if !std::path::Path::new(key_path).is_absolute() {
+            return error_response(
+                request_id,
+                &Failure::new(
+                    "CAPABILITY_KEY_UNAVAILABLE",
+                    "capability verification key is unavailable",
+                ),
+            );
+        }
 
         let key = match std::fs::read(key_path) {
             Ok(key) => key,

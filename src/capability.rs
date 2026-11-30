@@ -1,18 +1,26 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
 
-#[derive(Debug, Deserialize, Serialize)]
+const EXPECTED_ISSUER: &str = "SO";
+const EXPECTED_AUDIENCE: &str = "ma.memory-adapter";
+const SIGNING_DOMAIN: &[u8] = b"MA-CAPABILITY-V1\0";
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capability {
     pub capability_id: String,
+    pub issuer: String,
+    pub audience: String,
+    pub subject: String,
     pub role: String,
     pub work_item_ids: Vec<String>,
+    pub session_ids: Vec<String>,
     pub operations: Vec<String>,
     pub expires_at: u64,
     pub max_spawn_depth: u8,
@@ -32,15 +40,56 @@ impl CapabilityFailure {
     }
 }
 
-#[derive(Serialize)]
-struct SignedCapability<'a> {
-    capability_id: &'a str,
-    role: &'a str,
-    work_item_ids: &'a [String],
-    operations: &'a [String],
-    expires_at: u64,
-    max_spawn_depth: u8,
-    current_spawn_depth: u8,
+fn put_bytes(output: &mut Vec<u8>, value: &[u8]) {
+    output.extend_from_slice(&(value.len() as u64).to_be_bytes());
+    output.extend_from_slice(value);
+}
+
+fn put_string(output: &mut Vec<u8>, value: &str) {
+    put_bytes(output, value.as_bytes());
+}
+
+fn put_string_list(output: &mut Vec<u8>, values: &[String]) {
+    output.extend_from_slice(&(values.len() as u64).to_be_bytes());
+    for value in values {
+        put_string(output, value);
+    }
+}
+
+/// Canonical signing format MA-CAPABILITY-V1:
+///
+/// domain:       ASCII "MA-CAPABILITY-V1\\0"
+/// string:       u64 big-endian byte length, followed by UTF-8 bytes
+/// string list:  u64 big-endian item count, followed by encoded strings
+/// integers:    expires_at u64 BE, max_spawn_depth u8,
+///              current_spawn_depth u8
+///
+/// Field order:
+/// capability_id, issuer, audience, subject, role, work_item_ids,
+/// session_ids, operations, expires_at, max_spawn_depth,
+/// current_spawn_depth.
+///
+/// The signature field is excluded. This format is independent of JSON
+/// serializer behavior and must be implemented identically by the SO issuer.
+pub fn canonical_signing_bytes(capability: &Capability) -> Vec<u8> {
+    let mut output = Vec::with_capacity(512);
+    output.extend_from_slice(SIGNING_DOMAIN);
+
+    put_string(&mut output, &capability.capability_id);
+    put_string(&mut output, &capability.issuer);
+    put_string(&mut output, &capability.audience);
+    put_string(&mut output, &capability.subject);
+    put_string(&mut output, &capability.role);
+
+    put_string_list(&mut output, &capability.work_item_ids);
+    put_string_list(&mut output, &capability.session_ids);
+    put_string_list(&mut output, &capability.operations);
+
+    output.extend_from_slice(&capability.expires_at.to_be_bytes());
+    output.push(capability.max_spawn_depth);
+    output.push(capability.current_spawn_depth);
+
+    output
 }
 
 fn decode_hex(value: &str) -> Option<Vec<u8>> {
@@ -48,32 +97,26 @@ fn decode_hex(value: &str) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut output = Vec::with_capacity(32);
     let bytes = value.as_bytes();
+    let mut output = Vec::with_capacity(32);
 
-    for i in (0..bytes.len()).step_by(2) {
-        let high = (bytes[i] as char).to_digit(16)?;
-        let low = (bytes[i + 1] as char).to_digit(16)?;
-        output.push(((high << 4) | low) as u8);
+    for index in (0..bytes.len()).step_by(2) {
+        let high = match bytes[index] {
+            b'0'..=b'9' => bytes[index] - b'0',
+            b'a'..=b'f' => bytes[index] - b'a' + 10,
+            _ => return None,
+        };
+
+        let low = match bytes[index + 1] {
+            b'0'..=b'9' => bytes[index + 1] - b'0',
+            b'a'..=b'f' => bytes[index + 1] - b'a' + 10,
+            _ => return None,
+        };
+
+        output.push((high << 4) | low);
     }
 
     Some(output)
-}
-
-fn signed_bytes(capability: &Capability) -> Result<Vec<u8>, CapabilityFailure> {
-    let signed = SignedCapability {
-        capability_id: &capability.capability_id,
-        role: &capability.role,
-        work_item_ids: &capability.work_item_ids,
-        operations: &capability.operations,
-        expires_at: capability.expires_at,
-        max_spawn_depth: capability.max_spawn_depth,
-        current_spawn_depth: capability.current_spawn_depth,
-    };
-
-    serde_json::to_vec(&signed).map_err(|_| {
-        CapabilityFailure::new("CAPABILITY_INVALID", "capability serialization failed")
-    })
 }
 
 fn verify_signature(capability: &Capability, key: &[u8]) -> Result<(), CapabilityFailure> {
@@ -87,11 +130,11 @@ fn verify_signature(capability: &Capability, key: &[u8]) -> Result<(), Capabilit
     let signature = decode_hex(&capability.signature).ok_or_else(|| {
         CapabilityFailure::new(
             "CAPABILITY_INVALID",
-            "capability signature must be 64 hexadecimal characters",
+            "capability signature must be 64 lowercase hexadecimal characters",
         )
     })?;
 
-    let bytes = signed_bytes(capability)?;
+    let bytes = canonical_signing_bytes(capability);
 
     let mut mac = HmacSha256::new_from_slice(key).map_err(|_| {
         CapabilityFailure::new("CAPABILITY_INVALID", "capability MAC initialization failed")
@@ -138,7 +181,11 @@ pub fn authorize_request(request: &Value, key: &[u8]) -> Result<(), CapabilityFa
         })?;
 
     if capability.capability_id.trim().is_empty()
+        || capability.issuer.trim().is_empty()
+        || capability.audience.trim().is_empty()
+        || capability.subject.trim().is_empty()
         || capability.work_item_ids.is_empty()
+        || capability.session_ids.is_empty()
         || capability.operations.is_empty()
     {
         return Err(CapabilityFailure::new(
@@ -148,6 +195,20 @@ pub fn authorize_request(request: &Value, key: &[u8]) -> Result<(), CapabilityFa
     }
 
     verify_signature(&capability, key)?;
+
+    if capability.issuer != EXPECTED_ISSUER {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_ISSUER_DENIED",
+            "capability issuer is not trusted",
+        ));
+    }
+
+    if capability.audience != EXPECTED_AUDIENCE {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_AUDIENCE_DENIED",
+            "capability audience does not identify this adapter",
+        ));
+    }
 
     if capability.max_spawn_depth > 1 || capability.current_spawn_depth > capability.max_spawn_depth
     {
@@ -247,6 +308,28 @@ pub fn authorize_request(request: &Value, key: &[u8]) -> Result<(), CapabilityFa
         ));
     }
 
+    let session_id = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            CapabilityFailure::new(
+                "CAPABILITY_SESSION_DENIED",
+                "session_id is required for capability-authorized memory access",
+            )
+        })?;
+
+    if !capability
+        .session_ids
+        .iter()
+        .any(|authorized| authorized == session_id)
+    {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_SESSION_DENIED",
+            "requested session_id is outside capability scope",
+        ));
+    }
+
     match (capability.role.as_str(), operation) {
         ("Worker", "store" | "retrieve") => {}
         ("Reviewer", "retrieve") => {}
@@ -269,10 +352,14 @@ mod tests {
     fn fixed_hmac_sha256_vector_is_verified() {
         let capability: Capability = serde_json::from_value(serde_json::json!({
             "capability_id": "cap-test-001",
+            "issuer": "SO",
+            "audience": "ma.memory-adapter",
+            "subject": "worker-001",
             "role": "Worker",
             "work_item_ids": [
                 "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
             ],
+            "session_ids": ["s001"],
             "operations": [
                 "memory.store",
                 "memory.retrieve"
@@ -280,13 +367,41 @@ mod tests {
             "expires_at": 4102444800u64,
             "max_spawn_depth": 0,
             "current_spawn_depth": 0,
-            "signature": "071c446dd2b7e70369aa9ca909b18bbcb326e9598ccba380d433445b698466d6"
+            "signature": "a8fb496b9595793017ff37d3cec609d18951ce3fc638be67bc8fbc5bbdaad72c"
         }))
         .expect("fixed test capability must deserialize");
 
         assert!(verify_signature(&capability, b"0123456789abcdef0123456789abcdef").is_ok());
         assert_eq!(
             verify_signature(&capability, b"wrong-test-key")
+                .err()
+                .map(|error| error.code),
+            Some("CAPABILITY_INVALID")
+        );
+    }
+
+    #[test]
+    fn uppercase_signature_hex_is_rejected() {
+        let mut capability: Capability = serde_json::from_value(serde_json::json!({
+            "capability_id": "cap-test-001",
+            "issuer": "SO",
+            "audience": "ma.memory-adapter",
+            "subject": "worker-001",
+            "role": "Worker",
+            "work_item_ids": ["wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],
+            "session_ids": ["s001"],
+            "operations": ["memory.retrieve"],
+            "expires_at": 4102444800u64,
+            "max_spawn_depth": 0,
+            "current_spawn_depth": 0,
+            "signature": "a8fb496b9595793017ff37d3cec609d18951ce3fc638be67bc8fbc5bbdaad72c"
+        }))
+        .expect("test capability must deserialize");
+
+        capability.signature = capability.signature.to_uppercase();
+
+        assert_eq!(
+            verify_signature(&capability, b"0123456789abcdef0123456789abcdef")
                 .err()
                 .map(|error| error.code),
             Some("CAPABILITY_INVALID")

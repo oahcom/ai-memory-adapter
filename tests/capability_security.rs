@@ -4,16 +4,18 @@ use std::{
     process::{Command, Stdio},
 };
 
+use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
+use sha2::Sha256;
 use uuid::Uuid;
+
+use ai_memory_adapter::capability::{canonical_signing_bytes, Capability};
+
+type HmacSha256 = Hmac<Sha256>;
 
 const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
 const WI_A: &str = "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const WI_B: &str = "wi_bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-
-const WORKER_SIGNATURE: &str = "071c446dd2b7e70369aa9ca909b18bbcb326e9598ccba380d433445b698466d6";
-
-const REVIEWER_SIGNATURE: &str = "e1bac1c8dedb118bced0390176bb28a6ea6190ba0c99904f0cd463313a626665";
 
 struct TemporaryFiles {
     paths: Vec<PathBuf>,
@@ -41,23 +43,47 @@ impl Drop for TemporaryFiles {
     }
 }
 
+fn sign_capability(mut value: Value) -> Value {
+    value["signature"] = json!("0".repeat(64));
+
+    let capability: Capability =
+        serde_json::from_value(value.clone()).expect("capability fixture must deserialize");
+    let bytes = canonical_signing_bytes(&capability);
+
+    let mut mac = HmacSha256::new_from_slice(KEY).expect("test key must be accepted");
+    mac.update(&bytes);
+    let signature = mac.finalize().into_bytes();
+
+    let encoded = signature
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+
+    value["signature"] = json!(encoded);
+    value
+}
+
 fn capability(role: &str) -> Value {
-    let (operations, signature) = if role == "Reviewer" {
-        (json!(["memory.retrieve"]), REVIEWER_SIGNATURE)
+    let (operations, subject) = if role == "Reviewer" {
+        (json!(["memory.retrieve"]), "reviewer-001")
     } else {
-        (json!(["memory.store", "memory.retrieve"]), WORKER_SIGNATURE)
+        (json!(["memory.store", "memory.retrieve"]), "worker-001")
     };
 
-    json!({
+    sign_capability(json!({
         "capability_id": "cap-test-001",
+        "issuer": "SO",
+        "audience": "ma.memory-adapter",
+        "subject": subject,
         "role": role,
         "work_item_ids": [WI_A],
+        "session_ids": ["s001"],
         "operations": operations,
         "expires_at": 4102444800u64,
         "max_spawn_depth": 0,
         "current_spawn_depth": 0,
-        "signature": signature
-    })
+        "signature": ""
+    }))
 }
 
 fn request(operation: &str, payload: Value, role: &str) -> Value {
@@ -70,7 +96,7 @@ fn request(operation: &str, payload: Value, role: &str) -> Value {
     })
 }
 
-fn invoke(request: &Value, with_key: bool) -> Value {
+fn invoke_with_options(request: &Value, with_key: bool, require_capability: bool) -> Value {
     let mut files = TemporaryFiles::new();
 
     let db = files.create("database.sqlite3");
@@ -90,6 +116,10 @@ fn invoke(request: &Value, with_key: bool) -> Value {
 
     if with_key {
         command.arg("--capability-key-file").arg(&key_path);
+    }
+
+    if require_capability {
+        command.arg("--require-capability");
     }
 
     let mut child = command.spawn().expect("binary must start");
@@ -113,6 +143,10 @@ fn invoke(request: &Value, with_key: bool) -> Value {
     );
 
     serde_json::from_slice(&output.stdout).expect("stdout must contain JSON")
+}
+
+fn invoke(request: &Value, with_key: bool) -> Value {
+    invoke_with_options(request, with_key, false)
 }
 
 fn assert_error(response: &Value, expected: &str) {
@@ -200,7 +234,7 @@ fn rejects_reviewer_store() {
             "store",
             json!({
                 "work_item_id": WI_A,
-                "session_id": "s-reviewer",
+                "session_id": "s001",
                 "content": "review result"
             }),
             "Reviewer",
@@ -277,4 +311,131 @@ fn v01_requests_preserve_existing_behavior() {
     assert_eq!(response["ok"], true);
     assert!(response["result"]["entries"].is_array());
     assert_eq!(response["result"]["entries_included"], 0);
+}
+
+#[test]
+fn rejects_missing_capability_when_required() {
+    let request = json!({
+        "contract_version": "0.1",
+        "request_id": "missing-capability",
+        "operation": "retrieve",
+        "payload": {
+            "work_item_id": WI_A,
+            "query": "test"
+        }
+    });
+
+    let response = invoke_with_options(&request, false, true);
+    assert_error(&response, "CAPABILITY_MISSING");
+}
+
+#[test]
+fn rejects_cross_session_store() {
+    let response = invoke(
+        &request(
+            "store",
+            json!({
+                "work_item_id": WI_A,
+                "session_id": "s002",
+                "content": "unauthorized session"
+            }),
+            "Worker",
+        ),
+        true,
+    );
+
+    assert_error(&response, "CAPABILITY_SESSION_DENIED");
+}
+
+#[test]
+fn rejects_cross_session_retrieve() {
+    let response = invoke(
+        &request(
+            "retrieve",
+            json!({
+                "work_item_id": WI_A,
+                "session_id": "s002",
+                "query": "unauthorized session",
+                "limit": 10
+            }),
+            "Worker",
+        ),
+        true,
+    );
+
+    assert_error(&response, "CAPABILITY_SESSION_DENIED");
+}
+
+#[test]
+fn rejects_untrusted_issuer_and_wrong_audience() {
+    let mut wrong_issuer = capability("Worker");
+    wrong_issuer["issuer"] = json!("untrusted");
+    wrong_issuer = sign_capability(wrong_issuer);
+
+    let mut issuer_request = json!({
+        "contract_version": "0.1",
+        "request_id": "wrong-issuer",
+        "operation": "retrieve",
+        "payload": {
+            "work_item_id": WI_A,
+            "session_id": "s001",
+            "query": "test"
+        },
+        "capability": wrong_issuer
+    });
+
+    let issuer_response = invoke(&issuer_request, true);
+    assert_error(&issuer_response, "CAPABILITY_ISSUER_DENIED");
+
+    let mut wrong_audience = capability("Worker");
+    wrong_audience["audience"] = json!("other.service");
+    wrong_audience = sign_capability(wrong_audience);
+
+    issuer_request["request_id"] = json!("wrong-audience");
+    issuer_request["capability"] = wrong_audience;
+
+    let audience_response = invoke(&issuer_request, true);
+    assert_error(&audience_response, "CAPABILITY_AUDIENCE_DENIED");
+}
+
+#[test]
+fn rejects_uppercase_signature_encoding() {
+    let mut cap = capability("Worker");
+    let signature = cap["signature"]
+        .as_str()
+        .expect("signature must be a string")
+        .to_uppercase();
+    cap["signature"] = json!(signature);
+
+    let request = json!({
+        "contract_version": "0.1",
+        "request_id": "uppercase-signature",
+        "operation": "retrieve",
+        "payload": {
+            "work_item_id": WI_A,
+            "session_id": "s001",
+            "query": "test"
+        },
+        "capability": cap
+    });
+
+    let response = invoke(&request, true);
+    assert_error(&response, "CAPABILITY_INVALID");
+}
+
+#[test]
+fn unsupported_v02_is_independent_of_key_configuration() {
+    let request = json!({
+        "contract_version": "0.2",
+        "request_id": "unsupported-version",
+        "operation": "retrieve",
+        "payload": {
+            "work_item_id": WI_A,
+            "session_id": "s001",
+            "query": "test"
+        }
+    });
+
+    let response = invoke(&request, false);
+    assert_error(&response, "UNSUPPORTED_VERSION");
 }
