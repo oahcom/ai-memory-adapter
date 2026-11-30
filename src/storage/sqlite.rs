@@ -54,8 +54,6 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .await
         .map_err(storage_error)?;
 
-        // This check intentionally happens after BEGIN IMMEDIATE. Another process
-        // may have migrated while this connection was waiting for the write lock.
         let columns = sqlx::query("PRAGMA table_info(memories)")
             .fetch_all(&mut *connection)
             .await
@@ -71,32 +69,37 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
             #[cfg(test)]
             {
                 if let Some(hook) = crate::test_support::schema_migration_hook() {
-                    hook("after_alter_work_item_id").map_err(|e| {
-                        AdapterError::Storage(format!("test schema hook injected failure: {e}"))
+                    hook("after_alter_work_item_id").map_err(|error| {
+                        AdapterError::Storage(format!("test schema hook injected failure: {error}"))
                     })?;
                 }
             }
         }
 
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_memories_work_item_last_accessed_id ON memories(work_item_id, last_accessed DESC, id DESC)")
-            .execute(&mut *connection)
-            .await
-            .map_err(storage_error)?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_memories_work_item_last_accessed_id
+             ON memories(work_item_id, last_accessed DESC, id DESC)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
         #[cfg(test)]
         {
             let indexes = sqlx::query("PRAGMA index_list(memories)")
                 .fetch_all(&mut *connection)
                 .await
                 .map_err(storage_error)?;
-            let first_index_exists = indexes
-                .iter()
-                .any(|row| row.get::<String, _>("name") == "idx_memories_work_item_last_accessed_id");
+            let first_index_exists = indexes.iter().any(|row| {
+                row.get::<String, _>("name") == "idx_memories_work_item_last_accessed_id"
+            });
             if let Some(hook) = crate::test_support::schema_migration_index_hook() {
-                hook("after_first_index_created", first_index_exists).map_err(|e| {
-                    AdapterError::Storage(format!("test schema hook injected failure: {e}"))
+                hook("after_first_index_created", first_index_exists).map_err(|error| {
+                    AdapterError::Storage(format!("test schema hook injected failure: {error}"))
                 })?;
             }
         }
+
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_memories_session_created
              ON memories(session_id, created_at DESC)",
@@ -104,10 +107,12 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at)")
             .execute(&mut *connection)
             .await
             .map_err(storage_error)?;
+
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_memories_session_last_accessed_id
              ON memories(session_id, last_accessed DESC, id DESC)",
@@ -115,6 +120,7 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_memories_last_accessed_id
              ON memories(last_accessed DESC, id DESC)",
@@ -205,6 +211,60 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+
+        // Rotation state is authoritative and independent of memories.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS rotation_state_packs (
+                state_pack_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                head_sha TEXT NOT NULL,
+                open_findings_hash TEXT NOT NULL,
+                attempt_round INTEGER NOT NULL CHECK(attempt_round >= 0),
+                content_hash TEXT NOT NULL,
+                total_parts INTEGER NOT NULL CHECK(total_parts > 0),
+                completed_parts INTEGER NOT NULL DEFAULT 0
+                    CHECK(completed_parts >= 0),
+                status TEXT NOT NULL
+                    CHECK(status IN ('pending', 'complete')),
+                created_at TEXT NOT NULL,
+                UNIQUE(work_item_id, idempotency_key)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS rotation_state_pack_parts (
+                state_pack_id TEXT NOT NULL,
+                part INTEGER NOT NULL CHECK(part > 0),
+                total INTEGER NOT NULL CHECK(total > 0),
+                content_hash TEXT NOT NULL,
+                content TEXT NOT NULL,
+                PRIMARY KEY(state_pack_id, part),
+                FOREIGN KEY(state_pack_id)
+                    REFERENCES rotation_state_packs(state_pack_id)
+                    ON DELETE CASCADE
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_rotation_packs_work_item_status
+             ON rotation_state_packs(work_item_id, status, created_at)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        // Broker DDL deliberately follows both existing test hooks. It remains
+        // inside this transaction so either hook can roll back all schema work.
+        crate::broker_store::BrokerStore::initialize_schema_in_transaction(&mut connection)
+            .await
+            .map_err(|error| AdapterError::Storage(error.to_string()))?;
 
         Ok::<(), AdapterError>(())
     }

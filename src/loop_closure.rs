@@ -453,6 +453,7 @@ pub fn run_dry_run(
         work_item_id: input.work_item_id.clone(),
         worker_id: input.worker_id.clone(),
         fencing_token: input.fencing_token,
+        expected_state_version: 1,
         action: PublishAction::Merge,
         base_sha: input.base_sha.clone(),
         head_sha: input.head_sha.clone(),
@@ -465,6 +466,7 @@ pub fn run_dry_run(
     let snapshot = AuthoritySnapshot {
         storage_available: true,
         work_item_id: input.work_item_id.clone(),
+        state_version: 1,
         current_worker_id: input.worker_id.clone(),
         current_fencing_token: input.fencing_token,
         lease_expires_at: input.lease_expires_at,
@@ -485,7 +487,11 @@ pub fn run_dry_run(
 
     let decision = match plan_with_ports(&request, &work_items, &github, input.now) {
         Ok(decision) => decision,
-        Err(BrokerPortError::StorageUnavailable | BrokerPortError::NotFound) => {
+        Err(
+            BrokerPortError::StorageUnavailable
+            | BrokerPortError::NotFound
+            | BrokerPortError::FencingTokenExhausted,
+        ) => {
             return Ok(blocked(
                 input,
                 artifacts,
