@@ -426,7 +426,7 @@ fn rejects_uppercase_signature_encoding() {
 #[test]
 fn unsupported_v02_is_independent_of_key_configuration() {
     let request = json!({
-        "contract_version": "0.2",
+        "contract_version": "0.3",
         "request_id": "unsupported-version",
         "operation": "retrieve",
         "payload": {

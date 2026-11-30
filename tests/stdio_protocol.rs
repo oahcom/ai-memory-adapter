@@ -1453,3 +1453,399 @@ fn retrieve_query_exact_utf8_byte_limit_is_accepted() {
     let response = response(&invoke(&db, &request.to_string()));
     assert_eq!(response["ok"], Value::Bool(true));
 }
+
+fn v2_typed_store_request(request_id: &str, item: &str) -> Value {
+    serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": request_id,
+        "operation": "store",
+        "payload": {
+            "scope": {
+                "work_item_id": item,
+                "repository": "oahcom/ai-memory-adapter"
+            },
+            "memory": {
+                "memory_id": Uuid::new_v4().to_string(),
+                "work_item_id": item,
+                "kind": "invariant",
+                "schema_version": 1,
+                "content_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "created_at": "2026-11-30T10:00:00Z",
+                "created_by": {
+                    "actor_id": "so-owner",
+                    "role": "coordinator",
+                    "session_id": "session-001"
+                },
+                "provenance": {
+                    "source_type": "user_instruction",
+                    "source_id": "issue-1822",
+                    "captured_at": "2026-11-30T10:00:00Z"
+                },
+                "verification_status": "unverified",
+                "payload": {
+                    "statement": "Typed records are not ordinary text memories."
+                }
+            }
+        }
+    })
+}
+
+#[test]
+fn v2_at_001_legacy_v01_store_unchanged() {
+    let db = database_path("v2-at-001");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    let parsed = response(&invoke(
+        &db,
+        &store_request("req_v2_at_001", &item, "session-001", "legacy store"),
+    ));
+
+    assert_eq!(parsed["contract_version"], "0.1");
+    assert_eq!(parsed["ok"], Value::Bool(true));
+    assert!(parsed["result"]["memory_id"].as_str().is_some());
+}
+
+#[test]
+fn v2_at_002_legacy_v01_retrieve_unchanged() {
+    let db = database_path("v2-at-002");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    invoke(
+        &db,
+        &store_request(
+            "req_v2_at_002_store",
+            &item,
+            "session-001",
+            "legacy retrieve",
+        ),
+    );
+
+    let parsed = response(&invoke(
+        &db,
+        &retrieve_request("req_v2_at_002_retrieve", &item, None),
+    ));
+
+    assert_eq!(parsed["contract_version"], "0.1");
+    assert_eq!(parsed["ok"], Value::Bool(true));
+    assert_eq!(
+        parsed["result"]["entries"].as_array().map(Vec::len),
+        Some(1)
+    );
+}
+
+#[test]
+fn v2_at_003_legacy_v01_session_and_work_item_filters_apply() {
+    let db = database_path("v2-at-003");
+    let _cleanup = Removal(db.clone());
+    let first = work_item();
+    let second = work_item();
+
+    invoke(
+        &db,
+        &store_request(
+            "req_v2_at_003_a",
+            &first,
+            "session-a",
+            "same migration alpha",
+        ),
+    );
+    invoke(
+        &db,
+        &store_request(
+            "req_v2_at_003_b",
+            &first,
+            "session-b",
+            "same migration beta",
+        ),
+    );
+    invoke(
+        &db,
+        &store_request(
+            "req_v2_at_003_c",
+            &second,
+            "session-a",
+            "same migration gamma",
+        ),
+    );
+
+    let parsed = response(&invoke(
+        &db,
+        &retrieve_request("req_v2_at_003_read", &first, Some("session-a")),
+    ));
+
+    let entries = parsed["result"]["entries"]
+        .as_array()
+        .expect("entries array");
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["work_item_id"], first);
+    assert_eq!(entries[0]["session_id"], "session-a");
+}
+
+#[test]
+fn v2_at_004_legacy_v01_cross_session_scope_is_explicit_work_item_only() {
+    let db = database_path("v2-at-004");
+    let _cleanup = Removal(db.clone());
+    let first = work_item();
+    let second = work_item();
+
+    invoke(
+        &db,
+        &store_request("req_v2_at_004_a", &first, "session-a", "migration alpha"),
+    );
+    invoke(
+        &db,
+        &store_request("req_v2_at_004_b", &second, "session-b", "migration beta"),
+    );
+
+    let parsed = response(&invoke(
+        &db,
+        &retrieve_request("req_v2_at_004_read", &first, None),
+    ));
+
+    let entries = parsed["result"]["entries"]
+        .as_array()
+        .expect("entries array");
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["work_item_id"], first);
+}
+
+#[test]
+fn v2_at_005_legacy_v01_max_chars_behavior_is_unchanged() {
+    let db = database_path("v2-at-005");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    invoke(
+        &db,
+        &store_request("req_v2_at_005_a", &item, "session-a", "alpha"),
+    );
+    invoke(
+        &db,
+        &store_request("req_v2_at_005_b", &item, "session-a", "beta"),
+    );
+
+    let parsed = response(&invoke(
+        &db,
+        &retrieve_request("req_v2_at_005_read", &item, None),
+    ));
+
+    assert_eq!(parsed["contract_version"], "0.1");
+    assert_eq!(parsed["result"]["entries_included"], 2);
+    assert_eq!(parsed["result"]["entries_omitted"], 0);
+}
+
+#[test]
+fn v2_at_006_jsonl_first_request_only() {
+    let db = database_path("v2-at-006");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    let first = store_request(
+        "req_v2_at_006_first",
+        &item,
+        "session-a",
+        "first request only",
+    );
+    let second = store_request(
+        "req_v2_at_006_second",
+        &item,
+        "session-b",
+        "second request must not execute",
+    );
+
+    let mut child = Command::new(binary())
+        .arg("--db")
+        .arg(&db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("binary must start");
+
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    stdin
+        .write_all(format!("{first}\n{second}\n").as_bytes())
+        .expect("request frames must be writable");
+    stdin.flush().expect("stdin flush");
+
+    let output = child.wait_with_output().expect("binary must exit");
+    drop(stdin);
+
+    let outcome = Outcome {
+        stdout: String::from_utf8(output.stdout).expect("stdout UTF-8"),
+        stderr: String::from_utf8(output.stderr).expect("stderr UTF-8"),
+        code: output.status.code().expect("exit code"),
+    };
+
+    let parsed = response(&outcome);
+    assert_eq!(parsed["request_id"], "req_v2_at_006_first");
+
+    let retrieved = response(&invoke(
+        &db,
+        &retrieve_request("req_v2_at_006_verify", &item, None),
+    ));
+
+    let entries = retrieved["result"]["entries"]
+        .as_array()
+        .expect("entries array");
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["content"], "first request only");
+}
+
+#[test]
+fn v2_at_007_jsonl_no_eof_wait() {
+    let db = database_path("v2-at-007");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    let request = store_request(
+        "req_v2_at_007",
+        &item,
+        "session-a",
+        "newline terminated request",
+    );
+
+    let mut child = Command::new(binary())
+        .arg("--db")
+        .arg(&db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("binary must start");
+
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    stdin
+        .write_all(format!("{request}\n").as_bytes())
+        .expect("request writable");
+    stdin.flush().expect("request flush");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+
+    let output = rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("process must not wait for stdin EOF")
+        .expect("binary must exit");
+
+    drop(stdin);
+
+    let outcome = Outcome {
+        stdout: String::from_utf8(output.stdout).expect("stdout UTF-8"),
+        stderr: String::from_utf8(output.stderr).expect("stderr UTF-8"),
+        code: output.status.code().expect("exit code"),
+    };
+
+    assert_eq!(response(&outcome)["request_id"], "req_v2_at_007");
+}
+
+#[test]
+fn v2_at_008_jsonl_single_response() {
+    let db = database_path("v2-at-008");
+    let _cleanup = Removal(db.clone());
+
+    let outcome = invoke(
+        &db,
+        &serde_json::json!({
+            "contract_version": "0.2",
+            "request_id": "req_v2_at_008",
+            "operation": "delete",
+            "payload": {}
+        })
+        .to_string(),
+    );
+
+    let parsed = response(&outcome);
+    assert_eq!(parsed["request_id"], "req_v2_at_008");
+    assert_eq!(outcome.stdout.lines().count(), 1);
+}
+
+#[test]
+fn v2_at_009_jsonl_stdout_protocol_only() {
+    let db = database_path("v2-at-009");
+    let _cleanup = Removal(db.clone());
+
+    let outcome = invoke(
+        &db,
+        &serde_json::json!({
+            "contract_version": "0.2",
+            "request_id": "req_v2_at_009",
+            "operation": "delete",
+            "payload": {}
+        })
+        .to_string(),
+    );
+
+    let parsed = response(&outcome);
+    assert_eq!(parsed["ok"], Value::Bool(false));
+    assert!(!outcome.stdout.contains("memory-stdio:"));
+    assert!(!outcome.stderr.contains("contract_version"));
+}
+
+#[test]
+fn v2_at_010_v01_v02_version_separation() {
+    let db = database_path("v2-at-010");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    let legacy = response(&invoke(
+        &db,
+        &store_request(
+            "req_v2_at_010_legacy",
+            &item,
+            "session-001",
+            "legacy request",
+        ),
+    ));
+
+    assert_eq!(legacy["contract_version"], "0.1");
+    assert_eq!(legacy["ok"], Value::Bool(true));
+
+    let before_v2 = response(&invoke(
+        &db,
+        &retrieve_request("req_v2_at_010_before", &item, None),
+    ));
+    let before_v2_entries = before_v2["result"]["entries"]
+        .as_array()
+        .expect("entries array")
+        .clone();
+
+    let typed_request = v2_typed_store_request("req_v2_at_010_typed", &item);
+    let typed = response(&invoke(&db, &typed_request.to_string()));
+
+    assert_eq!(typed["contract_version"], "0.2");
+    assert_eq!(typed["request_id"], "req_v2_at_010_typed");
+    assert_eq!(error_code(&typed), "V2_STORAGE_NOT_READY");
+    assert_eq!(typed["error"]["retryable"], Value::Bool(false));
+
+    let persisted = response(&invoke(
+        &db,
+        &retrieve_request("req_v2_at_010_verify", &item, None),
+    ));
+
+    let after_v2_entries = persisted["result"]["entries"]
+        .as_array()
+        .expect("entries array")
+        .clone();
+
+    assert_eq!(
+        after_v2_entries.len(),
+        before_v2_entries.len(),
+        "v0.2 typed store must not add entries to the v0.1 text-memory store"
+    );
+    assert_eq!(
+        after_v2_entries
+            .iter()
+            .filter(|entry| entry["content"] == "legacy request")
+            .count(),
+        1,
+        "the pre-existing v0.1 record must remain readable"
+    );
+}

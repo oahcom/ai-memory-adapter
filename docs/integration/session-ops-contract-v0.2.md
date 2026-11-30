@@ -1414,31 +1414,51 @@ Typed engineering-memory records MUST be submitted through the existing store op
 
 Request example:
 
+The outer request MUST use the §2.2 request envelope. In particular,
+`payload` is required, and operation-specific fields MUST be nested inside it.
+The `scope` and `memory` objects in this example are members of `payload`;
+they are not top-level request fields.
+
 ```json
 {
   "contract_version": "0.2",
   "operation": "store",
   "request_id": "req-20261130-0001",
-  "scope": {
-    "work_item_id": "AID-2026-999",
-    "repository": "oahcom/ai-memory-adapter"
-  },
-  "memory": {
-    "memory_id": "mem-20261130-0001",
-    "record_type": "Finding",
-    "record_id": "finding-20261130-0001",
-    "content_hash": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-    "payload": {
-      "title": "Receipt replay must preserve original memory identity",
-      "status": "open"
+  "payload": {
+    "scope": {
+      "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
+      "repository": "oahcom/ai-memory-adapter"
     },
-    "provenance": {
-      "source": "work_item",
-      "work_item_id": "AID-2026-999"
+    "memory": {
+      "memory_id": "550e8400-e29b-41d4-a716-446655440001",
+      "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
+      "kind": "invariant",
+      "schema_version": 1,
+      "content_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "created_at": "2026-11-30T10:00:00Z",
+      "created_by": {
+        "actor_id": "so-owner",
+        "role": "coordinator",
+        "session_id": "session-001"
+      },
+      "provenance": {
+        "source_type": "user_instruction",
+        "source_id": "issue-1822",
+        "captured_at": "2026-11-30T10:00:00Z"
+      },
+      "verification_status": "unverified",
+      "payload": {
+        "statement": "Receipt replay must preserve original memory identity."
+      }
     }
   }
 }
 ```
+
+This clarification resolves the example's envelope placement only. It does
+not change the common typed-memory envelope in §4.2, the operation names,
+the Store semantics, the typed-record requirements, or any other contract
+requirement.
 
 V2-OPS-04: store MUST validate the complete type-specific schema before persistence.
 
