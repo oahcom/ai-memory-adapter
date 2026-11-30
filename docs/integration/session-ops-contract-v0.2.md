@@ -1573,6 +1573,108 @@ V2-OPS-10: The v0.1 `store` and `retrieve` request, response and error behavior 
 
 V2-OPS-11: The v0.2 `retrieve` operation MUST retrieve typed records from `typed_memories` through the typed retrieval path and MUST enforce the requested v0.2 retrieval scope. It MUST NOT require a corresponding row in `memories`.
 
+### 9.3 Typed-memory tool surface
+
+The following eight identifiers define the frozen v0.2.1 typed-memory tool surface. They are capability identifiers, not memory-stdio wire operation names.
+
+All eight capabilities MUST be exposed through the existing `store` or `retrieve` wire operation. Implementations MUST NOT accept these identifiers as values of the wire-level `operation` field. The capability identifier MUST determine the requested typed-memory action within the corresponding operation's request payload.
+
+The capability-to-wire-operation mapping and current implementation status are:
+
+| 标识符 | 承载 wire operation | 实现状态 |
+|---|---|---|
+| `store_typed_record` | `store` | 存储层已有 `store_engineering_memory`；但现有回执身份不符合 v0.2.1 §9.4，且尚未通过 wire 暴露。 |
+| `get_typed_record` | `retrieve` | 存储层已有 `get_engineering_memory`；尚未通过 wire 暴露。 |
+| `list_typed_records` | `retrieve` | 存储层已有 `list_engineering_memories`；尚未通过 wire 暴露。 |
+| `get_store_receipt` | `retrieve` | 存储层已有 `get_engineering_memory_receipt`；但现有回执身份不符合 v0.2.1 §9.4，且尚未通过 wire 暴露。 |
+| `compile_context` | `retrieve` | 已有 `ContextCompiler` 及 `CompileRequest`、`CompileBudget`、`CompileAnchors`、`CompileResult` 类型；尚未证明冻结能力已完整实现，且尚未通过 wire 暴露。 |
+| `validate_anchor` | `retrieve` | 未发现对应实现；尚未通过 wire 暴露。 |
+| `get_work_item_state` | `retrieve` | 未发现对应实现；尚未通过 wire 暴露。 |
+| `record_supersession` | `store` | 未发现对应实现；尚未通过 wire 暴露。 |
+The implementation status above describes the measured implementation state, not a relaxation of the normative requirements in this contract.
+
+The following constraints apply to the frozen tool surface:
+
+1. `store_typed_record` MUST use the existing `store` wire operation and MUST persist a complete typed-memory envelope in `typed_memories`, together with its receipt in `store_receipts`.
+2. `get_typed_record` MUST retrieve one typed-memory record through `retrieve`, subject to the requested scope and record identity.
+3. `list_typed_records` MUST retrieve typed-memory records through `retrieve`, subject to the requested scope and supported filtering constraints.
+4. `get_store_receipt` MUST retrieve the original receipt using the complete write identity defined in §9.4.
+5. `compile_context` MUST compile a context from eligible typed-memory records under the requested scope and applicable compilation constraints.
+6. `validate_anchor` MUST validate an anchor against the applicable persisted record and authority constraints.
+7. `get_work_item_state` MUST retrieve the typed-memory state associated with the requested work item and scope.
+8. `record_supersession` MUST record a supersession relationship through `store`, preserving the applicable record identity, authority and immutability constraints.
+
+The request and response payloads for these capabilities MUST remain extensions of the existing `store` and `retrieve` request and response contracts. They MUST NOT change the operation inventory established in §9.1.
+
+### 9.4 Store receipt identity and idempotency
+
+The v0.2.1 typed Store write identity is the following three-field tuple:
+
+- `request_id`
+- `request_digest`
+- `scope_key`
+
+The three fields together constitute the authoritative identity of a typed Store request. `store_receipts` MUST persist sufficient information to enforce this identity and reproduce the original successful result.
+
+The following idempotency rules are mandatory:
+
+1. **Same complete write identity:** If a request has the same `request_id`, `request_digest` and `scope_key` as an existing successful receipt, MA MUST treat it as a replay. MA MUST return the original receipt and original `memory_id`. MA MUST NOT create another typed-memory record or another receipt.
+
+2. **Conflicting reuse of request_id:** If a request uses an existing `request_id` but has a different `request_digest` or a different `scope_key`, MA MUST reject it with `IDEMPOTENCY_CONFLICT`. This rejection MUST occur before any write to persistent storage. MA MUST NOT create, modify or partially persist a typed-memory record or receipt for the conflicting request.
+
+3. **Different request identity with identical content:** If two requests have different `request_id` values, they MUST be treated as independent write requests, even when their typed-memory content and `content_hash` are identical. Each successful request MUST create its own typed-memory record and its own receipt, with its own `memory_id`.
+
+4. **Content integrity separation:** `content_hash` MUST be used only as a content-integrity digest and MUST NOT be used as a write-idempotency key. MA MUST NOT impose a uniqueness constraint on `content_hash` that prevents independent records with identical content from being stored.
+
+5. **Atomicity:** The typed-memory record and its corresponding receipt MUST be committed atomically in the same SQLite transaction. A failed validation, authority check, identity check or persistence operation MUST NOT leave a partial record or receipt.
+
+6. **Receipt retrieval:** `get_store_receipt` MUST identify a receipt by the complete write identity, not by content equality alone. A successful replay MUST return the original receipt and original `memory_id`, preserving the original result values.
+
+7. **Digest and scope validation:** MA MUST calculate or validate `request_digest` and `scope_key` according to their v0.2.1 definitions before accepting a write. A request MUST NOT bypass conflict detection by changing scope or request content while reusing an existing `request_id`.
+
+### 9.5 Known implementation deviations
+
+The following deviations are confirmed by implementation inspection and MUST be resolved before the corresponding v0.2.1 capabilities can be considered fully implemented.
+
+**V2-OPS-23 — Receipt identity mismatch**
+
+The current storage implementation uses `work_item_id` plus `content_hash` as the receipt lookup identity. In particular, the existing receipt query uses:
+
+`WHERE work_item_id = ? AND content_hash = ?`
+
+This does not satisfy the v0.2.1 write identity.
+
+The implementation MUST replace this receipt identity with the `request_id` + `request_digest` + `scope_key` identity defined in §9.4. The `store_receipts` schema, persistence path, lookup path and conflict-detection path MUST consistently enforce the same three-field identity.
+
+The existing content-based receipt lookup MUST NOT remain an alternative idempotency mechanism.
+
+**V2-OPS-24 — Typed-memory wire exposure incomplete**
+
+The memory-stdio operation allowlist currently permits only `store` and `retrieve`. This is consistent with §9.1 and MUST remain unchanged.
+
+However, none of the eight frozen typed-memory capability identifiers is currently exposed through the wire request path. The existing storage-layer methods for storing, retrieving and listing engineering-memory records and retrieving their receipts, and the existing context compiler foundation, do not constitute wire-level exposure.
+
+The implementation MUST expose the eight capabilities through the existing `store` and `retrieve` operations according to §9.3, without introducing additional wire operations.
+
+**V2-OPS-25 — Typed-memory capability implementation incomplete**
+
+The following capabilities have no corresponding implementation identified in `src/`:
+- `validate_anchor`
+- `get_work_item_state`
+- `record_supersession`
+
+A context compiler foundation exists in `src/context/compile.rs`, including `ContextCompiler`, `CompileRequest`, `CompileBudget`, `CompileAnchors` and `CompileResult`. This establishes implementation foundations only; it does not establish that the frozen `compile_context` capability is complete or exposed through the `retrieve` wire operation.
+
+The implementation MUST complete and expose all four capabilities according to their responsibilities in §9.3 through their designated existing wire operations.
+
+**V2-OPS-26 — Receipt persistence alignment**
+
+A successful v0.2 typed Store request MUST persist exactly one typed-memory record in `typed_memories` and exactly one corresponding receipt in `store_receipts`, in the same SQLite transaction.
+
+The current implementation's engineering-memory receipt mechanism does not establish compliance with this requirement merely because a typed-memory record and a receipt can both be persisted. Compliance requires the complete v0.2.1 write identity, replay behavior, conflict rejection and original `memory_id` preservation specified in §9.4.
+
+**Deprecated terminology:** `payload_digest`, `idempotency_key`, `memory_idempotency` and `engineering_memory_receipts` are deprecated and superseded by the v0.2.1 terminology and identity defined in this section; they MUST NOT be treated as parallel contract concepts.
+
 ## 10. Error codes
 
 All v0.1 error codes retain their original meanings.
