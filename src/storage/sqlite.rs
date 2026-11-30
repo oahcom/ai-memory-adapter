@@ -22,13 +22,16 @@ use crate::context::injector::escape_context_content;
 /// the composite indexes ensure the database can serve the bounded query efficiently.
 pub const MAX_QUERY_CANDIDATES: usize = 1000;
 
+/// Current SQLite schema version. This is independent of the protocol version.
+pub const SCHEMA_VERSION: i64 = 2;
+
 pub struct SqliteStorage {
     pool: SqlitePool,
 }
 
 // Serialize schema creation and migration across independent processes. BEGIN IMMEDIATE
 // acquires SQLite's reserved write lock before inspecting the schema, so a second
-// opener re-checks the column only after the first migration has committed.
+// opener re-checks the version only after the first migration has committed.
 async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
     let mut connection = pool.acquire().await.map_err(storage_error)?;
     sqlx::query("BEGIN IMMEDIATE")
@@ -36,7 +39,46 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .await
         .map_err(storage_error)?;
 
+    // Read the migration version before making any schema changes. A database without
+    // this table is a legacy v0.1 database and is treated as version zero.
+    let migration_table_exists: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1
+            FROM sqlite_master
+            WHERE type = 'table' AND name = 'schema_migrations'
+        )",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(storage_error)?;
+
+    let stored_version = if migration_table_exists != 0 {
+        sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(storage_error)?
+    } else {
+        0
+    };
+
+    if stored_version > SCHEMA_VERSION {
+        let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+        return Err(AdapterError::Storage(format!(
+            "unsupported newer schema version {stored_version}; maximum supported schema version is {SCHEMA_VERSION}"
+        )));
+    }
+
     let migration = async {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY NOT NULL,
+                applied_at TEXT NOT NULL
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS memories (
                 id TEXT PRIMARY KEY NOT NULL,
@@ -129,44 +171,271 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .await
         .map_err(storage_error)?;
 
-        // Typed engineering memory is an additive v0.2 migration.
-        // Keep this DDL inside the same BEGIN IMMEDIATE transaction as
-        // the legacy schema migration so a failure rolls back both changes.
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS engineering_memories (
-                memory_id TEXT PRIMARY KEY NOT NULL,
-                work_item_id TEXT NOT NULL,
-                memory_type TEXT NOT NULL,
-                schema_version INTEGER NOT NULL,
-                content TEXT NOT NULL,
-                status TEXT NOT NULL,
-                source_type TEXT NOT NULL,
-                source_id TEXT NOT NULL,
-                author_role TEXT NOT NULL,
-                captured_at TEXT NOT NULL,
-                content_hash TEXT NOT NULL,
-                supersedes TEXT,
-                type_data_json TEXT NOT NULL,
-                metadata_json TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                CHECK (
-                    memory_type IN (
-                        'blocker',
-                        'finding',
-                        'invariant',
-                        'ruling',
-                        'attempt',
-                        'anti_pattern',
-                        'anchor'
-                    )
-                ),
-                UNIQUE(work_item_id, content_hash)
+        // Typed engineering memory is an additive v0.2 migration. Rebuild only
+        // databases that are actually using the legacy v1 receipt schema.
+        let engineering_memories_exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM sqlite_master
+                WHERE type = 'table' AND name = 'engineering_memories'
             )",
         )
-        .execute(&mut *connection)
+        .fetch_one(&mut *connection)
         .await
         .map_err(storage_error)?;
 
+        let engineering_memory_receipts_exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM sqlite_master
+                WHERE type = 'table' AND name = 'engineering_memory_receipts'
+            )",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        // A fresh v2 database already has scope_key and request_id. Never
+        // rebuild it using the legacy receipt identity mapping.
+        let mut receipts_have_scope_key = false;
+
+        if engineering_memory_receipts_exists != 0 {
+            let receipt_columns = sqlx::query("PRAGMA table_info(engineering_memory_receipts)")
+                .fetch_all(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+            for column in receipt_columns {
+                let name: String = column.try_get("name").map_err(storage_error)?;
+                if name == "scope_key" {
+                    receipts_have_scope_key = true;
+                    break;
+                }
+            }
+        }
+
+        let rebuild_legacy_typed_schema = stored_version < SCHEMA_VERSION
+            && engineering_memories_exists != 0
+            && engineering_memory_receipts_exists != 0
+            && !receipts_have_scope_key;
+
+        if rebuild_legacy_typed_schema {
+            // Step 1: create the replacement parent table without the forbidden
+            // UNIQUE(work_item_id, content_hash) constraint.
+            sqlx::query(
+                "CREATE TABLE engineering_memories_new (
+                    memory_id TEXT PRIMARY KEY NOT NULL,
+                    work_item_id TEXT NOT NULL,
+                    memory_type TEXT NOT NULL,
+                    schema_version INTEGER NOT NULL,
+                    content TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    author_role TEXT NOT NULL,
+                    captured_at TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    supersedes TEXT,
+                    type_data_json TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    CHECK (
+                        memory_type IN (
+                            'blocker',
+                            'finding',
+                            'invariant',
+                            'ruling',
+                            'attempt',
+                            'anti_pattern',
+                            'anchor'
+                        )
+                    )
+                )",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            // Step 2: copy every existing typed-memory row.
+            sqlx::query(
+                "INSERT INTO engineering_memories_new (
+                    memory_id,
+                    work_item_id,
+                    memory_type,
+                    schema_version,
+                    content,
+                    status,
+                    source_type,
+                    source_id,
+                    author_role,
+                    captured_at,
+                    content_hash,
+                    supersedes,
+                    type_data_json,
+                    metadata_json,
+                    created_at
+                )
+                SELECT
+                    memory_id,
+                    work_item_id,
+                    memory_type,
+                    schema_version,
+                    content,
+                    status,
+                    source_type,
+                    source_id,
+                    author_role,
+                    captured_at,
+                    content_hash,
+                    supersedes,
+                    type_data_json,
+                    metadata_json,
+                    created_at
+                FROM engineering_memories",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            // Step 3: create the replacement receipt table after its referenced
+            // parent exists. Existing legacy receipts receive deterministic
+            // request identity:
+            // scope_key = work_item_id, request_id = receipt_id,
+            // request_digest = content_hash.
+            sqlx::query(
+                "CREATE TABLE engineering_memory_receipts_new (
+                    receipt_id TEXT PRIMARY KEY NOT NULL,
+                    scope_key TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    request_digest TEXT NOT NULL,
+                    memory_id TEXT NOT NULL UNIQUE,
+                    work_item_id TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    write_status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(scope_key, request_id),
+                    FOREIGN KEY(memory_id)
+                        REFERENCES engineering_memories_new(memory_id)
+                )",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            sqlx::query(
+                "INSERT INTO engineering_memory_receipts_new (
+                    receipt_id,
+                    scope_key,
+                    request_id,
+                    request_digest,
+                    memory_id,
+                    work_item_id,
+                    content_hash,
+                    write_status,
+                    created_at
+                )
+                SELECT
+                    receipt_id,
+                    work_item_id,
+                    receipt_id,
+                    content_hash,
+                    memory_id,
+                    work_item_id,
+                    content_hash,
+                    write_status,
+                    created_at
+                FROM engineering_memory_receipts",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            // Step 4: remove the old child table before dropping the old parent.
+            sqlx::query("DROP TABLE engineering_memory_receipts")
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+            // Step 5: drop the old parent, then rename the replacement parent.
+            sqlx::query("DROP TABLE engineering_memories")
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+            sqlx::query(
+                "ALTER TABLE engineering_memories_new
+                 RENAME TO engineering_memories",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            // SQLite updates the replacement receipt table's foreign-key target
+            // when the referenced parent table is renamed.
+            sqlx::query(
+                "ALTER TABLE engineering_memory_receipts_new
+                 RENAME TO engineering_memory_receipts",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+        } else {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS engineering_memories (
+                    memory_id TEXT PRIMARY KEY NOT NULL,
+                    work_item_id TEXT NOT NULL,
+                    memory_type TEXT NOT NULL,
+                    schema_version INTEGER NOT NULL,
+                    content TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    author_role TEXT NOT NULL,
+                    captured_at TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    supersedes TEXT,
+                    type_data_json TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    CHECK (
+                        memory_type IN (
+                            'blocker',
+                            'finding',
+                            'invariant',
+                            'ruling',
+                            'attempt',
+                            'anti_pattern',
+                            'anchor'
+                        )
+                    )
+                )",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS engineering_memory_receipts (
+                    receipt_id TEXT PRIMARY KEY NOT NULL,
+                    scope_key TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    request_digest TEXT NOT NULL,
+                    memory_id TEXT NOT NULL UNIQUE,
+                    work_item_id TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    write_status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(scope_key, request_id),
+                    FOREIGN KEY(memory_id)
+                        REFERENCES engineering_memories(memory_id)
+                )",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+        }
+
+        // Recreate the three typed-memory indexes after any table rebuild.
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_eng_memory_work_item_type_status
              ON engineering_memories(
@@ -190,23 +459,6 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_eng_memory_supersedes
              ON engineering_memories(work_item_id, supersedes)",
-        )
-        .execute(&mut *connection)
-        .await
-        .map_err(storage_error)?;
-
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS engineering_memory_receipts (
-                receipt_id TEXT PRIMARY KEY NOT NULL,
-                work_item_id TEXT NOT NULL,
-                memory_id TEXT NOT NULL,
-                content_hash TEXT NOT NULL,
-                write_status TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                UNIQUE(work_item_id, content_hash),
-                FOREIGN KEY(memory_id)
-                    REFERENCES engineering_memories(memory_id)
-            )",
         )
         .execute(&mut *connection)
         .await
@@ -265,6 +517,21 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         crate::broker_store::BrokerStore::initialize_schema_in_transaction(&mut connection)
             .await
             .map_err(|error| AdapterError::Storage(error.to_string()))?;
+
+        let applied_at: String = sqlx::query_scalar("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+        sqlx::query(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at)
+             VALUES (?, ?)",
+        )
+        .bind(SCHEMA_VERSION)
+        .bind(applied_at)
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
 
         Ok::<(), AdapterError>(())
     }

@@ -1140,3 +1140,505 @@ async fn query_and_context_skip_oversized_legacy_metadata_and_embedding_without_
     drop(storage);
     let _ = std::fs::remove_file(path);
 }
+
+async fn wi02_create_v01_fixture(label: &str, rows: &[(&str, &str, &str, &str, &str)]) -> PathBuf {
+    let path = database_path(label);
+    wi02_remove_database_files(&path).await;
+
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        r#"
+        CREATE TABLE memories (
+            id TEXT PRIMARY KEY NOT NULL,
+            session_id TEXT NOT NULL,
+            content TEXT NOT NULL,
+            embedding_json TEXT,
+            metadata_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            access_count INTEGER NOT NULL CHECK (access_count >= 0),
+            last_accessed TEXT NOT NULL
+        )
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for (id, session_id, content, metadata_json, created_at) in rows {
+        sqlx::query(
+            r#"
+            INSERT INTO memories (
+                id,
+                session_id,
+                content,
+                embedding_json,
+                metadata_json,
+                created_at,
+                access_count,
+                last_accessed
+            )
+            VALUES (?, ?, ?, NULL, ?, ?, 0, ?)
+            "#,
+        )
+        .bind(id)
+        .bind(session_id)
+        .bind(content)
+        .bind(metadata_json)
+        .bind(created_at)
+        .bind(created_at)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    pool.close().await;
+    path
+}
+
+async fn wi02_remove_database_files(path: &PathBuf) {
+    let _ = std::fs::remove_file(path);
+
+    let mut wal_path = path.as_os_str().to_os_string();
+    wal_path.push("-wal");
+    let _ = std::fs::remove_file(PathBuf::from(wal_path));
+
+    let mut shm_path = path.as_os_str().to_os_string();
+    shm_path.push("-shm");
+    let _ = std::fs::remove_file(PathBuf::from(shm_path));
+
+    let mut journal_path = path.as_os_str().to_os_string();
+    journal_path.push("-journal");
+    let _ = std::fs::remove_file(PathBuf::from(journal_path));
+}
+
+async fn wi02_raw_pool(path: &PathBuf) -> sqlx::SqlitePool {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false);
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn migration_preserves_v01_memories() {
+    let id = Uuid::new_v4().to_string();
+    let created_at = "2026-01-02T03:04:05Z";
+    let path = wi02_create_v01_fixture(
+        "migration_preserves_v01_memories",
+        &[(
+            id.as_str(),
+            "session-v01-preserve",
+            "legacy memory survives migration",
+            r#"{"source":"v0.1","kind":"legacy"}"#,
+            created_at,
+        )],
+    )
+    .await;
+
+    let storage = SqliteStorage::open(&path).await.unwrap();
+    let entries = storage
+        .query(&Query {
+            text: "legacy memory survives migration".into(),
+            session_id: Some("session-v01-preserve".into()),
+            work_item_id: None,
+            limit: 10,
+            threshold: 0.0,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id.to_string(), id);
+    assert_eq!(entries[0].content, "legacy memory survives migration");
+    assert_eq!(
+        entries[0].metadata,
+        json!({"source": "v0.1", "kind": "legacy"})
+    );
+    assert_eq!(
+        entries[0].created_at,
+        created_at.parse::<chrono::DateTime<Utc>>().unwrap()
+    );
+
+    storage.pool().close().await;
+    wi02_remove_database_files(&path).await;
+}
+
+#[tokio::test]
+async fn migration_preserves_provenance() {
+    let id = Uuid::new_v4().to_string();
+    let metadata = json!({
+        "source": "engineering_memory",
+        "provenance": {
+            "work_item_id": "WI-02",
+            "source_id": "legacy-source-001",
+            "source_kind": "conversation",
+            "recorded_by": "legacy-import"
+        }
+    });
+    let path = wi02_create_v01_fixture(
+        "migration_preserves_provenance",
+        &[(
+            id.as_str(),
+            "session-v01-provenance",
+            "legacy provenance must survive",
+            r#"{"source":"engineering_memory","provenance":{"work_item_id":"WI-02","source_id":"legacy-source-001","source_kind":"conversation","recorded_by":"legacy-import"}}"#,
+            "2026-02-03T04:05:06Z",
+        )],
+    )
+    .await;
+
+    let storage = SqliteStorage::open(&path).await.unwrap();
+    let entries = storage
+        .query(&Query {
+            text: "legacy provenance must survive".into(),
+            session_id: Some("session-v01-provenance".into()),
+            work_item_id: None,
+            limit: 10,
+            threshold: 0.0,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id.to_string(), id);
+    assert_eq!(entries[0].metadata, metadata);
+    assert_eq!(entries[0].metadata["provenance"]["work_item_id"], "WI-02");
+    assert_eq!(
+        entries[0].metadata["provenance"]["source_id"],
+        "legacy-source-001"
+    );
+    assert_eq!(
+        entries[0].metadata["provenance"]["source_kind"],
+        "conversation"
+    );
+    assert_eq!(
+        entries[0].metadata["provenance"]["recorded_by"],
+        "legacy-import"
+    );
+
+    storage.pool().close().await;
+    wi02_remove_database_files(&path).await;
+}
+
+#[tokio::test]
+async fn migration_is_idempotent() {
+    let id_one = Uuid::new_v4().to_string();
+    let id_two = Uuid::new_v4().to_string();
+    let path = wi02_create_v01_fixture(
+        "migration_is_idempotent",
+        &[
+            (
+                id_one.as_str(),
+                "session-idempotent",
+                "first legacy row",
+                r#"{"row":1}"#,
+                "2026-03-04T05:06:07Z",
+            ),
+            (
+                id_two.as_str(),
+                "session-idempotent",
+                "second legacy row",
+                r#"{"row":2}"#,
+                "2026-03-05T05:06:07Z",
+            ),
+        ],
+    )
+    .await;
+
+    let storage = SqliteStorage::open(&path).await.unwrap();
+    let first_memory_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    let first_migration_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    let first_engineering_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memories")
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+
+    storage.pool().close().await;
+
+    let storage = SqliteStorage::open(&path).await.unwrap();
+    let second_memory_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    let second_migration_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    let second_engineering_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memories")
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+
+    assert_eq!(first_memory_count, 2);
+    assert_eq!(second_memory_count, first_memory_count);
+    assert_eq!(second_migration_count, first_migration_count);
+    assert_eq!(second_engineering_count, first_engineering_count);
+
+    storage.pool().close().await;
+    wi02_remove_database_files(&path).await;
+}
+
+#[tokio::test]
+async fn migration_failure_is_non_destructive() {
+    let id = Uuid::new_v4().to_string();
+    let path = wi02_create_v01_fixture(
+        "migration_failure_is_non_destructive",
+        &[(
+            id.as_str(),
+            "session-failure",
+            "legacy row must remain after failed migration",
+            r#"{"preserve":true}"#,
+            "2026-04-05T06:07:08Z",
+        )],
+    )
+    .await;
+
+    let pool = wi02_raw_pool(&path).await;
+    sqlx::query(
+        r#"
+        CREATE TABLE engineering_memories (
+            incompatible_column TEXT NOT NULL
+        )
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let result = SqliteStorage::open(&path).await;
+    assert!(result.is_err());
+
+    let pool = wi02_raw_pool(&path).await;
+    let legacy_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(legacy_count, 1);
+
+    let legacy_id: String = sqlx::query_scalar("SELECT id FROM memories")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(legacy_id, id);
+
+    let work_item_column_count: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)
+        FROM pragma_table_info('memories')
+        WHERE name = 'work_item_id'
+        "#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(work_item_column_count, 0);
+
+    pool.close().await;
+    wi02_remove_database_files(&path).await;
+}
+
+#[tokio::test]
+async fn migration_does_not_verify_legacy_data() {
+    let id = Uuid::new_v4().to_string();
+    let path = wi02_create_v01_fixture(
+        "migration_does_not_verify_legacy_data",
+        &[(
+            id.as_str(),
+            "session-no-verification",
+            "legacy data is not reclassified as typed data",
+            r#"{"kind":"legacy-only","untrusted_payload":{"arbitrary":true}}"#,
+            "2026-05-06T07:08:09Z",
+        )],
+    )
+    .await;
+
+    let storage = SqliteStorage::open(&path).await.unwrap();
+
+    let legacy_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    let typed_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memories")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+
+    assert_eq!(legacy_count, 1);
+    assert_eq!(typed_count, 0);
+
+    let entries = storage
+        .query(&Query {
+            text: "legacy data is not reclassified as typed data".into(),
+            session_id: Some("session-no-verification".into()),
+            work_item_id: None,
+            limit: 10,
+            threshold: 0.0,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id.to_string(), id);
+    assert_eq!(entries[0].metadata["kind"], "legacy-only");
+
+    storage.pool().close().await;
+    wi02_remove_database_files(&path).await;
+}
+
+#[tokio::test]
+async fn legacy_unscoped_records_remain_unscoped() {
+    let id = Uuid::new_v4().to_string();
+    let path = wi02_create_v01_fixture(
+        "legacy_unscoped_records_remain_unscoped",
+        &[(
+            id.as_str(),
+            "session-legacy-unscoped",
+            "legacy row has no work item scope",
+            r#"{"scope":"legacy-unscoped"}"#,
+            "2026-06-07T08:09:10Z",
+        )],
+    )
+    .await;
+
+    let storage = SqliteStorage::open(&path).await.unwrap();
+
+    let entries = storage
+        .query(&Query {
+            text: "legacy row has no work item scope".into(),
+            session_id: Some("session-legacy-unscoped".into()),
+            work_item_id: None,
+            limit: 10,
+            threshold: 0.0,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id.to_string(), id);
+
+    let work_item_entries = storage
+        .query(&Query {
+            text: "legacy row has no work item scope".into(),
+            session_id: None,
+            work_item_id: Some("WI-02".into()),
+            limit: 10,
+            threshold: 0.0,
+        })
+        .await
+        .unwrap();
+
+    assert!(work_item_entries.is_empty());
+
+    let work_item_id: Option<String> =
+        sqlx::query_scalar("SELECT work_item_id FROM memories WHERE id = ?")
+            .bind(&id)
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+    assert_eq!(work_item_id, None);
+
+    storage.pool().close().await;
+    wi02_remove_database_files(&path).await;
+}
+
+#[tokio::test]
+async fn schema_version_is_recorded_independently() {
+    let path = database_path("schema_version_is_recorded_independently");
+    wi02_remove_database_files(&path).await;
+
+    let (storage, _) = open_db("schema_version_is_recorded_independently").await;
+
+    let recorded_version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        recorded_version,
+        ai_memory_adapter::storage::sqlite::SCHEMA_VERSION
+    );
+    assert_ne!(recorded_version.to_string(), "0.1");
+
+    storage.pool().close().await;
+    wi02_remove_database_files(&path).await;
+}
+
+#[tokio::test]
+async fn newer_schema_version_is_rejected() {
+    let path = database_path("newer_schema_version_is_rejected");
+    wi02_remove_database_files(&path).await;
+
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        r#"
+        CREATE TABLE schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        )
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let newer_version = ai_memory_adapter::storage::sqlite::SCHEMA_VERSION + 1;
+    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+        .bind(newer_version)
+        .bind("2026-07-08T09:10:11Z")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let result = SqliteStorage::open(&path).await;
+    match result {
+        Err(AdapterError::Storage(message)) => {
+            assert!(message.contains("unsupported newer schema version"));
+        }
+        other => panic!(
+            "expected unsupported newer schema version error, got {}",
+            match other {
+                Ok(_) => "Ok(SqliteStorage)".to_string(),
+                Err(error) => format!("Err({error})"),
+            }
+        ),
+    }
+
+    let pool = wi02_raw_pool(&path).await;
+    let recorded_version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(recorded_version, newer_version);
+
+    pool.close().await;
+    wi02_remove_database_files(&path).await;
+}
