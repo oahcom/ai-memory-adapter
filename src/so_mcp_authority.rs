@@ -106,6 +106,14 @@ pub struct TrustedKey {
     pub compromised_from: Option<i64>,
 }
 
+/// Latest TrustRoot checkpoint supplied by an independently authenticated source.
+/// It must not be reconstructed from the SQLite database being checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustRootCheckpoint {
+    pub root_version: u64,
+    pub registry_digest: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RevocationRecord {
@@ -1236,11 +1244,33 @@ mod tests {
             .unwrap();
         drop(connection);
         let restarted = BrokerStore::new(restarted_pool.clone());
+        let checkpoint = TrustRootCheckpoint {
+            root_version: updated.version(),
+            registry_digest: updated.digest().to_owned(),
+        };
         let recovered = restarted
-            .load_authenticated_trust_root("bootstrap", &bootstrap_key.verifying_key().to_bytes())
+            .load_authenticated_trust_root(
+                "bootstrap",
+                &bootstrap_key.verifying_key().to_bytes(),
+                &checkpoint,
+            )
             .await
             .unwrap();
         assert_eq!(recovered, updated);
+        let stale_checkpoint = TrustRootCheckpoint {
+            root_version: authenticated.version(),
+            registry_digest: authenticated.digest().to_owned(),
+        };
+        assert!(matches!(
+            restarted
+                .load_authenticated_trust_root(
+                    "bootstrap",
+                    &bootstrap_key.verifying_key().to_bytes(),
+                    &stale_checkpoint
+                )
+                .await,
+            Err(BrokerStoreError::InvalidTrustRootHistory)
+        ));
         assert_eq!(
             recovered.root.revocations[0].revocation_event_id,
             "revoke-event-0007"
@@ -1251,7 +1281,8 @@ mod tests {
             restarted
                 .load_authenticated_trust_root(
                     "bootstrap",
-                    &bootstrap_key.verifying_key().to_bytes()
+                    &bootstrap_key.verifying_key().to_bytes(),
+                    &checkpoint
                 )
                 .await,
             Err(BrokerStoreError::InvalidTrustRootHistory)
@@ -1267,7 +1298,8 @@ mod tests {
             restarted
                 .load_authenticated_trust_root(
                     "bootstrap",
-                    &bootstrap_key.verifying_key().to_bytes()
+                    &bootstrap_key.verifying_key().to_bytes(),
+                    &checkpoint
                 )
                 .await,
             Err(BrokerStoreError::InvalidTrustRootHistory)

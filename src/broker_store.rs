@@ -13,7 +13,7 @@ use crate::sandbox_broker::{AuthoritySnapshot, PublishPlan};
 use crate::so_mcp_authority::{
     verify_dispatch_receipt, verify_receipt, verify_serialized_trust_root_history,
     verify_trust_root_history, AuthenticatedTrustRoot, AuthorityError, PublicationIntent,
-    SoMcpAuthorityPort, VerifiedAuthorityReceipt, VerifiedDispatchReceipt,
+    SoMcpAuthorityPort, TrustRootCheckpoint, VerifiedAuthorityReceipt, VerifiedDispatchReceipt,
     VerifiedPublicationReceipt,
 };
 
@@ -217,6 +217,7 @@ impl BrokerStore {
         &self,
         pinned_key_id: &str,
         pinned_public_key: &[u8; 32],
+        expected_checkpoint: &TrustRootCheckpoint,
     ) -> Result<AuthenticatedTrustRoot, BrokerStoreError> {
         let rows = sqlx::query(
             "SELECT root_version, previous_root_digest, registry_digest, authenticated_root_json
@@ -256,10 +257,15 @@ impl BrokerStore {
         if stored_head != expected_head {
             return Err(BrokerStoreError::InvalidTrustRootHistory);
         }
-        history
+        let latest = history
             .last()
-            .cloned()
-            .ok_or(BrokerStoreError::InvalidTrustRootHistory)
+            .ok_or(BrokerStoreError::InvalidTrustRootHistory)?;
+        if latest.version() != expected_checkpoint.root_version
+            || latest.digest() != expected_checkpoint.registry_digest
+        {
+            return Err(BrokerStoreError::InvalidTrustRootHistory);
+        }
+        Ok(latest.clone())
     }
 
     /// Installs broker tables. Call from the same schema initialization
