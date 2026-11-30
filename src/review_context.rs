@@ -1,0 +1,586 @@
+//! Independently compiled, role-scoped reviewer context.
+//!
+//! Reviewer isolation is enforced before evidence is exposed. Implementer
+//! records are filtered, while unverifiable or mixed precompiled datasets
+//! are rejected in their entirety.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::convergence::sha256;
+
+pub const REVIEWER_POLICY_VERSION: &str = "reviewer-isolation-v1";
+pub const REVIEW_CONTEXT_SCHEMA_VERSION: u64 = 1;
+pub const DEFAULT_MAX_CHARS: usize = 100_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewIdentity {
+    pub reviewer_account_id: String,
+    pub implementer_account_id: String,
+    pub reviewer_session_id: String,
+    pub implementer_session_id: String,
+    pub independent_account_binding: bool,
+    pub independent_session_created: bool,
+}
+
+impl ReviewIdentity {
+    pub fn validate(&self) -> Result<(), ReviewContextError> {
+        if self.reviewer_account_id.trim().is_empty()
+            || self.implementer_account_id.trim().is_empty()
+        {
+            return Err(ReviewContextError::MissingReviewerAccount);
+        }
+
+        if self.reviewer_account_id == self.implementer_account_id {
+            return Err(ReviewContextError::SharedAccount);
+        }
+
+        if !self.independent_account_binding {
+            return Err(ReviewContextError::UnverifiedAccountBinding);
+        }
+
+        if self.reviewer_session_id.trim().is_empty()
+            || self.implementer_session_id.trim().is_empty()
+        {
+            return Err(ReviewContextError::MissingReviewerSession);
+        }
+
+        if self.reviewer_session_id == self.implementer_session_id {
+            return Err(ReviewContextError::SharedSession);
+        }
+
+        if !self.independent_session_created {
+            return Err(ReviewContextError::UnverifiedSessionCreation);
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceSource {
+    FrozenSpecification,
+    GitDiff,
+    TrustedCi,
+    TrustedTestRunner,
+    TrustedTool,
+    TrustedReviewer,
+    TrustedGit,
+    TrustedSandbox,
+    Untrusted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EvidenceDocument {
+    pub content: String,
+    pub source: EvidenceSource,
+    pub source_ref: String,
+    pub base_sha: Option<String>,
+    pub head_sha: Option<String>,
+}
+
+impl EvidenceDocument {
+    fn validate(&self) -> Result<(), ReviewContextError> {
+        if self.content.trim().is_empty() || self.source_ref.trim().is_empty() {
+            return Err(ReviewContextError::UntrustedSource);
+        }
+
+        if self.source == EvidenceSource::Untrusted {
+            return Err(ReviewContextError::UntrustedSource);
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckKind {
+    Ci,
+    Test,
+    Clippy,
+    Format,
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeterministicCheck {
+    pub check_id: String,
+    pub kind: CheckKind,
+    pub command: String,
+    pub result: String,
+    pub source_ref: String,
+    pub head_sha: String,
+    pub trusted_executor: bool,
+    pub completed: bool,
+}
+
+impl DeterministicCheck {
+    fn validate(&self, expected_head: &str) -> Result<(), ReviewContextError> {
+        if self.check_id.trim().is_empty()
+            || self.command.trim().is_empty()
+            || self.result.trim().is_empty()
+            || self.source_ref.trim().is_empty()
+        {
+            return Err(ReviewContextError::UntrustedSource);
+        }
+
+        if !self.trusted_executor {
+            return Err(ReviewContextError::UntrustedSource);
+        }
+
+        if !self.completed {
+            return Err(ReviewContextError::IncompleteSourceSet);
+        }
+
+        if self.head_sha != expected_head {
+            return Err(ReviewContextError::HeadShaMismatch);
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordKind {
+    Finding,
+    Attempt,
+    AntiPattern,
+    Conversation,
+    SessionSummary,
+    MixedContext,
+    ExecutionResult,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorRole {
+    Reviewer,
+    Implementer,
+    Coordinator,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingState {
+    Open,
+    Closed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextRecord {
+    pub record_id: String,
+    pub kind: RecordKind,
+    pub author_role: AuthorRole,
+    pub source: EvidenceSource,
+    pub source_ref: String,
+    pub state: Option<FindingState>,
+    pub content: String,
+    pub trusted: bool,
+    pub visibility_verified: bool,
+}
+
+impl ContextRecord {
+    fn is_allowed_reviewer_finding(&self) -> bool {
+        self.kind == RecordKind::Finding
+            && self.author_role == AuthorRole::Reviewer
+            && self.source == EvidenceSource::TrustedReviewer
+            && self.trusted
+            && self.visibility_verified
+            && self.state.is_some()
+            && !self.record_id.trim().is_empty()
+            && !self.source_ref.trim().is_empty()
+            && !self.content.trim().is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorKind {
+    GitCommit,
+    CiRun,
+    SandboxEvidence,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Anchor {
+    pub anchor_id: String,
+    pub kind: AnchorKind,
+    pub source: EvidenceSource,
+    pub source_ref: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub trusted_source: bool,
+}
+
+impl Anchor {
+    fn validate(&self, expected_base: &str, expected_head: &str) -> Result<(), ReviewContextError> {
+        if !valid_git_sha(&self.base_sha) || !valid_git_sha(&self.head_sha) {
+            return Err(ReviewContextError::InvalidGitSha);
+        }
+
+        if !self.trusted_source
+            || self.source == EvidenceSource::Untrusted
+            || self.source_ref.trim().is_empty()
+            || self.anchor_id.trim().is_empty()
+        {
+            return Err(ReviewContextError::UntrustedSource);
+        }
+
+        if self.base_sha != expected_base || self.head_sha != expected_head {
+            return Err(ReviewContextError::AnchorStale);
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IsolationAttestation {
+    pub policy_version: Option<String>,
+    pub isolation_proof_present: bool,
+    pub precompiled: bool,
+    pub precompiled_mixed_context: bool,
+    pub source_provenance_complete: bool,
+    pub filter_completed: bool,
+    pub result_complete: bool,
+}
+
+impl IsolationAttestation {
+    fn validate(&self) -> Result<(), ReviewContextError> {
+        if self.policy_version.as_deref() != Some(REVIEWER_POLICY_VERSION) {
+            return Err(ReviewContextError::MissingIsolationPolicy);
+        }
+
+        if self.precompiled && self.precompiled_mixed_context {
+            return Err(ReviewContextError::MixedPrecompiledContext);
+        }
+
+        if !self.isolation_proof_present {
+            return Err(ReviewContextError::IsolationProofMissing);
+        }
+
+        if !self.source_provenance_complete {
+            return Err(ReviewContextError::UntrustedSource);
+        }
+
+        if !self.filter_completed {
+            return Err(ReviewContextError::FilterExecutionFailed);
+        }
+
+        if !self.result_complete {
+            return Err(ReviewContextError::IncompleteSourceSet);
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewContextInput {
+    pub identity: ReviewIdentity,
+    pub repository_id: String,
+    pub handoff_target_repository_id: Option<String>,
+    pub cross_repository_handoff_verified: bool,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub frozen_spec: EvidenceDocument,
+    pub diff: EvidenceDocument,
+    pub checks: Vec<DeterministicCheck>,
+    pub records: Vec<ContextRecord>,
+    pub anchors: Vec<Anchor>,
+    pub isolation: IsolationAttestation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextBudget {
+    pub max_chars: usize,
+    pub used_chars: usize,
+    pub entries_returned: usize,
+    pub entries_omitted: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextAnchors {
+    pub base_sha: String,
+    pub head_sha: String,
+    pub anchor_set_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewerContext {
+    pub schema_version: u64,
+    pub compiler_version: String,
+    pub policy_version: String,
+    pub repository_id: String,
+    pub reviewer_account_id: String,
+    pub reviewer_session_id: String,
+    pub frozen_spec: EvidenceDocument,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub diff: EvidenceDocument,
+    pub checks: Vec<DeterministicCheck>,
+    pub findings: Vec<ContextRecord>,
+    pub anchors: Vec<Anchor>,
+    pub budget: ContextBudget,
+    pub anchors_metadata: ContextAnchors,
+    pub context_hash: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompileOptions {
+    pub max_chars: usize,
+    pub findings_open_only: bool,
+    pub include_attempts: bool,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            max_chars: DEFAULT_MAX_CHARS,
+            findings_open_only: false,
+            include_attempts: false,
+        }
+    }
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ReviewContextError {
+    #[error("reviewer account identifier is missing")]
+    MissingReviewerAccount,
+    #[error("reviewer and implementer share an account")]
+    SharedAccount,
+    #[error("reviewer session identifier is missing")]
+    MissingReviewerSession,
+    #[error("reviewer and implementer share a session")]
+    SharedSession,
+    #[error("independent account binding is unverified")]
+    UnverifiedAccountBinding,
+    #[error("independent session creation is unverified")]
+    UnverifiedSessionCreation,
+    #[error("reviewer isolation policy is missing or unsupported")]
+    MissingIsolationPolicy,
+    #[error("precompiled context contains mixed visibility")]
+    MixedPrecompiledContext,
+    #[error("reviewer isolation proof is missing")]
+    IsolationProofMissing,
+    #[error("reviewer visibility filter failed")]
+    FilterExecutionFailed,
+    #[error("source dataset is incomplete")]
+    IncompleteSourceSet,
+    #[error("evidence source is not trusted")]
+    UntrustedSource,
+    #[error("author role cannot be verified")]
+    UnverifiedAuthorRole,
+    #[error("context hash does not match its contents")]
+    ContextHashMismatch,
+    #[error("invalid Git SHA")]
+    InvalidGitSha,
+    #[error("evidence does not match the requested head SHA")]
+    HeadShaMismatch,
+    #[error("anchor does not match the requested base/head")]
+    AnchorStale,
+    #[error("cross-repository handoff is not verified")]
+    UnverifiedRepositoryHandoff,
+    #[error("context budget is zero")]
+    ZeroBudget,
+    #[error("mandatory reviewer context exceeds its budget")]
+    ContextTooLarge,
+    #[error("context serialization failed")]
+    SerializationFailed,
+}
+
+pub fn valid_git_sha(value: &str) -> bool {
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn verify_repository_handoff(input: &ReviewContextInput) -> Result<(), ReviewContextError> {
+    if input.repository_id.trim().is_empty() {
+        return Err(ReviewContextError::UntrustedSource);
+    }
+
+    if let Some(target) = &input.handoff_target_repository_id {
+        if target.trim().is_empty() {
+            return Err(ReviewContextError::UntrustedSource);
+        }
+
+        if target != &input.repository_id && !input.cross_repository_handoff_verified {
+            return Err(ReviewContextError::UnverifiedRepositoryHandoff);
+        }
+    }
+
+    Ok(())
+}
+
+fn serialized_chars<T: Serialize>(value: &T) -> Result<usize, ReviewContextError> {
+    let encoded =
+        serde_json::to_string(value).map_err(|_| ReviewContextError::SerializationFailed)?;
+    Ok(encoded.chars().count())
+}
+
+fn stable_hash<T: Serialize>(value: &T) -> Result<String, ReviewContextError> {
+    let encoded = serde_json::to_vec(value).map_err(|_| ReviewContextError::SerializationFailed)?;
+    Ok(sha256(&encoded))
+}
+
+/// Recomputes the context hash from the complete context payload.
+///
+/// The stored `context_hash` field is cleared before hashing because the
+/// compiler creates the original hash over the context with that field empty.
+pub fn verify_context_hash(context: &ReviewerContext) -> Result<(), ReviewContextError> {
+    let mut unhashed_context = context.clone();
+    unhashed_context.context_hash.clear();
+
+    let expected_hash = stable_hash(&unhashed_context)?;
+
+    if context.context_hash != expected_hash {
+        return Err(ReviewContextError::ContextHashMismatch);
+    }
+
+    Ok(())
+}
+
+pub fn compile_context(
+    input: ReviewContextInput,
+    options: CompileOptions,
+) -> Result<ReviewerContext, ReviewContextError> {
+    // Identity failures take precedence over all evidence processing.
+    input.identity.validate()?;
+    input.isolation.validate()?;
+
+    verify_repository_handoff(&input)?;
+
+    if !valid_git_sha(&input.base_sha) || !valid_git_sha(&input.head_sha) {
+        return Err(ReviewContextError::InvalidGitSha);
+    }
+
+    if options.max_chars == 0 {
+        return Err(ReviewContextError::ZeroBudget);
+    }
+
+    input.frozen_spec.validate()?;
+    input.diff.validate()?;
+
+    if input.frozen_spec.source != EvidenceSource::FrozenSpecification {
+        return Err(ReviewContextError::UntrustedSource);
+    }
+
+    if input.diff.source != EvidenceSource::GitDiff
+        || input.diff.base_sha.as_deref() != Some(input.base_sha.as_str())
+        || input.diff.head_sha.as_deref() != Some(input.head_sha.as_str())
+    {
+        return Err(ReviewContextError::HeadShaMismatch);
+    }
+
+    for check in &input.checks {
+        check.validate(&input.head_sha)?;
+    }
+
+    // An unknown author role is not equivalent to a non-reviewer role:
+    // provenance cannot be established, so reject the input instead of
+    // silently treating the record as ordinary filtered material.
+    if input
+        .records
+        .iter()
+        .any(|record| record.author_role == AuthorRole::Unknown)
+    {
+        return Err(ReviewContextError::UnverifiedAuthorRole);
+    }
+
+    let mut findings: Vec<ContextRecord> = input
+        .records
+        .into_iter()
+        .filter(ContextRecord::is_allowed_reviewer_finding)
+        .filter(|record| !options.findings_open_only || record.state == Some(FindingState::Open))
+        .collect();
+
+    findings.sort_by(|left, right| left.record_id.cmp(&right.record_id));
+
+    let mut anchors = input.anchors;
+
+    for anchor in &anchors {
+        anchor.validate(&input.base_sha, &input.head_sha)?;
+    }
+
+    anchors.sort_by(|left, right| left.anchor_id.cmp(&right.anchor_id));
+
+    let mut checks = input.checks;
+    checks.sort_by(|left, right| left.check_id.cmp(&right.check_id));
+
+    let anchor_hash = stable_hash(&anchors)?;
+
+    // Mandatory material is never truncated. An undersized budget rejects
+    // compilation rather than exposing a misleading partial review package.
+    let mandatory = (
+        &input.frozen_spec,
+        &input.base_sha,
+        &input.head_sha,
+        &input.diff,
+        &checks,
+        &anchors,
+    );
+
+    let mandatory_chars = serialized_chars(&mandatory)?;
+
+    if mandatory_chars > options.max_chars {
+        return Err(ReviewContextError::ContextTooLarge);
+    }
+
+    let mut used_chars = mandatory_chars;
+    let mut accepted = Vec::new();
+    let mut omitted = 0usize;
+
+    for finding in findings {
+        let size = serialized_chars(&finding)?;
+
+        if used_chars.saturating_add(size) > options.max_chars {
+            omitted += 1;
+        } else {
+            used_chars += size;
+            accepted.push(finding);
+        }
+    }
+
+    let mut context = ReviewerContext {
+        schema_version: REVIEW_CONTEXT_SCHEMA_VERSION,
+        compiler_version: "ma-review-context-v1".to_owned(),
+        policy_version: REVIEWER_POLICY_VERSION.to_owned(),
+        repository_id: input.repository_id,
+        reviewer_account_id: input.identity.reviewer_account_id,
+        reviewer_session_id: input.identity.reviewer_session_id,
+        frozen_spec: input.frozen_spec,
+        base_sha: input.base_sha.clone(),
+        head_sha: input.head_sha.clone(),
+        diff: input.diff,
+        checks,
+        findings: accepted,
+        anchors,
+        budget: ContextBudget {
+            max_chars: options.max_chars,
+            used_chars,
+            entries_returned: 0,
+            entries_omitted: omitted,
+        },
+        anchors_metadata: ContextAnchors {
+            base_sha: input.base_sha,
+            head_sha: input.head_sha,
+            anchor_set_hash: anchor_hash,
+        },
+        context_hash: String::new(),
+    };
+
+    context.budget.entries_returned = context.findings.len();
+
+    context.context_hash = stable_hash(&context)?;
+
+    Ok(context)
+}
+
+/// Returns true only when the two identities can represent separate sessions
+/// and the caller supplied an explicit account-binding assertion.
+pub fn independent_identity(identity: &ReviewIdentity) -> bool {
+    identity.validate().is_ok()
+}

@@ -18,6 +18,7 @@ dependencies = [
  "faiss",
  "hex",
  "hmac",
+ "libc",
  "qdrant-client",
  "serde",
  "serde_json",

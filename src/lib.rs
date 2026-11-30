@@ -4,11 +4,16 @@
 //! boundaries. They do not perform network or model operations.
 
 pub mod adapter;
+pub mod broker_store;
 pub mod capability;
 pub mod context;
 pub mod convergence;
+pub mod convergence_intake;
 pub mod loop_closure;
 pub mod loop_driver;
+pub mod review_context;
+pub mod review_verdict;
+pub mod rotate;
 pub mod sandbox_broker;
 pub mod storage;
 

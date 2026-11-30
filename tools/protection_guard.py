@@ -132,11 +132,55 @@ def fetch_live(auth_file):
     )
 
     protection = api_get(protection_url, auth_file)
+
+    # The collection endpoint discovers ruleset IDs but does not
+    # provide the complete rules array.
     rulesets = api_get(rulesets_url, auth_file)
+
+    matches = [
+        item
+        for item in rulesets
+        if item.get("id") == 27830208
+    ]
+
+    if len(matches) != 1:
+        raise GuardError(
+            "Expected exactly one ruleset 27830208; "
+            f"found {len(matches)}"
+        )
+
+    # The detail endpoint is authoritative for the rules array.
+    detail_url = f"{rulesets_url}/27830208"
+    detail = api_get(detail_url, auth_file)
+
+    if detail.get("id") != 27830208:
+        raise GuardError(
+            "Ruleset detail endpoint returned an unexpected ID"
+        )
+
+    if "rules" not in detail:
+        raise GuardError(
+            "Ruleset detail response is missing the rules field"
+        )
+
+    if not isinstance(detail["rules"], list):
+        raise GuardError(
+            "Ruleset detail rules field must be a JSON array"
+        )
+
+    if "bypass_actors" not in detail:
+        raise GuardError(
+            "Ruleset detail response is missing bypass_actors"
+        )
+
+    if not isinstance(detail["bypass_actors"], list):
+        raise GuardError(
+            "Ruleset detail bypass_actors must be a JSON array"
+        )
 
     return {
         "protection": protection,
-        "rulesets": rulesets,
+        "rulesets": [detail],
     }
 
 
@@ -176,7 +220,36 @@ def fingerprint(snapshot):
         for item in checks
     })
 
-    rulesets = snapshot.get("rulesets", [])
+    rulesets = snapshot.get("rulesets")
+
+    if not isinstance(rulesets, list):
+        raise GuardError(
+            "Snapshot rulesets must be a JSON array"
+        )
+
+    for item in rulesets:
+        if item.get("id") == 27830208:
+            if "rules" not in item:
+                raise GuardError(
+                    "Ruleset 27830208 snapshot is missing rules; "
+                    "refusing incomplete protection fingerprint"
+                )
+
+            if not isinstance(item["rules"], list):
+                raise GuardError(
+                    "Ruleset 27830208 snapshot rules must be a JSON array"
+                )
+
+            if "bypass_actors" not in item:
+                raise GuardError(
+                    "Ruleset 27830208 snapshot is missing bypass_actors"
+                )
+
+            if not isinstance(item["bypass_actors"], list):
+                raise GuardError(
+                    "Ruleset 27830208 snapshot bypass_actors "
+                    "must be a JSON array"
+                )
 
     normalized_rulesets = []
 
@@ -583,6 +656,47 @@ def self_test():
         flipped["strict"] = False
 
         run_case("C STRICT RELAXED", flipped, 2)
+
+        # D: remove one existing ruleset protection rule.
+        # Both deletion and non_fast_forward must remain protected.
+        rules_drift = json.loads(canonical_json(baseline))
+
+        if len(rules_drift["rulesets"]) != 1:
+            raise AssertionError(
+                "AC-D requires exactly one protected ruleset"
+            )
+
+        original_rules = rules_drift["rulesets"][0]["rules"]
+
+        if len(original_rules) != 2:
+            raise AssertionError(
+                "AC-D requires exactly two baseline rules"
+            )
+
+        original_types = {
+            item["type"]
+            for item in original_rules
+        }
+
+        if original_types != {
+            "deletion",
+            "non_fast_forward",
+        }:
+            raise AssertionError(
+                f"Unexpected AC-D baseline rules: {original_types}"
+            )
+
+        rules_drift["rulesets"][0]["rules"] = [
+            item
+            for item in original_rules
+            if item["type"] != "deletion"
+        ]
+
+        run_case(
+            "D RULESET RULE REMOVED",
+            rules_drift,
+            2,
+        )
 
     print("ALL SELF-TESTS PASSED")
     return 0
