@@ -10,6 +10,8 @@ pub mod context;
 pub mod convergence;
 pub mod loop_closure;
 pub mod loop_driver;
+pub mod review_context;
+pub mod review_verdict;
 pub mod rotate;
 pub mod sandbox_broker;
 pub mod storage;
