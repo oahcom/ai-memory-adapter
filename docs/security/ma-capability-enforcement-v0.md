@@ -273,3 +273,35 @@ Mandatory capability mode must be enabled explicitly in every
 deployment that claims mandatory capability enforcement.
 
 This policy does not authorize direct merge by a ChatGPT session.
+
+### Scope of the SO real-adapter e2e gate
+
+The SO `e2e against real memory-stdio (legacy v0.1; no capability coverage)` job
+is intentionally pinned to MA commit
+`0c4f94ad28c8bf4f9342bc4806de43e0a306ebea`.
+
+This gate verifies the SO client's real-binary v0.1 store/retrieve behavior
+and WorkItem/session isolation. It does not pass `--capability-key-file` or
+`--require-capability`, and the SO production client does not attach a
+capability to its requests. Therefore, this gate provides no evidence that
+the SO production client issues or transmits capabilities, or that the
+production SO-to-MA request path exercises MA capability verification.
+
+Capability interoperability is covered separately by the
+`cross-repository contract (pinned MA)` job, which pins MA to
+`9a98aba9a654f410fe5ac505f71b680204c20561` and exercises the real MA verifier
+using the SO-side contract test issuer and client mapping.
+
+The two pins serve different test purposes. They are not interchangeable and
+must not be synchronized merely because both jobs build or invoke
+`memory-stdio`.
+
+`tests/capability_enforcement_regression.rs` is an MA-side process-level
+integration regression suite: it exercises the real `memory-stdio` binary,
+capability verifier, and SQLite persistence boundary. It is not a
+cross-repository SO-to-MA end-to-end test because its capabilities are
+constructed by MA test fixtures rather than issued and transmitted through
+the production SO authority, signer, and MemoryAdapterClient path.
+
+The `cross-repository contract (pinned MA)` job is the designated and sole
+cross-repository capability interoperability end-to-end gate.
