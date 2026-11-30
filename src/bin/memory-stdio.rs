@@ -456,7 +456,7 @@ async fn handle(
             ),
         );
     };
-    if operation != "store" && operation != "retrieve" && operation != "get_store_status" {
+    if operation != "store" && operation != "retrieve" && operation != "get_store_receipt" {
         return error_response(
             request_id,
             &Failure::new(
@@ -532,7 +532,7 @@ async fn handle(
     let result = match operation {
         "store" => store(payload, db_path, storage).await,
         "retrieve" => retrieve(payload, db_path, storage).await,
-        "get_store_status" => get_store_status(payload, db_path, storage).await,
+        "get_store_receipt" => get_store_receipt(payload, db_path, storage).await,
         _ => unreachable!(),
     };
 
@@ -594,24 +594,24 @@ async fn store(
     };
 
     let storage = open_storage(db_path, slot).await?;
-    let memory_id = match (
-        payload.get("idempotency_key"),
-        payload.get("payload_digest"),
-    ) {
+    let memory_id = match (payload.get("request_id"), payload.get("payload_digest")) {
         (None, None) => storage.store(entry).await.map_err(storage_failure)?,
-        (Some(Value::String(key)), Some(Value::String(digest))) => storage
-            .store_idempotent(entry, key, digest)
+        (Some(Value::String(request_id)), Some(Value::String(payload_digest))) => storage
+            .store_idempotent(entry, request_id, payload_digest)
             .await
             .map_err(|error| match error {
                 AdapterError::Validation(message) if message == "IDEMPOTENCY_CONFLICT" => {
-                    Failure::new("IDEMPOTENCY_CONFLICT", "idempotency key binding conflict")
+                    Failure::new(
+                        "IDEMPOTENCY_CONFLICT",
+                        "request_id is already bound to a different scope or payload_digest",
+                    )
                 }
                 other => storage_failure(other),
             })?,
         _ => {
             return Err(Failure::new(
                 "INVALID_REQUEST",
-                "idempotency_key and payload_digest must be supplied together as strings",
+                "request_id and payload_digest must be supplied together as strings",
             ))
         }
     };
@@ -619,23 +619,32 @@ async fn store(
     Ok(json!({ "memory_id": memory_id.to_string() }))
 }
 
-async fn get_store_status(
+async fn get_store_receipt(
     payload: &Map<String, Value>,
     db_path: &str,
     slot: &mut Option<SqliteStorage>,
 ) -> Result<Value, Failure> {
     let work_item_id = work_item_scope(payload)?;
     let session_id = required_str(payload, "session_id")?;
-    let key = required_str(payload, "idempotency_key")?;
-    let digest = required_str(payload, "payload_digest")?;
+    let request_id = required_str(payload, "request_id")?;
     let storage = open_storage(db_path, slot).await?;
     let receipt = storage
-        .get_store_status(&work_item_id, &session_id, &key, &digest)
+        .get_store_receipt(&work_item_id, &session_id, &request_id)
         .await
         .map_err(storage_failure)?;
     Ok(match receipt {
-        Some(id) => json!({ "status": "PERSISTED", "memory_id": id.to_string() }),
-        None => json!({ "status": "NOT_FOUND" }),
+        Some(receipt) => json!({
+            "status": "PERSISTED",
+            "receipt": {
+                "request_id": receipt.request_id,
+                "payload_digest": receipt.payload_digest,
+                "work_item_id": receipt.work_item_id,
+                "session_id": receipt.session_id,
+                "memory_id": receipt.memory_id.to_string(),
+                "created_at": receipt.created_at
+            }
+        }),
+        None => json!({ "status": "NOT_FOUND", "receipt": null }),
     })
 }
 
