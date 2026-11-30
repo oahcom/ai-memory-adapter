@@ -167,7 +167,7 @@ fn v02_replay_returns_the_original_memory_id() {
     let db = files.create("database.sqlite3");
     let request = store_request("req-v02-replay", "F-1");
 
-    let mut run = || {
+    let run = || {
         let mut child = Command::new(env!("CARGO_BIN_EXE_memory-stdio"))
             .arg("--db")
             .arg(&db)
@@ -204,7 +204,7 @@ fn v02_conflicting_digest_for_the_same_request_id_is_rejected() {
     let mut files = TemporaryFiles::new();
     let db = files.create("database.sqlite3");
 
-    let mut run = |request: &Value| {
+    let run = |request: &Value| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_memory-stdio"))
             .arg("--db")
             .arg(&db)
