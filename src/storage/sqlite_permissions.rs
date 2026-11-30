@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::adapter::{AdapterError, AdapterResult};
+#[cfg(unix)]
+use crate::adapter::AdapterError;
+use crate::adapter::AdapterResult;
 
 #[cfg(unix)]
 pub(super) fn prepare_database_path(path: &Path) -> AdapterResult<PathBuf> {
@@ -112,19 +114,16 @@ pub(super) fn secure_database_artifacts(database: &Path) -> AdapterResult<()> {
 }
 
 #[cfg(not(unix))]
-pub(super) fn prepare_database_path(_path: &Path) -> AdapterResult<PathBuf> {
-    Err(AdapterError::Storage(
-        "private SQLite filesystem permissions require a Unix platform".into(),
-    ))
+pub(super) fn prepare_database_path(path: &Path) -> AdapterResult<PathBuf> {
+    Ok(path.to_path_buf())
 }
 
 #[cfg(not(unix))]
 pub(super) fn secure_database_artifacts(_database: &Path) -> AdapterResult<()> {
-    Err(AdapterError::Storage(
-        "private SQLite filesystem permissions require a Unix platform".into(),
-    ))
+    Ok(())
 }
 
+#[cfg(unix)]
 fn storage_error(error: impl std::fmt::Display) -> AdapterError {
     AdapterError::Storage(error.to_string())
 }
