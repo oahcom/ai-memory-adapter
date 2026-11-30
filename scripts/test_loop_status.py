@@ -662,5 +662,301 @@ class LoopStatusTests(unittest.TestCase):
         )
 
 
+    # WI-03: PR readiness tests.
+
+    def readiness_auditor(
+        self,
+        mergeable=True,
+        runs=None,
+        responses=None,
+    ):
+        item = dict(self.item, status="ACTIVE")
+
+        pr = {
+            "state": "open",
+            "merged": False,
+            "head": {"sha": SHA_HEAD},
+            "base": {"ref": "main"},
+            "mergeable": mergeable,
+            "mergeable_state": (
+                "clean" if mergeable else "dirty"
+            ),
+        }
+
+        head_runs_path = (
+            f"/repos/oahcom/ai-memory-adapter/commits/"
+            f"{SHA_HEAD}/check-runs?per_page=100&page=1"
+        )
+
+        configured = {
+            "/repos/oahcom/ai-memory-adapter/pulls/56": pr,
+            head_runs_path: {
+                "total_count": len(runs or []),
+                "check_runs": runs or [],
+            },
+            self.commit_path: {
+                "sha": SHA_MERGE,
+            },
+            self.check_runs_path: self.success_runs,
+        }
+
+        if responses is not None:
+            configured.update(responses)
+
+        return (
+            self.auditor(
+                responses=configured,
+                items=[item],
+            ),
+            head_runs_path,
+        )
+
+    @staticmethod
+    def make_head_run(
+        status="completed",
+        conclusion="success",
+        head_sha=SHA_HEAD,
+        name="test",
+    ):
+        run = {
+            "name": name,
+            "status": status,
+            "head_sha": head_sha,
+        }
+        if status == "completed":
+            run["conclusion"] = conclusion
+        return run
+
+    def readiness_check(self, auditor):
+        result = auditor.audit()
+        return self.by_id(result, "pr_readiness")
+
+    def test_pr_readiness_stuck_no_ci(self):
+        auditor, _ = self.readiness_auditor(
+            mergeable=False,
+            runs=[],
+        )
+
+        check = self.readiness_check(auditor)
+
+        self.assertEqual(check["status"], STATUS_DRIFT)
+        self.assertEqual(
+            check["evidence"]["readiness"],
+            "STUCK_NO_CI",
+        )
+        self.assertEqual(check["evidence"]["check_runs"], 0)
+
+    def test_pr_readiness_merge_conflict_with_ci_records(self):
+        auditor, _ = self.readiness_auditor(
+            mergeable=False,
+            runs=[self.make_head_run()],
+        )
+
+        check = self.readiness_check(auditor)
+
+        self.assertEqual(check["status"], STATUS_DRIFT)
+        self.assertEqual(
+            check["evidence"]["readiness"],
+            "MERGE_CONFLICT",
+        )
+
+    def test_pr_readiness_ci_pending(self):
+        auditor, _ = self.readiness_auditor(
+            mergeable=True,
+            runs=[
+                self.make_head_run(
+                    status="in_progress",
+                ),
+            ],
+        )
+
+        check = self.readiness_check(auditor)
+
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertEqual(
+            check["evidence"]["readiness"],
+            "CI_PENDING",
+        )
+
+    def test_pr_readiness_queued_ci_is_pending(self):
+        auditor, _ = self.readiness_auditor(
+            mergeable=True,
+            runs=[
+                self.make_head_run(
+                    status="queued",
+                ),
+            ],
+        )
+
+        check = self.readiness_check(auditor)
+
+        self.assertEqual(
+            check["evidence"]["readiness"],
+            "CI_PENDING",
+        )
+
+    def test_pr_readiness_ci_failed(self):
+        auditor, _ = self.readiness_auditor(
+            mergeable=True,
+            runs=[
+                self.make_head_run(
+                    conclusion="failure",
+                ),
+            ],
+        )
+
+        check = self.readiness_check(auditor)
+
+        self.assertEqual(check["status"], STATUS_DRIFT)
+        self.assertEqual(
+            check["evidence"]["readiness"],
+            "CI_FAILED",
+        )
+
+    def test_pr_readiness_all_success_is_ok(self):
+        auditor, _ = self.readiness_auditor(
+            mergeable=True,
+            runs=[
+                self.make_head_run(name="unit"),
+                self.make_head_run(name="integration"),
+            ],
+        )
+
+        check = self.readiness_check(auditor)
+
+        self.assertEqual(check["status"], STATUS_OK)
+        self.assertEqual(
+            check["evidence"]["readiness"],
+            "OK",
+        )
+        self.assertEqual(check["evidence"]["check_runs"], 2)
+
+    def test_pr_readiness_empty_runs_with_mergeable_true_is_unknown(self):
+        auditor, _ = self.readiness_auditor(
+            mergeable=True,
+            runs=[],
+        )
+
+        check = self.readiness_check(auditor)
+
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertEqual(
+            check["evidence"]["readiness"],
+            "UNKNOWN_EVIDENCE",
+        )
+
+    def test_pr_readiness_null_mergeable_is_unknown(self):
+        auditor, _ = self.readiness_auditor(
+            mergeable=None,
+            runs=[],
+        )
+
+        check = self.readiness_check(auditor)
+
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertEqual(
+            check["evidence"]["readiness"],
+            "UNKNOWN_EVIDENCE",
+        )
+
+    def test_pr_readiness_check_runs_request_failure_is_unknown(self):
+        from loop_status import TransportError
+
+        auditor, head_runs_path = self.readiness_auditor(
+            mergeable=False,
+            runs=[],
+        )
+
+        auditor.transport.responses[head_runs_path] = (
+            TransportError("fixture network failure")
+        )
+
+        check = self.readiness_check(auditor)
+
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertEqual(
+            check["evidence"]["readiness"],
+            "UNKNOWN_EVIDENCE",
+        )
+
+    def test_pr_readiness_incomplete_pagination_is_unknown(self):
+        runs = [
+            self.make_head_run(name=f"check-{index}")
+            for index in range(100)
+        ]
+
+        auditor, head_runs_path = self.readiness_auditor(
+            mergeable=False,
+            runs=runs,
+        )
+
+        auditor.transport.responses[head_runs_path] = {
+            "total_count": 101,
+            "check_runs": runs,
+        }
+
+        check = self.readiness_check(auditor)
+
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertEqual(
+            check["evidence"]["readiness"],
+            "UNKNOWN_EVIDENCE",
+        )
+
+    def test_pr_readiness_queries_current_head_not_merge_sha(self):
+        auditor, head_runs_path = self.readiness_auditor(
+            mergeable=True,
+            runs=[self.make_head_run()],
+        )
+
+        check = self.readiness_check(auditor)
+
+        self.assertEqual(check["status"], STATUS_OK)
+        self.assertIn(
+            head_runs_path,
+            auditor.transport.calls,
+        )
+        self.assertNotIn(
+            self.check_runs_path,
+            auditor.transport.calls,
+        )
+
+    def test_pr_readiness_wrong_head_sha_is_unknown(self):
+        auditor, _ = self.readiness_auditor(
+            mergeable=True,
+            runs=[
+                self.make_head_run(
+                    head_sha=SHA_MERGE,
+                ),
+            ],
+        )
+
+        check = self.readiness_check(auditor)
+
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertEqual(
+            check["evidence"]["readiness"],
+            "UNKNOWN_EVIDENCE",
+        )
+
+    def test_pr_readiness_invalid_completed_conclusion_is_unknown(self):
+        auditor, _ = self.readiness_auditor(
+            mergeable=True,
+            runs=[
+                self.make_head_run(
+                    conclusion=None,
+                ),
+            ],
+        )
+
+        check = self.readiness_check(auditor)
+
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertEqual(
+            check["evidence"]["readiness"],
+            "UNKNOWN_EVIDENCE",
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

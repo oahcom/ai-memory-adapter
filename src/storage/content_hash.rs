@@ -1,10 +1,11 @@
-//! `memories.content_hash`: nullable-column migration, backfill, and detection.
+//! `memories.content_hash`: nullable-column migration, backfill, and audit.
 //!
 //! B2-STAGE-1 added the column and filled `NULL` values with
 //! `SHA256(UTF-8 bytes of content)`. B2-STAGE-2 makes every write path fill the
 //! hash and reports duplicate groups scoped to `(work_item_id, content_hash)`.
-//! Nothing here writes `content` or `work_item_id`, creates a unique index, or
-//! deduplicates rows.
+//! Nothing here writes `content` or `work_item_id`, and nothing here treats a
+//! hash as record identity: duplicate hash groups are reported, never merged,
+//! and no content-hash uniqueness is enforced (v0.2 `V2-DEDUP-01`).
 
 use std::path::Path;
 use std::time::Duration;
@@ -20,29 +21,29 @@ use crate::adapter::{AdapterError, AdapterResult};
 /// Length of a lowercase hex-encoded SHA-256 digest.
 pub const HASH_HEX_LEN: usize = 64;
 
-/// The partial unique index created by B2-STAGE-3.
-pub const WORK_ITEM_CONTENT_HASH_INDEX: &str = "ux_memories_work_item_content_hash";
-
-/// What the partial unique index does and does not cover.
+/// The legacy unique index that must not exist.
 ///
-/// The index is `UNIQUE(work_item_id, content_hash) WHERE content_hash IS NOT
-/// NULL`. SQLite compares `NULL`s as distinct in unique indexes, so rows with
-/// `work_item_id IS NULL` can repeat `content_hash` freely: those rows are
-/// reported but not protected by [`WORK_ITEM_CONTENT_HASH_INDEX`].
+/// Content hashes are not record identity: two records may legitimately share
+/// `(work_item_id, content_hash)`. A unique index on that pair is a schema
+/// violation and is dropped during initialization.
+pub const FORBIDDEN_WORK_ITEM_CONTENT_HASH_UNIQUE_INDEX: &str =
+    "ux_memories_work_item_content_hash";
+
+/// Whether a forbidden content-hash unique index is still installed.
+///
+/// Its presence is a schema violation, not a data problem: duplicate hash groups
+/// are legal, so nothing may depend on the index existing or being absent.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct IndexProtection {
-    pub index_name: &'static str,
-    pub index_exists: bool,
-    /// Always `false`: a `NULL` work item is outside the index predicate.
-    pub covers_null_work_item_rows: bool,
+    pub forbidden_index_name: &'static str,
+    pub forbidden_index_present: bool,
 }
 
 impl Default for IndexProtection {
     fn default() -> Self {
         Self {
-            index_name: WORK_ITEM_CONTENT_HASH_INDEX,
-            index_exists: false,
-            covers_null_work_item_rows: false,
+            forbidden_index_name: FORBIDDEN_WORK_ITEM_CONTENT_HASH_UNIQUE_INDEX,
+            forbidden_index_present: false,
         }
     }
 }
@@ -54,9 +55,9 @@ impl Default for IndexProtection {
 /// a hash across different work items are different groups by definition.
 ///
 /// `duplicate_groups` is the sum of two disjoint scopes:
-/// `duplicate_groups_work_item_scoped` (`work_item_id IS NOT NULL`, the range the
-/// unique index enforces) and `duplicate_groups_null_work_item`
-/// (`work_item_id IS NULL`, reported but not index-protected).
+/// `duplicate_groups_work_item_scoped` (`work_item_id IS NOT NULL`) and
+/// `duplicate_groups_null_work_item` (`work_item_id IS NULL`). Both are
+/// observation only: duplicate hash groups are legal records, not violations.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct HashAudit {
     pub column_exists: bool,
@@ -67,24 +68,28 @@ pub struct HashAudit {
     pub duplicate_groups: i64,
     pub rows_scanned: i64,
     pub rows_backfilled: i64,
-    /// Rows with `work_item_id IS NULL`; none of them are index-protected.
+    /// Rows with `work_item_id IS NULL`.
     pub null_work_item_rows: i64,
-    /// Duplicate groups the unique index would reject.
+    /// Duplicate groups inside one work item.
     pub duplicate_groups_work_item_scoped: i64,
-    /// Duplicate groups the unique index cannot see.
+    /// Duplicate groups among rows with a `NULL` work item.
     pub duplicate_groups_null_work_item: i64,
     pub index_protection: IndexProtection,
 }
 
 impl HashAudit {
     /// Whether the column and every row pass all checks.
+    ///
+    /// Duplicate hash groups are an observation, not a failure: distinct records
+    /// may share a hash, so `duplicate_groups > 0` never fails an audit. A
+    /// forbidden content-hash unique index does fail it, as a schema violation.
     pub fn is_clean(&self) -> bool {
         self.column_exists
             && self.content_hash_nullable
             && self.missing_hash_rows == 0
             && self.invalid_hash_format_rows == 0
             && self.hash_mismatch_rows == 0
-            && self.duplicate_groups == 0
+            && !self.index_protection.forbidden_index_present
     }
 }
 
@@ -147,11 +152,11 @@ pub async fn audit(pool: &SqlitePool) -> AdapterResult<HashAudit> {
 
     let index_rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?")
-            .bind(WORK_ITEM_CONTENT_HASH_INDEX)
+            .bind(FORBIDDEN_WORK_ITEM_CONTENT_HASH_UNIQUE_INDEX)
             .fetch_one(pool)
             .await
             .map_err(storage_error)?;
-    report.index_protection.index_exists = index_rows > 0;
+    report.index_protection.forbidden_index_present = index_rows > 0;
 
     let rows = sqlx::query("SELECT content, content_hash, work_item_id FROM memories")
         .fetch_all(pool)
@@ -180,10 +185,9 @@ pub async fn audit(pool: &SqlitePool) -> AdapterResult<HashAudit> {
 
     // Duplicate groups are scoped per work item, exactly as specified:
     // GROUP BY (work_item_id, content_hash) HAVING COUNT(*) > 1, NULL hashes
-    // excluded. A hash repeated across two work items is not a group. The two
-    // counts below are disjoint and add up to the literal definition; only the
-    // first one is a range the partial unique index enforces, because SQLite
-    // treats NULL work items as distinct and lets them repeat a hash.
+    // excluded. A hash repeated across two work items is not a group. These are
+    // counts of legal records, not violations: nothing here rejects or merges a
+    // write because another row shares the same hash.
     report.duplicate_groups_work_item_scoped = sqlx::query_scalar(
         "SELECT COUNT(*) FROM (
              SELECT 1 FROM memories
@@ -360,9 +364,12 @@ mod tests {
         );
 
         let index = object["index_protection"].as_object().unwrap();
-        assert_eq!(index["index_name"], WORK_ITEM_CONTENT_HASH_INDEX);
-        assert_eq!(index["covers_null_work_item_rows"], false);
-        assert_eq!(index.len(), 3);
+        assert_eq!(
+            index["forbidden_index_name"],
+            FORBIDDEN_WORK_ITEM_CONTENT_HASH_UNIQUE_INDEX
+        );
+        assert_eq!(index["forbidden_index_present"], false);
+        assert_eq!(index.len(), 2);
     }
 
     #[tokio::test]
@@ -574,34 +581,39 @@ mod tests {
         );
         assert_eq!(
             report.duplicate_groups_work_item_scoped, 0,
-            "nothing is inside the index-enforced range"
+            "no row is scoped to a work item"
         );
         assert_eq!(report.duplicate_groups, 1, "total semantics unchanged");
-        assert!(!report.index_protection.covers_null_work_item_rows);
+        assert!(
+            !report.index_protection.forbidden_index_present,
+            "a fresh schema must not carry the forbidden unique index"
+        );
         assert_eq!(
-            report.index_protection.index_name,
-            WORK_ITEM_CONTENT_HASH_INDEX
+            report.index_protection.forbidden_index_name,
+            FORBIDDEN_WORK_ITEM_CONTENT_HASH_UNIQUE_INDEX
         );
         assert!(
-            !report.index_protection.index_exists,
-            "legacy schema has no index"
+            report.is_clean(),
+            "duplicate hash groups are reported, not treated as failures"
         );
-        assert!(!report.is_clean());
 
-        // The NULL-work-item duplicate does not block the B2-STAGE-3 index: the
-        // index is created successfully and the duplicate stays unprotected.
+        // A legacy build may still carry the forbidden unique index. The audit
+        // must report that as a schema violation rather than rely on it.
         sqlx::query(&format!(
-            "CREATE UNIQUE INDEX {WORK_ITEM_CONTENT_HASH_INDEX}
+            "CREATE UNIQUE INDEX {FORBIDDEN_WORK_ITEM_CONTENT_HASH_UNIQUE_INDEX}
              ON memories(work_item_id, content_hash)
              WHERE content_hash IS NOT NULL"
         ))
         .execute(&pool)
         .await
-        .expect("NULL work item duplicates must not block the unique index");
+        .expect("the legacy index can be recreated on this data set");
 
         let indexed = audit(&pool).await.unwrap();
-        assert!(indexed.index_protection.index_exists);
-        assert!(!indexed.index_protection.covers_null_work_item_rows);
+        assert!(indexed.index_protection.forbidden_index_present);
+        assert!(
+            !indexed.is_clean(),
+            "a forbidden content-hash unique index must fail the audit"
+        );
         assert_eq!(indexed.null_work_item_rows, 3);
         assert_eq!(indexed.duplicate_groups_null_work_item, 1);
         assert_eq!(indexed.duplicate_groups_work_item_scoped, 0);
@@ -744,7 +756,7 @@ mod tests {
                 column_exists: true,
                 content_hash_nullable: true,
                 index_protection: IndexProtection {
-                    index_exists: true,
+                    forbidden_index_present: true,
                     ..IndexProtection::default()
                 },
                 ..HashAudit::default()

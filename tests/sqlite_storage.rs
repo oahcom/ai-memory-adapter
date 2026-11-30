@@ -1141,129 +1141,641 @@ async fn query_and_context_skip_oversized_legacy_metadata_and_embedding_without_
     let _ = std::fs::remove_file(path);
 }
 
-/// B2-STAGE-3: the partial unique index and the writer's conflict handling must
-/// agree with the audit, item by item.
-#[tokio::test]
-async fn partial_unique_index_deduplicates_per_work_item() {
-    use ai_memory_adapter::storage::content_hash;
+#[cfg(test)]
+mod request_id_receipt_tests {
+    use super::*;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
-    let (storage, path) = open_db("stage3-unique").await;
-    let pool = storage.pool();
+    const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-    // 1. same work item + same content -> one row, and the write returns it.
-    let mut first = entry("s", "同一个工作项的相同内容");
-    first.work_item_id = Some("wi_a".into());
-    let first_id = storage.store(first).await.unwrap();
+    async fn store_scoped(
+        storage: &SqliteStorage,
+        request_id: &str,
+        digest: &str,
+        work_item_id: &str,
+        session_id: &str,
+        content: &str,
+    ) -> Result<Uuid, AdapterError> {
+        let mut memory = entry(session_id, content);
+        memory.work_item_id = Some(work_item_id.to_string());
 
-    let mut repeat = entry("s", "同一个工作项的相同内容");
-    repeat.work_item_id = Some("wi_a".into());
-    let repeat_id = storage.store(repeat).await.unwrap();
-    assert_eq!(
-        repeat_id, first_id,
-        "duplicate write returns the stored row"
-    );
-    let same_item_rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE work_item_id = 'wi_a'")
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        same_item_rows, 1,
-        "same work item + same content stays one row"
-    );
-
-    // 2. different work item + same content -> separate rows.
-    let mut other_item = entry("s", "同一个工作项的相同内容");
-    other_item.work_item_id = Some("wi_b".into());
-    storage.store(other_item).await.unwrap();
-    let across_items: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM memories WHERE content = '同一个工作项的相同内容'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        across_items, 2,
-        "the same content may live under two work items"
-    );
-
-    // 3. different content -> written normally.
-    let mut distinct = entry("s", "另一条不同内容");
-    distinct.work_item_id = Some("wi_a".into());
-    storage.store(distinct).await.unwrap();
-
-    // 4. every normal write carries the correct non-NULL hash.
-    let rows: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT content, content_hash FROM memories")
-            .fetch_all(pool)
-            .await
-            .unwrap();
-    assert_eq!(rows.len(), 3);
-    for (content, hash) in rows {
-        let hash = hash.expect("content_hash must not be NULL after a normal write");
-        assert_eq!(hash, content_hash::content_hash(&content));
+        storage.store_idempotent(memory, request_id, digest).await
     }
 
-    // 5. the audit still passes.
-    let report = content_hash::audit(pool).await.unwrap();
-    assert!(report.is_clean(), "audit must stay clean: {report:?}");
-    assert_eq!(report.duplicate_groups, 0);
-    assert_eq!(report.missing_hash_rows, 0);
-
-    // 6. the index really exists and is the expected partial unique index.
-    let ddl: String = sqlx::query_scalar(
-        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'ux_memories_work_item_content_hash'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    let normalized = ddl
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    assert!(
-        normalized
-            .starts_with("create unique index ux_memories_work_item_content_hash on memories"),
-        "unexpected index DDL: {ddl}"
-    );
-    assert!(normalized.contains("(work_item_id, content_hash)"), "{ddl}");
-    assert!(
-        normalized.ends_with("where content_hash is not null"),
-        "{ddl}"
-    );
-
-    // 7. re-running the migration recognises the index and changes nothing.
-    let schema_before: Vec<(String, String)> =
-        sqlx::query_as("SELECT name, COALESCE(sql, '') FROM sqlite_master ORDER BY name")
-            .fetch_all(pool)
+    async fn counts(path: &PathBuf) -> (i64, i64) {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(path)
+                    .create_if_missing(false),
+            )
             .await
             .unwrap();
-    drop(storage);
 
-    let reopened = SqliteStorage::open(&path).await.unwrap();
-    let schema_after: Vec<(String, String)> =
-        sqlx::query_as("SELECT name, COALESCE(sql, '') FROM sqlite_master ORDER BY name")
-            .fetch_all(reopened.pool())
+        let memories: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(schema_before, schema_after, "re-migration must be a no-op");
-    let rows_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
-        .fetch_one(reopened.pool())
+
+        let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_idempotency")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        pool.close().await;
+
+        (memories, receipts)
+    }
+
+    #[tokio::test]
+    async fn same_request_id_replays_original_id_without_new_rows() {
+        let (storage, path) = open_db("receipt-replay").await;
+
+        let first = store_scoped(
+            &storage,
+            "request-001",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "identical content",
+        )
         .await
         .unwrap();
-    assert_eq!(rows_after, 3, "re-migration must not touch rows");
 
-    drop(reopened);
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        let second = store_scoped(
+            &storage,
+            "request-001",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "identical content",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(counts(&path).await, (1, 1));
+
+        drop(storage);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn different_digest_conflicts_before_persistent_writes() {
+        let (storage, path) = open_db("receipt-conflict").await;
+
+        let first = store_scoped(
+            &storage,
+            "request-002",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "original content",
+        )
+        .await
+        .unwrap();
+
+        let result = store_scoped(
+            &storage,
+            "request-002",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "WI-001",
+            "SESSION-001",
+            "different content",
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(AdapterError::Validation(message))
+                if message == "IDEMPOTENCY_CONFLICT"
+        ));
+
+        assert_eq!(counts(&path).await, (1, 1));
+
+        let original: String = sqlx::query_scalar(
+            "SELECT memory_id FROM memory_idempotency
+             WHERE request_id = ?",
+        )
+        .bind("request-002")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(Uuid::parse_str(&original).unwrap(), first);
+
+        drop(storage);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn different_scopes_conflict_globally_by_request_id() {
+        let (storage, path) = open_db("receipt-global-scope").await;
+
+        store_scoped(
+            &storage,
+            "request-003",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "original",
+        )
+        .await
+        .unwrap();
+
+        let result = store_scoped(
+            &storage,
+            "request-003",
+            DIGEST_A,
+            "WI-002",
+            "SESSION-001",
+            "different scope",
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(AdapterError::Validation(message))
+                if message == "IDEMPOTENCY_CONFLICT"
+        ));
+
+        assert_eq!(counts(&path).await, (1, 1));
+
+        drop(storage);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn receipt_insert_failure_rolls_back_memory_row() {
+        let (storage, path) = open_db("receipt-atomic").await;
+
+        sqlx::query(
+            "CREATE TRIGGER reject_receipt_insert
+             BEFORE INSERT ON memory_idempotency
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected failure');
+             END",
+        )
+        .execute(storage.pool())
+        .await
+        .unwrap();
+
+        let result = store_scoped(
+            &storage,
+            "request-004",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "atomicity probe",
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(counts(&path).await, (0, 0));
+
+        drop(storage);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn historical_noncanonical_receipt_is_not_replayed() {
+        let (storage, path) = open_db("receipt-legacy").await;
+
+        let original = store_scoped(
+            &storage,
+            "request-005",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "legacy memory",
+        )
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "UPDATE memory_idempotency
+             SET payload_digest = ''
+             WHERE request_id = ?",
+        )
+        .bind("request-005")
+        .execute(storage.pool())
+        .await
+        .unwrap();
+
+        let result = store_scoped(
+            &storage,
+            "request-005",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "legacy memory",
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(AdapterError::Validation(message))
+                if message == "IDEMPOTENCY_CONFLICT"
+        ));
+
+        assert_eq!(counts(&path).await, (1, 1));
+
+        let persisted: String = sqlx::query_scalar(
+            "SELECT memory_id FROM memory_idempotency
+             WHERE request_id = ?",
+        )
+        .bind("request-005")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(Uuid::parse_str(&persisted).unwrap(), original);
+
+        drop(storage);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn concurrent_identical_requests_return_one_original_id() {
+        let (storage, path) = open_db("receipt-concurrent").await;
+
+        let first = store_scoped(
+            &storage,
+            "request-006",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "concurrent content",
+        );
+
+        let second = store_scoped(
+            &storage,
+            "request-006",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "concurrent content",
+        );
+
+        let (first, second) = tokio::join!(first, second);
+
+        let first = first.unwrap();
+        let second = second.unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(counts(&path).await, (1, 1));
+
+        drop(storage);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn distinct_request_ids_allow_identical_content() {
+        let (storage, path) = open_db("receipt-distinct-ids").await;
+
+        let first = store_scoped(
+            &storage,
+            "request-007",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "same content",
+        )
+        .await
+        .unwrap();
+
+        let second = store_scoped(
+            &storage,
+            "request-008",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "same content",
+        )
+        .await
+        .unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(counts(&path).await, (2, 2));
+
+        drop(storage);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn legacy_idempotency_key_migration_preserves_noncanonical_digest() {
+        let (storage, path) = open_db("receipt-legacy-migration").await;
+        drop(storage);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(false),
+            )
+            .await
+            .unwrap();
+
+        sqlx::query("DROP TABLE memory_idempotency")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "CREATE TABLE memory_idempotency (
+                idempotency_key TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                payload_digest TEXT NOT NULL,
+                memory_id TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(memory_id) REFERENCES memories(id) ON DELETE CASCADE
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let memory_id = Uuid::new_v4();
+        let now = Utc::now();
+
+        sqlx::query(
+            "INSERT INTO memories
+                (id, session_id, work_item_id, content, embedding_json,
+                 metadata_json, created_at, access_count, last_accessed)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(memory_id.to_string())
+        .bind("SESSION-001")
+        .bind("WI-001")
+        .bind("legacy memory")
+        .bind(Option::<String>::None)
+        .bind(json!({}).to_string())
+        .bind(now.to_rfc3339())
+        .bind(0_i64)
+        .bind(now.to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO memory_idempotency
+                (idempotency_key, work_item_id, session_id,
+                 payload_digest, memory_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind("legacy-request")
+        .bind("WI-001")
+        .bind("SESSION-001")
+        .bind("sha256:legacy")
+        .bind(memory_id.to_string())
+        .bind(now.to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        pool.close().await;
+
+        let migrated = SqliteStorage::open(&path).await.unwrap();
+
+        let result = store_scoped(
+            &migrated,
+            "legacy-request",
+            DIGEST_A,
+            "WI-001",
+            "SESSION-001",
+            "legacy memory",
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(AdapterError::Validation(message))
+                if message == "IDEMPOTENCY_CONFLICT"
+        ));
+
+        assert_eq!(counts(&path).await, (1, 1));
+
+        let preserved: String = sqlx::query_scalar(
+            "SELECT payload_digest FROM memory_idempotency
+             WHERE request_id = ?",
+        )
+        .bind("legacy-request")
+        .fetch_one(migrated.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(preserved, "sha256:legacy");
+
+        let preserved_id: String = sqlx::query_scalar(
+            "SELECT memory_id FROM memory_idempotency
+             WHERE request_id = ?",
+        )
+        .bind("legacy-request")
+        .fetch_one(migrated.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(Uuid::parse_str(&preserved_id).unwrap(), memory_id);
+
+        drop(migrated);
+        std::fs::remove_file(&path).ok();
     }
 }
 
-/// B2-FOLLOWUP: SQLite treats NULL work items as distinct in a unique index, so
-/// duplicate content under a NULL work item is still storable. The audit has to
-/// count those rows, report their duplicate groups separately, and say the
-/// index does not cover them -- without changing the total.
+/// v0.2 V2-DEDUP-01/V2-DEDUP-05: a content hash is not record identity, so two
+/// records may share `(work_item_id, content_hash)` and both must be stored.
+#[tokio::test]
+async fn store_allows_distinct_ids_with_identical_content_hash() {
+    let (storage, path) = open_db("distinct-ids-same-hash").await;
+
+    let mut first = entry("s", "相同内容的两条记录");
+    first.work_item_id = Some("wi_same".into());
+    let first_id = storage.store(first).await.unwrap();
+
+    let mut second = entry("s", "相同内容的两条记录");
+    second.work_item_id = Some("wi_same".into());
+    let second_id = storage.store(second).await.unwrap();
+
+    assert_ne!(first_id, second_id, "each record keeps its own id");
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE work_item_id = 'wi_same'")
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+    assert_eq!(rows, 2, "both records must be stored");
+
+    drop(storage);
+    std::fs::remove_file(&path).ok();
+}
+
+/// A matching content hash must never turn a new record into a replay of an
+/// existing one.
+#[tokio::test]
+async fn store_does_not_return_existing_id_for_matching_content_hash() {
+    let (storage, path) = open_db("no-hash-fallback").await;
+
+    let mut first = entry("s", "同内容不同记录");
+    first.work_item_id = Some("wi_fallback".into());
+    let first_id = storage.store(first).await.unwrap();
+
+    let mut second = entry("s", "同内容不同记录");
+    second.work_item_id = Some("wi_fallback".into());
+    let second_id = storage.store(second.clone()).await.unwrap();
+
+    assert_ne!(
+        second_id, first_id,
+        "the second write must return its own id, not the existing one"
+    );
+    let stored_id: String = sqlx::query_scalar("SELECT id FROM memories WHERE content = ?")
+        .bind(&second.content)
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    assert_eq!(stored_id, second_id.to_string());
+
+    drop(storage);
+    std::fs::remove_file(&path).ok();
+}
+
+/// Retrieval keeps every distinct logical record: identical hashes are not
+/// folded into a single result.
+#[tokio::test]
+async fn retrieve_preserves_distinct_ids_with_identical_content_hash() {
+    let (storage, path) = open_db("retrieve-distinct-ids").await;
+
+    for _ in 0..2 {
+        let mut item = entry("s", "可检索的重复内容");
+        item.work_item_id = Some("wi_retrieve".into());
+        storage.store(item).await.unwrap();
+    }
+
+    let results = storage
+        .query(&Query {
+            text: "可检索的重复内容".into(),
+            session_id: None,
+            work_item_id: Some("wi_retrieve".into()),
+            limit: 10,
+            threshold: 0.0,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(results.len(), 2, "both records must be retrievable");
+    let ids: std::collections::HashSet<String> =
+        results.iter().map(|item| item.id.to_string()).collect();
+    assert_eq!(ids.len(), 2, "distinct ids must survive retrieval");
+
+    drop(storage);
+    std::fs::remove_file(&path).ok();
+}
+
+/// A legacy build may have installed the content-hash unique index. Schema
+/// initialization must remove it rather than keep relying on it.
+#[tokio::test]
+async fn schema_initialization_drops_legacy_content_hash_unique_index() {
+    let (storage, path) = open_db("legacy-unique-index").await;
+    sqlx::query(
+        "CREATE UNIQUE INDEX ux_memories_work_item_content_hash
+         ON memories(work_item_id, content_hash)
+         WHERE content_hash IS NOT NULL",
+    )
+    .execute(storage.pool())
+    .await
+    .unwrap();
+    drop(storage);
+
+    let reopened = SqliteStorage::open(&path).await.unwrap();
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'index' AND name = 'ux_memories_work_item_content_hash'",
+    )
+    .fetch_one(reopened.pool())
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0, "the forbidden unique index must be dropped");
+
+    drop(reopened);
+    std::fs::remove_file(&path).ok();
+}
+
+/// Removing the unique index must not delete or merge existing rows.
+#[tokio::test]
+async fn schema_initialization_preserves_duplicate_hash_rows() {
+    let (storage, path) = open_db("preserve-duplicates").await;
+    let mut first = entry("s", "已有重复内容");
+    first.work_item_id = Some("wi_keep".into());
+    storage.store(first).await.unwrap();
+    let mut second = entry("s", "已有重复内容");
+    second.work_item_id = Some("wi_keep".into());
+    storage.store(second).await.unwrap();
+    drop(storage);
+
+    let reopened = SqliteStorage::open(&path).await.unwrap();
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE work_item_id = 'wi_keep'")
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap();
+    assert_eq!(rows, 2, "migration must not merge duplicate hash rows");
+
+    drop(reopened);
+    std::fs::remove_file(&path).ok();
+}
+
+/// After migration the table still accepts another record with the same
+/// `(work_item_id, content_hash)`.
+#[tokio::test]
+async fn schema_initialization_allows_duplicate_hash_rows_after_migration() {
+    let (storage, path) = open_db("allow-duplicates-after-migration").await;
+    let mut first = entry("s", "迁移后重复内容");
+    first.work_item_id = Some("wi_after".into());
+    storage.store(first).await.unwrap();
+    drop(storage);
+
+    let reopened = SqliteStorage::open(&path).await.unwrap();
+    let mut second = entry("s", "迁移后重复内容");
+    second.work_item_id = Some("wi_after".into());
+    reopened.store(second).await.unwrap();
+
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE work_item_id = 'wi_after'")
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap();
+    assert_eq!(rows, 2, "duplicate hash rows stay writable after migration");
+
+    drop(reopened);
+    std::fs::remove_file(&path).ok();
+}
+
+/// Any content-hash lookup index must be non-unique.
+#[tokio::test]
+async fn schema_initialization_uses_only_non_unique_hash_index() {
+    let (storage, path) = open_db("non-unique-hash-index").await;
+    let indexes = sqlx::query("PRAGMA index_list(memories)")
+        .fetch_all(storage.pool())
+        .await
+        .unwrap();
+    let hash_index = indexes
+        .iter()
+        .find(|row| row.get::<String, _>("name") == "idx_memories_work_item_content_hash");
+    let hash_index = hash_index.expect("the lookup index must exist");
+    assert_eq!(
+        hash_index.get::<i64, _>("unique"),
+        0,
+        "the hash index must not be unique"
+    );
+
+    drop(storage);
+    std::fs::remove_file(&path).ok();
+}
+
+/// B2-FOLLOWUP: duplicate content under a NULL work item is storable and must be
+/// counted by the audit. Nothing here is index-protected, and duplicate groups
+/// are reported without being treated as an integrity failure.
 #[tokio::test]
 async fn null_work_item_duplicates_are_reported_as_unprotected() {
     use ai_memory_adapter::storage::content_hash;
@@ -1296,14 +1808,13 @@ async fn null_work_item_duplicates_are_reported_as_unprotected() {
     storage.store(scoped).await.unwrap();
 
     let report = content_hash::audit(pool).await.unwrap();
-    assert!(report.index_protection.index_exists);
-    assert_eq!(
-        report.index_protection.index_name,
-        "ux_memories_work_item_content_hash"
-    );
     assert!(
-        !report.index_protection.covers_null_work_item_rows,
-        "NULL work items are outside the index predicate"
+        !report.index_protection.forbidden_index_present,
+        "the forbidden unique index must not be installed"
+    );
+    assert_eq!(
+        report.index_protection.forbidden_index_name,
+        "ux_memories_work_item_content_hash"
     );
     assert_eq!(report.rows_scanned, 3);
     assert_eq!(report.null_work_item_rows, 2);
@@ -1312,8 +1823,8 @@ async fn null_work_item_duplicates_are_reported_as_unprotected() {
     assert_eq!(report.duplicate_groups, 1, "total semantics unchanged");
     assert_eq!(report.missing_hash_rows, 0);
     assert!(
-        !report.is_clean(),
-        "an unprotected duplicate still fails the total check"
+        report.is_clean(),
+        "duplicate hash groups are reported, not treated as an integrity failure"
     );
 
     // 3. the audit wrote nothing: still two NULL rows, one duplicate group.

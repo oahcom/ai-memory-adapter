@@ -54,6 +54,121 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .await
         .map_err(storage_error)?;
 
+        // This table is exclusively the v0.1 store-path request receipt.
+        // Its memory_id references memories(id), not typed_memories(memory_id).
+        // The contract §11.2 typed store_receipts table is owned by WI-02;
+        // the two receipt mechanisms MUST NOT be merged.
+        //
+        // v0.1 scope binding consists of work_item_id + session_id. These are
+        // deliberately retained as separate columns rather than pretending
+        // they are the v0.2 canonical {work_item_id, repository} scope_key.
+        // No content-hash-based uniqueness constraint is introduced here.
+        let receipt_table_exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name = 'memory_idempotency'",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        if receipt_table_exists == 0 {
+            sqlx::query(
+                "CREATE TABLE memory_idempotency (
+                    request_id TEXT PRIMARY KEY NOT NULL,
+                    work_item_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    payload_digest TEXT NOT NULL,
+                    memory_id TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(memory_id) REFERENCES memories(id) ON DELETE CASCADE
+                )",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+        } else {
+            let receipt_columns = sqlx::query("PRAGMA table_info(memory_idempotency)")
+                .fetch_all(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+            let has_request_id = receipt_columns
+                .iter()
+                .any(|row| row.get::<String, _>("name") == "request_id");
+
+            let has_legacy_key = receipt_columns
+                .iter()
+                .any(|row| row.get::<String, _>("name") == "idempotency_key");
+
+            if !has_request_id && has_legacy_key {
+                // Preserve every historical receipt, including receipts whose
+                // digest is not canonical. Such receipts remain present but
+                // are fail-closed by store_idempotent during replay.
+                sqlx::query(
+                    "ALTER TABLE memory_idempotency
+                     RENAME TO memory_idempotency_legacy",
+                )
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+                sqlx::query(
+                    "CREATE TABLE memory_idempotency (
+                        request_id TEXT PRIMARY KEY NOT NULL,
+                        work_item_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        payload_digest TEXT NOT NULL,
+                        memory_id TEXT NOT NULL UNIQUE,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY(memory_id) REFERENCES memories(id) ON DELETE CASCADE
+                    )",
+                )
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+                sqlx::query(
+                    "INSERT INTO memory_idempotency
+                        (request_id, work_item_id, session_id,
+                         payload_digest, memory_id, created_at)
+                     SELECT idempotency_key, work_item_id, session_id,
+                            payload_digest, memory_id, created_at
+                     FROM memory_idempotency_legacy",
+                )
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+                let old_count: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM memory_idempotency_legacy")
+                        .fetch_one(&mut *connection)
+                        .await
+                        .map_err(storage_error)?;
+
+                let new_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_idempotency")
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+
+                if old_count != new_count {
+                    return Err(AdapterError::Storage(format!(
+                        "receipt migration row count mismatch: old={old_count}, new={new_count}"
+                    )));
+                }
+
+                sqlx::query("DROP TABLE memory_idempotency_legacy")
+                    .execute(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+            } else if !has_request_id {
+                return Err(AdapterError::Storage(
+                    "memory_idempotency has neither request_id nor idempotency_key".into(),
+                ));
+            }
+        }
+
+        // This check intentionally happens after BEGIN IMMEDIATE. Another process
+        // may have migrated while this connection was waiting for the write lock.
         let columns = sqlx::query("PRAGMA table_info(memories)")
             .fetch_all(&mut *connection)
             .await
@@ -88,24 +203,23 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
                 .map_err(storage_error)?;
         }
 
-        // B2-STAGE-3: the partial unique index is exactly the audit's grouping
-        // semantics -- (work_item_id, content_hash) with NULL hashes excluded.
-        // IF NOT EXISTS keeps re-running the migration free of side effects; a
-        // legacy database that already holds duplicate groups makes the index
-        // fail, and the error names the audit command that explains why.
+        // Content hashes are not record identity: two records may share
+        // (work_item_id, content_hash) (v0.2 V2-DEDUP-01/V2-DEDUP-05). Drop the
+        // legacy unique index a previous build may have installed, and keep only
+        // a non-unique index for lookups and the audit.
+        sqlx::query("DROP INDEX IF EXISTS ux_memories_work_item_content_hash")
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
         sqlx::query(
-            "CREATE UNIQUE INDEX IF NOT EXISTS ux_memories_work_item_content_hash
+            "CREATE INDEX IF NOT EXISTS idx_memories_work_item_content_hash
              ON memories(work_item_id, content_hash)
              WHERE content_hash IS NOT NULL",
         )
         .execute(&mut *connection)
         .await
-        .map_err(|error| {
-            AdapterError::Storage(format!(
-                "cannot create ux_memories_work_item_content_hash (duplicate \
-                 (work_item_id, content_hash) rows? run `memory-stdio audit --db <path>`): {error}"
-            ))
-        })?;
+        .map_err(storage_error)?;
 
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_memories_work_item_last_accessed_id
@@ -290,6 +404,164 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .await
         .map_err(storage_error)?;
 
+        // WI-07 convergence control data is additive. These tables are
+        // created inside the existing BEGIN IMMEDIATE migration transaction.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS convergence_events (
+                event_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL CHECK(sequence > 0),
+                state TEXT NOT NULL CHECK(state IN (
+                    'INTAKE', 'SPEC_FROZEN', 'IMPLEMENTING', 'CI_VERIFYING',
+                    'INDEPENDENT_REVIEW', 'BOUNDED_FIX', 'MERGE_GATED', 'MERGED'
+                )),
+                recorded_at TEXT NOT NULL,
+                source TEXT NOT NULL,
+                base_sha TEXT,
+                head_sha TEXT,
+                vector_json TEXT NOT NULL,
+                fix_round INTEGER NOT NULL CHECK(fix_round >= 0),
+                error_fingerprints_json TEXT NOT NULL,
+                fuse_state_json TEXT NOT NULL,
+                UNIQUE(work_item_id, sequence)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_convergence_events_work_item_sequence
+             ON convergence_events(work_item_id, sequence)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS convergence_fix_rounds (
+                record_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                fix_round INTEGER NOT NULL CHECK(fix_round > 0),
+                attempt_record_id TEXT NOT NULL,
+                head_sha TEXT,
+                recorded_at TEXT NOT NULL,
+                UNIQUE(work_item_id, fix_round)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_convergence_fix_rounds_work_item
+             ON convergence_fix_rounds(work_item_id, fix_round)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS convergence_fingerprints (
+                work_item_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL
+                    CHECK(length(fingerprint) = 64
+                      AND fingerprint NOT GLOB '*[^0-9a-f]*'),
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(work_item_id, fingerprint)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS convergence_fingerprint_occurrences (
+                occurrence_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                attempt_record_id TEXT,
+                anchor_id TEXT,
+                observed_at TEXT NOT NULL,
+                source_event_id TEXT,
+                FOREIGN KEY(work_item_id, fingerprint)
+                    REFERENCES convergence_fingerprints(work_item_id, fingerprint)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_convergence_fingerprint_occurrences_lookup
+             ON convergence_fingerprint_occurrences(
+                 work_item_id, fingerprint, observed_at, occurrence_id
+             )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS convergence_fuses (
+                fuse_event_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL CHECK(sequence > 0),
+                status TEXT NOT NULL CHECK(status IN ('armed', 'triggered', 'released')),
+                reason TEXT CHECK(reason IS NULL OR reason IN (
+                    'max_fix_rounds', 'error_fingerprint_repeat',
+                    'session_rotate', 'owner_override'
+                )),
+                recorded_at TEXT NOT NULL,
+                triggered_at TEXT,
+                trigger_event_id TEXT,
+                related_fingerprint TEXT,
+                policy_reference TEXT,
+                originating_session TEXT,
+                trigger_fuse_id TEXT,
+                UNIQUE(work_item_id, sequence),
+                FOREIGN KEY(trigger_fuse_id)
+                    REFERENCES convergence_fuses(fuse_event_id)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_convergence_fuses_work_item_sequence
+             ON convergence_fuses(work_item_id, sequence)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        // Every convergence record is immutable, including logical fingerprint
+        // identities. Corrections are represented by additional records.
+        for table in [
+            "convergence_events",
+            "convergence_fix_rounds",
+            "convergence_fingerprints",
+            "convergence_fingerprint_occurrences",
+            "convergence_fuses",
+        ] {
+            for operation in ["UPDATE", "DELETE"] {
+                let trigger_name =
+                    format!("trg_{}_{}_immutable", table, operation.to_ascii_lowercase());
+                let trigger_sql = format!(
+                    "CREATE TRIGGER IF NOT EXISTS {trigger_name}
+                     BEFORE {operation} ON {table}
+                     BEGIN
+                         SELECT RAISE(ABORT, 'IMMUTABLE_RECORD');
+                     END"
+                );
+                sqlx::query(&trigger_sql)
+                    .execute(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+            }
+        }
+
         // Broker DDL deliberately follows both existing test hooks. It remains
         // inside this transaction so either hook can roll back all schema work.
         crate::broker_store::BrokerStore::initialize_schema_in_transaction(&mut connection)
@@ -406,6 +678,165 @@ impl SqliteStorage {
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
+
+    /// Persist a v0.1 memory and its request receipt atomically.
+    ///
+    /// The v0.1 binding is:
+    ///   request_id + work_item_id + session_id + payload_digest
+    ///
+    /// work_item_id and session_id are the complete scope available to this
+    /// v0.1 request path. This is not the v0.2 canonical scope_key algorithm.
+    ///
+    /// payload_digest must be exactly 64 lowercase hexadecimal characters.
+    /// Historical receipts without canonical digest bytes are never replayed.
+    ///
+    /// BEGIN IMMEDIATE serializes competing writers before the receipt lookup.
+    /// Consequently a concurrent identical request observes the committed
+    /// original receipt instead of attempting a second memory insertion.
+    pub async fn store_idempotent(
+        &self,
+        entry: MemoryEntry,
+        request_id: &str,
+        payload_digest: &str,
+    ) -> AdapterResult<Uuid> {
+        entry.validate()?;
+
+        let work_item_id = entry.work_item_id.as_deref().ok_or_else(|| {
+            AdapterError::Validation("idempotent store requires work_item_id".into())
+        })?;
+
+        if request_id.trim().is_empty() {
+            return Err(AdapterError::Validation("request_id is required".into()));
+        }
+
+        if !is_canonical_sha256_digest(payload_digest) {
+            return Err(AdapterError::Validation(
+                "payload_digest must be exactly 64 lowercase hexadecimal characters".into(),
+            ));
+        }
+
+        let mut connection = self.pool.acquire().await.map_err(storage_error)?;
+
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+        let operation = async {
+            let prior = sqlx::query(
+                "SELECT work_item_id, session_id, payload_digest, memory_id
+                 FROM memory_idempotency
+                 WHERE request_id = ?",
+            )
+            .bind(request_id)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            if let Some(row) = prior {
+                let prior_work_item_id: String =
+                    row.try_get("work_item_id").map_err(storage_error)?;
+                let prior_session_id: String = row.try_get("session_id").map_err(storage_error)?;
+                let prior_digest: String = row.try_get("payload_digest").map_err(storage_error)?;
+
+                // Fail closed for historical receipts without canonical digest
+                // bytes, even if their other binding fields appear identical.
+                if !is_canonical_sha256_digest(&prior_digest)
+                    || prior_work_item_id != work_item_id
+                    || prior_session_id != entry.session_id
+                    || prior_digest != payload_digest
+                {
+                    return Err(AdapterError::Validation("IDEMPOTENCY_CONFLICT".into()));
+                }
+
+                let memory_id: String = row.try_get("memory_id").map_err(storage_error)?;
+
+                let original_id = Uuid::parse_str(&memory_id).map_err(|error| {
+                    AdapterError::Storage(format!("invalid receipt UUID: {error}"))
+                })?;
+
+                return Ok(original_id);
+            }
+
+            // content_hash is deliberately not used for write uniqueness.
+            // Different request IDs represent independent logical writes.
+            let embedding_json = entry
+                .embedding
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+
+            let metadata_json = serde_json::to_string(&entry.metadata)?;
+
+            sqlx::query(
+                "INSERT INTO memories
+                    (id, session_id, work_item_id, content, embedding_json,
+                     metadata_json, created_at, access_count, last_accessed)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(entry.id.to_string())
+            .bind(&entry.session_id)
+            .bind(&entry.work_item_id)
+            .bind(&entry.content)
+            .bind(embedding_json)
+            .bind(metadata_json)
+            .bind(entry.created_at.to_rfc3339_opts(SecondsFormat::Nanos, true))
+            .bind(entry.access_count)
+            .bind(
+                entry
+                    .last_accessed
+                    .to_rfc3339_opts(SecondsFormat::Nanos, true),
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+
+            sqlx::query(
+                "INSERT INTO memory_idempotency
+                    (request_id, work_item_id, session_id,
+                     payload_digest, memory_id, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(request_id)
+            .bind(work_item_id)
+            .bind(&entry.session_id)
+            .bind(payload_digest)
+            .bind(entry.id.to_string())
+            .bind(created_at)
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            Ok(entry.id)
+        }
+        .await;
+
+        match operation {
+            Ok(memory_id) => {
+                if let Err(error) = sqlx::query("COMMIT").execute(&mut *connection).await {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+                    return Err(storage_error(error));
+                }
+
+                Ok(memory_id)
+            }
+            Err(error) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Validate the canonical SHA-256 wire representation required by V2-CANON-04.
+fn is_canonical_sha256_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .as_bytes()
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
 }
 
 #[async_trait::async_trait]
@@ -423,15 +854,12 @@ impl MemoryAdapter for SqliteStorage {
         // recomputation from the stored content always matches.
         let content_hash = crate::storage::content_hash::content_hash(&entry.content);
 
-        // B2-STAGE-3: (work_item_id, content_hash) is unique where the hash is
-        // non-NULL. A repeat write is a no-op that returns the row already stored,
-        // so the caller keeps a usable id and the audit stays at
-        // duplicate_groups = 0.
-        let inserted = sqlx::query(
+        // Content equality is not record identity: a second record with the same
+        // (work_item_id, content_hash) is inserted under its own id. Duplicates
+        // are legal; the audit reports them and never rejects a write.
+        sqlx::query(
             "INSERT INTO memories (id, session_id, work_item_id, content, content_hash, embedding_json, metadata_json, created_at, access_count, last_accessed)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(work_item_id, content_hash) WHERE content_hash IS NOT NULL
-             DO NOTHING",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(entry.id.to_string())
         .bind(&entry.session_id)
@@ -447,27 +875,7 @@ impl MemoryAdapter for SqliteStorage {
         .await
         .map_err(storage_error)?;
 
-        if inserted.rows_affected() > 0 {
-            return Ok(entry.id);
-        }
-
-        // Zero rows means the partial unique index rejected the duplicate.
-        let existing: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM memories WHERE work_item_id = ? AND content_hash = ?",
-        )
-        .bind(&entry.work_item_id)
-        .bind(&content_hash)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(storage_error)?;
-
-        existing
-            .and_then(|id| Uuid::parse_str(&id).ok())
-            .ok_or_else(|| {
-                AdapterError::Storage(
-                    "write was deduplicated but the existing row could not be read back".into(),
-                )
-            })
+        Ok(entry.id)
     }
 
     async fn query(&self, query: &Query) -> AdapterResult<Vec<MemoryEntry>> {
@@ -904,6 +1312,231 @@ mod tests {
         }
     }
 
+    fn canonical_test_digest() -> String {
+        "a".repeat(64)
+    }
+
+    async fn table_count(storage: &SqliteStorage, table: &str) -> i64 {
+        match table {
+            "memories" => sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+                .fetch_one(storage.pool())
+                .await
+                .unwrap(),
+            "memory_idempotency" => sqlx::query_scalar("SELECT COUNT(*) FROM memory_idempotency")
+                .fetch_one(storage.pool())
+                .await
+                .unwrap(),
+            _ => panic!("unexpected table"),
+        }
+    }
+
+    #[tokio::test]
+    async fn idempotent_store_replays_original_memory_id() {
+        let (storage, path) = open_test_db("receipt-replay").await;
+
+        let digest = canonical_test_digest();
+        let mut entry = test_entry("session-a", "durable memory");
+        entry.work_item_id = Some("work-a".into());
+
+        let original_id = storage
+            .store_idempotent(entry.clone(), "stable-request", &digest)
+            .await
+            .unwrap();
+
+        let replay_id = storage
+            .store_idempotent(entry, "stable-request", &digest)
+            .await
+            .unwrap();
+
+        assert_eq!(original_id, replay_id);
+        assert_eq!(table_count(&storage, "memories").await, 1);
+        assert_eq!(table_count(&storage, "memory_idempotency").await, 1);
+
+        drop(storage);
+
+        let reopened = SqliteStorage::open(&path).await.unwrap();
+        let mut replay_entry = test_entry("session-a", "durable memory");
+        replay_entry.work_item_id = Some("work-a".into());
+
+        let reopened_id = reopened
+            .store_idempotent(replay_entry, "stable-request", &digest)
+            .await
+            .unwrap();
+
+        assert_eq!(original_id, reopened_id);
+        assert_eq!(table_count(&reopened, "memories").await, 1);
+        assert_eq!(table_count(&reopened, "memory_idempotency").await, 1);
+
+        drop(reopened);
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn idempotent_store_rejects_binding_conflicts_without_writes() {
+        let (storage, path) = open_test_db("receipt-conflict").await;
+
+        let digest = canonical_test_digest();
+
+        let mut original = test_entry("session-a", "original");
+        original.work_item_id = Some("work-a".into());
+
+        let original_id = storage
+            .store_idempotent(original, "stable-request", &digest)
+            .await
+            .unwrap();
+
+        let mut conflicting = test_entry("session-a", "different");
+        conflicting.work_item_id = Some("work-a".into());
+
+        let result = storage
+            .store_idempotent(conflicting, "stable-request", &"b".repeat(64))
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(AdapterError::Validation(message))
+                if message == "IDEMPOTENCY_CONFLICT"
+        ));
+
+        let mut different_scope = test_entry("session-b", "original");
+        different_scope.work_item_id = Some("work-a".into());
+
+        let scope_result = storage
+            .store_idempotent(different_scope, "stable-request", &digest)
+            .await;
+
+        assert!(matches!(
+            scope_result,
+            Err(AdapterError::Validation(message))
+                if message == "IDEMPOTENCY_CONFLICT"
+        ));
+
+        assert_eq!(table_count(&storage, "memories").await, 1);
+        assert_eq!(table_count(&storage, "memory_idempotency").await, 1);
+
+        let original_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE id = ?")
+            .bind(original_id.to_string())
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+
+        assert_eq!(original_exists, 1);
+
+        drop(storage);
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn receipt_insert_failure_rolls_back_memory_insert() {
+        let (storage, path) = open_test_db("receipt-atomicity").await;
+
+        sqlx::query(
+            "CREATE TRIGGER reject_receipt_insert
+             BEFORE INSERT ON memory_idempotency
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected receipt failure');
+             END",
+        )
+        .execute(storage.pool())
+        .await
+        .unwrap();
+
+        let mut entry = test_entry("session-a", "atomicity probe");
+        entry.work_item_id = Some("work-a".into());
+
+        let result = storage
+            .store_idempotent(entry, "atomic-request", &canonical_test_digest())
+            .await;
+
+        assert!(result.is_err());
+
+        assert_eq!(table_count(&storage, "memories").await, 0);
+        assert_eq!(table_count(&storage, "memory_idempotency").await, 0);
+
+        drop(storage);
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn historical_noncanonical_digest_fails_closed() {
+        let (storage, path) = open_test_db("receipt-legacy-digest").await;
+
+        let mut entry = test_entry("session-a", "legacy receipt");
+        entry.work_item_id = Some("work-a".into());
+
+        let digest = canonical_test_digest();
+
+        let original_id = storage
+            .store_idempotent(entry.clone(), "legacy-request", &digest)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "UPDATE memory_idempotency
+             SET payload_digest = ?
+             WHERE request_id = ?",
+        )
+        .bind("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .bind("legacy-request")
+        .execute(storage.pool())
+        .await
+        .unwrap();
+
+        let result = storage
+            .store_idempotent(entry, "legacy-request", &digest)
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(AdapterError::Validation(message))
+                if message == "IDEMPOTENCY_CONFLICT"
+        ));
+
+        assert_eq!(table_count(&storage, "memories").await, 1);
+        assert_eq!(table_count(&storage, "memory_idempotency").await, 1);
+
+        let persisted_id: String = sqlx::query_scalar(
+            "SELECT memory_id FROM memory_idempotency
+             WHERE request_id = ?",
+        )
+        .bind("legacy-request")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(Uuid::parse_str(&persisted_id).unwrap(), original_id);
+
+        drop(storage);
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn noncanonical_new_digest_is_rejected() {
+        let (storage, path) = open_test_db("receipt-invalid-digest").await;
+
+        let mut entry = test_entry("session-a", "invalid digest");
+        entry.work_item_id = Some("work-a".into());
+
+        for invalid in [
+            "",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "aaaaaaaa",
+        ] {
+            let result = storage
+                .store_idempotent(entry.clone(), "invalid-digest-request", invalid)
+                .await;
+
+            assert!(result.is_err(), "digest must be rejected: {invalid}");
+        }
+
+        assert_eq!(table_count(&storage, "memories").await, 0);
+        assert_eq!(table_count(&storage, "memory_idempotency").await, 0);
+
+        drop(storage);
+        remove_db_files(&path);
+    }
+
     async fn open_test_db(name: &str) -> (SqliteStorage, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!("unit-test-{}-{}.db", name, Uuid::new_v4()));
         let storage = SqliteStorage::open(&path).await.unwrap();
@@ -932,29 +1565,32 @@ mod tests {
             crate::storage::content_hash::content_hash(&content)
         );
 
-        // B2-STAGE-3: the same content in the same work item is a no-op that
-        // returns the row already stored -- never a second row, never a
-        // duplicate group for the audit to trip over.
+        // Content equality is not record identity: the same content in the same
+        // work item is stored as its own record with its own id, and the audit
+        // reports the pair as one duplicate group without failing.
         let mut twin = test_entry("hash-session", &content);
         twin.work_item_id = Some("wi-hash".into());
         let twin_id = storage.store(twin).await.unwrap();
-        assert_eq!(
+        assert_ne!(
             twin_id.to_string(),
             id,
-            "duplicate write returns the stored id"
+            "a distinct record id must be returned, not the existing one"
         );
 
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
             .fetch_one(storage.pool())
             .await
             .unwrap();
-        assert_eq!(rows, 1, "duplicate write must not add a row");
+        assert_eq!(rows, 2, "both records must be stored");
 
         let report = crate::storage::content_hash::audit(storage.pool())
             .await
             .unwrap();
-        assert_eq!(report.duplicate_groups, 0);
-        assert!(report.is_clean());
+        assert_eq!(report.duplicate_groups, 1);
+        assert!(
+            report.is_clean(),
+            "duplicate hash groups are not an integrity failure: {report:?}"
+        );
 
         drop(storage);
         for suffix in ["", "-wal", "-shm"] {

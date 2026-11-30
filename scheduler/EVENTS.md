@@ -254,8 +254,16 @@ on-disk revision is still N.
 A successful replacement writes revision N+1.
 
 A revision mismatch is never resolved by overwriting the newer state.
-The scheduler retries a CAS operation at most three times. Exhaustion
-returns exit code 7 (`EXIT_CONFLICT`).
+`save_state()` performs exactly one disk-revision check and one conditional
+write attempt. If the observed revision differs from the expected revision,
+the operation immediately fails with exit code 7 (`EXIT_CONFLICT`). It does
+not retry or replay the caller's state snapshot.
+
+This section describes the scheduler's state-revision CAS only. It does not
+describe event-delivery retries: a failed event is written to `dead_letters`
+and raises an error rather than being retried or reported as delivered.
+It also does not describe the SO wakeup retry/backoff schedule, which is a
+separate mechanism outside this scheduler.
 
 The filesystem mutex serializes cooperating scheduler processes.
 Revision CAS additionally detects stale snapshots and protects
