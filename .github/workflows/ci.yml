@@ -46,7 +46,7 @@ jobs:
     # Run the complete default suite repeatedly with libtest's normal
     # parallel execution. Each run must execute all three newly enabled
     # regressions and produce the exact expected aggregate test summary.
-    # The expected total is 403 on ubuntu-latest: 399 portable tests plus the
+    # The expected total is 418 on ubuntu-latest: 414 portable tests plus the
     # four unix-only SQLite permission tests in sqlite_permissions.rs.
     - name: Verify parallel SQLite regression isolation
       shell: bash
@@ -106,10 +106,10 @@ jobs:
 
           read -r passed failed ignored <<<"$summary"
 
-          printf 'CHECK: run=%s passed=%s failed=%s ignored=%s expected=403/0/2\n' \
+          printf 'CHECK: run=%s passed=%s failed=%s ignored=%s expected=418/0/2\n' \
             "$iteration" "$passed" "$failed" "$ignored"
 
-          if (( passed != 403 || failed != 0 || ignored != 2 )); then
+          if (( passed != 418 || failed != 0 || ignored != 2 )); then
             printf 'ERROR: unexpected test totals on run %s\n' "$iteration" >&2
             return 1
           fi
