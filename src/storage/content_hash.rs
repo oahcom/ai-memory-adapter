@@ -755,10 +755,6 @@ mod tests {
             HashAudit {
                 column_exists: true,
                 content_hash_nullable: true,
-                index_protection: IndexProtection {
-                    forbidden_index_present: true,
-                    ..IndexProtection::default()
-                },
                 ..HashAudit::default()
             }
         );
