@@ -1,9 +1,12 @@
-//! AI Memory Adapter
+//! AI Memory Adapter.
 //!
-//! Core memory abstraction for the AI Brain project.
+//! The loop driver and sandbox broker are deterministic orchestration
+//! boundaries. They do not perform network or model operations.
 
 pub mod adapter;
 pub mod context;
+pub mod loop_driver;
+pub mod sandbox_broker;
 pub mod storage;
 
 #[cfg(any(test, feature = "test-support"))]
