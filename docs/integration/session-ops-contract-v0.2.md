@@ -7,7 +7,7 @@ Status: PROPOSED — INCREMENTAL DEVELOPMENT CONTRACT
 Owner: Session Ops (protocol consumer)  
 Counterparty: Memory Adapter (protocol provider)  
 Effective: 2026-11-30  
-Supersedes: None (v0.1 remains supported)
+Supersedes: PR #50 (merge commit 5aa726a77ab0b3108fdafd975b0c03b170fbd961); v0.1 remains supported.
 
 ---
 
@@ -148,40 +148,44 @@ V2-TRANSPORT-14: Process launch failure, timeout and abnormal termination MUST r
 
 ### 2.2 Request envelope
 
-The v0.2 envelope is:
+Every request MUST use the following envelope:
 
 ```json
 {
   "contract_version": "0.2",
   "operation": "retrieve",
   "request_id": "req-20261130-context-source-0001",
-  "scope": {
-    "work_item_id": "AID-2026-999",
-    "repository": "oahcom/ai-memory-adapter"
-  },
-  "filter": {
-    "record_types": [
-      "Invariant",
-      "Ruling",
-      "Finding",
-      "AttemptRecord",
-      "AntiPattern",
-      "EngineeringAnchor"
-    ]
+  "payload": {
+    "scope": {
+      "work_item_id": "AID-2026-999",
+      "repository": "oahcom/ai-memory-adapter"
+    },
+    "filter": {
+      "record_types": [
+        "Invariant",
+        "Ruling",
+        "Finding",
+        "AttemptRecord",
+        "AntiPattern",
+        "EngineeringAnchor"
+      ]
+    }
   }
 }
 ```
 
-The fields retain the v0.1 definitions:
+The envelope fields are:
 
 | Field | Type | Constraint |
 |---|---|---|
 | contract_version | string | Exactly `0.2` |
-| request_id | string | Non-empty; unique per invocation |
-| operation | string | Registered operation |
-| payload | object | Required JSON object |
+| request_id | string | Non-empty; unique within the validated request scope |
+| operation | string | Exactly `store` or `retrieve` |
+| payload | object | Required JSON object containing operation-specific fields |
 
-V2-TRANSPORT-15: All v0.1 envelope validation requirements MUST continue to apply.
+Operation-specific fields MUST be nested inside `payload`. The `scope` object MUST be contained inside `payload`; it MUST NOT be supplied as a top-level envelope field.
+
+V2-TRANSPORT-15: All v0.1 envelope framing and validation requirements MUST continue to apply.
 
 V2-TRANSPORT-16: Unknown operations MUST return `INVALID_OPERATION`.
 
@@ -869,6 +873,8 @@ V2-ROLE-08: Neither scope may include records belonging to another WorkItem.
 
 V2-ROLE-09: A compilation request MUST fail closed if an explicitly requested anchor is absent, invalid or outside the WorkItem scope.
 
+The internal Rust API MUST return a typed `CompiledContext` value to its caller. This value is an in-process library result, not a protocol response envelope. It MUST NOT contain or require `contract_version`, `request_id`, `ok`, or a wire-level `result` wrapper. The caller is responsible for any subsequent transport-specific serialization.
+
 ### 6.3 Coordinator context
 
 The Coordinator is responsible for orchestration, state assessment and bounded decision-making.
@@ -1015,50 +1021,6 @@ V2-ROLE-38: The compiled package MUST NOT include excluded record payloads in di
 V2-ROLE-39: The implementation MUST test that inserting an implementer self-report cannot change the Reviewer package contents.
 
 V2-ROLE-40: A Reviewer MUST receive a fresh independent context package rather than a serialized or reused Implementer context package.
-
-### 6.7 Compilation response
-
-```json
-{
-  "contract_version": "0.2",
-  "request_id": "req-compile-001",
-  "ok": true,
-  "result": {
-    "compile_id": "compile-001",
-    "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
-    "role": "reviewer",
-    "context": "Compiled reviewer context.",
-    "max_chars": 12000,
-    "chars_used": 8450,
-    "entries_included": 8,
-    "entries_omitted": 2,
-    "included_memory_ids": [
-      "memory-001",
-      "memory-002"
-    ],
-    "included_kinds": [
-      "frozen_spec",
-      "exact_anchor",
-      "deterministic_check_output",
-      "invariant"
-    ],
-    "anchor_ids": [
-      "anchor-001"
-    ],
-    "generated_at": "2026-11-30T10:00:00Z"
-  }
-}
-```
-
-V2-ROLE-41: `chars_used` MUST equal the Unicode scalar count of the returned `context` string.
-
-V2-ROLE-42: `chars_used` MUST NOT exceed `max_chars`.
-
-V2-ROLE-43: Every included memory ID MUST correspond to a record actually included in the output.
-
-V2-ROLE-44: `included_kinds` MUST contain only kinds present in the output.
-
-V2-ROLE-45: The response MUST preserve the requested role and WorkItem identity.
 
 ---
 
@@ -1582,7 +1544,7 @@ The minimum logical storage entities are:
 | Entity | Purpose |
 |---|---|
 | typed_memories | Typed engineering-memory payload associated with an existing memory_id; memory_id is its primary key and foreign key to the corresponding memories row. |
-| store_receipts | Durable request-idempotency receipt; unique within the validated request scope by request_id, and globally unique by memory_id. |
+| store_receipts | Durable request-idempotency receipt; unique by the canonical validated scope key and request_id, and globally unique by memory_id. |
 | engineering_anchors | Exact execution evidence |
 | finding_events | Append-only finding lifecycle |
 | attempt_records | Attempt history |
@@ -1593,7 +1555,7 @@ The minimum logical storage entities are:
 
 Implementations MAY normalize these entities into more tables or views.
 
-V2-DB-10: MA MUST preserve the logical record identity constraints defined by the record-specific IDs in §4 and §8. MA MUST enforce request idempotency using store_receipts as specified in §7. MA MUST NOT impose a UNIQUE constraint on (work_item_id, kind, content_hash) or any equivalent content-hash-based write key.
+V2-DB-10: MA MUST preserve the logical record identity constraints defined by the record-specific IDs in §4 and §8. MA MUST enforce request idempotency using store_receipts. The receipt uniqueness key MUST be `(scope_key, request_id)`, and `memory_id` MUST be globally unique in the receipt table. `scope_key` MUST be computed by MA from the complete validated request scope using the canonicalization rules defined by this contract. The request digest MUST be stored independently from `scope_key` and MUST be checked on replay. MA MUST NOT impose a content-hash-based write uniqueness constraint.
 
 V2-DB-11: A migration MUST be transactional.
 
@@ -1775,7 +1737,7 @@ The test names below define minimum observable behavior. Implementations MAY use
 | V2-AT-025 | `anchor_is_immutable` | Anchor mutation fails |
 | V2-AT-026 | `anchor_requires_full_sha` | Abbreviated SHA fails |
 | V2-AT-027 | `anchor_requires_authorized_issuer` | Unauthorized issuer is rejected |
-| V2-AT-028 | `typed_deduplication_is_idempotent` | Identical semantic record does not duplicate |
+| V2-AT-028 | `store_receipt_replay_is_request_idempotent` | Repeating the same request_id with the same validated scope and canonical request digest returns the original memory_id; the same content_hash submitted with a different request_id creates a distinct record |
 | V2-AT-029 | `typed_deduplication_is_work_item_scoped` | Equal content in different WorkItems remains isolated |
 | V2-AT-030 | `legacy_memory_is_not_auto_verified` | Legacy execution description remains unverified |
 
@@ -1933,16 +1895,17 @@ v0.1 introduced the original direct-memory protocol.
 
 v0.2 introduces:
 
-- Typed engineering memory.
+- Typed engineering memory carried by the existing `store` and `retrieve` operations.
 - Exact execution anchors.
-- Role-scoped context compilation.
-- Deterministic budget and deduplication rules.
-- Convergence control records.
-- Additive protocol operations.
+- Role-scoped context compilation through the internal MA Rust API.
+- Deterministic budget and record-identity rules.
+- Convergence control records persisted through the internal MA storage API.
+
+v0.2 does not introduce additional memory-stdio operations.
 
 V2-VERSION-01: v0.2 MUST preserve v0.1 framing and existing operation semantics.
 
-V2-VERSION-02: Additive optional fields and operations MAY be introduced through a compatible minor version increment.
+V2-VERSION-02: A compatible minor version MAY add optional fields and typed payload schemas to the existing `store` and `retrieve` operations. It MUST NOT add a memory-stdio operation.
 
 V2-VERSION-03: A change to required v0.1 fields, response semantics, scope semantics or JSONL framing MUST require a new major protocol version.
 
@@ -1985,7 +1948,7 @@ The sequence is dependency-aware. A later work item MUST NOT be treated as compl
 
 **Scope**
 
-Introduce v0.2 request dispatch while preserving v0.1 stdio behavior.
+Introduce explicit contract-version dispatch for the existing `store` and `retrieve` operations while preserving v0.1 stdio behavior.
 
 **Expected file changes**
 
@@ -1998,7 +1961,8 @@ Introduce v0.2 request dispatch while preserving v0.1 stdio behavior.
 
 - V2-AT-001 through V2-AT-010.
 - Existing v0.1 stdio tests remain passing.
-- v0.2-only operations reject v0.1 requests.
+- Unknown operations are rejected for both contract versions.
+- v0.2 typed Store and Retrieve payloads are validated under their v0.2 schemas.
 - Exactly one response is emitted for every accepted invocation.
 
 **Dependencies**
@@ -2256,7 +2220,7 @@ All convergence persistence and authority-boundary tests pass.
 
 **Scope**
 
-Expose all v0.2 operations through stdio and validate complete end-to-end behavior.
+Validate end-to-end v0.1 and v0.2 behavior through the existing `store` and `retrieve` operations, and validate role-scoped compilation through the internal MA Rust API.
 
 **Expected file changes**
 
@@ -2271,9 +2235,11 @@ Expose all v0.2 operations through stdio and validate complete end-to-end behavi
 **Acceptance tests**
 
 - V2-AT-001 through V2-AT-085.
-- Every operation uses the declared request and response envelope.
+- The only memory-stdio operations are `store` and `retrieve`.
+- Typed Store and Retrieve requests use the v0.2 payload schemas.
+- Role-scoped compilation is exercised through the internal Rust API and is not exposed as a memory-stdio operation.
 - Every application error uses the defined error structure.
-- All operations preserve one-request/one-response framing.
+- All stdio requests preserve one-request/one-response framing.
 - Coordinator, Implementer and Reviewer packages differ according to their permitted projections.
 - A v0.1 client continues to operate against the upgraded binary.
 
