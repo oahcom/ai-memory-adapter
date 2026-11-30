@@ -10,6 +10,7 @@ use sqlx::{
 use uuid::Uuid;
 
 use super::sqlite_permissions::{prepare_database_path, secure_database_artifacts};
+use super::typed_v2_schema::initialize_typed_v2_schema;
 use crate::adapter::{AdapterError, AdapterResult, MemoryAdapter, MemoryEntry, Query};
 use crate::context::injector::escape_context_content;
 
@@ -378,6 +379,10 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         // Broker DDL deliberately follows both existing test hooks. It remains
         // inside this transaction so either hook can roll back all schema work.
         crate::broker_store::BrokerStore::initialize_schema_in_transaction(&mut connection)
+            .await
+            .map_err(|error| AdapterError::Storage(error.to_string()))?;
+
+        initialize_typed_v2_schema(&mut connection)
             .await
             .map_err(|error| AdapterError::Storage(error.to_string()))?;
 
