@@ -186,6 +186,36 @@ class LoopStatusTests(unittest.TestCase):
             "reports": {},
         }
 
+    def add_v2_merged_event(self, state):
+        event_id = "evt-" + hashlib.sha256(
+            (
+                self.item["id"] + ":WORK_ITEM_MERGED"
+            ).encode("utf-8")
+        ).hexdigest()
+        event = {
+            "schema_version": 1,
+            "event_id": event_id,
+            "event_type": "WORK_ITEM_MERGED",
+            "occurred_at": "2026-11-30T10:00:00+00:00",
+            "work_item_id": self.item["id"],
+            "payload": {
+                "merge_sha": SHA_MERGE,
+            },
+        }
+        state["revision"] = 1
+        state["events"]["consumed"][event_id] = {
+            "event": event,
+            "result": {
+                "status": "APPLIED",
+                "event_id": event_id,
+                "work_item_id": self.item["id"],
+                "merge_sha": SHA_MERGE,
+                "revision": 1,
+            },
+            "consumed_revision": 1,
+        }
+        return event_id
+
     def test_remote_merged_but_local_active_is_drift(self):
         item = dict(self.item, status="ACTIVE")
         result = self.auditor(items=[item]).audit()
@@ -410,6 +440,44 @@ class LoopStatusTests(unittest.TestCase):
 
         self.assertEqual(check["status"], STATUS_OK)
 
+    def test_merged_item_without_failure_history_is_ok(self):
+        result = self.auditor().audit()
+        check = self.by_id(result, "circuit_breaker")
+
+        self.assertEqual(check["status"], STATUS_OK)
+        self.assertEqual(
+            check["evidence"],
+            {"failure_history": False, "remote_merged": True},
+        )
+
+    def test_circuit_breaker_without_history_is_unknown(self):
+        item = dict(self.item, status="ACTIVE")
+        result = self.auditor(items=[item]).audit()
+        check = self.by_id(result, "circuit_breaker")
+
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertIn("没有可核验的持久化失败历史", check["reason"])
+
+    def test_malformed_failure_history_is_unknown(self):
+        state = {
+            **self.state,
+            "events": {
+                "failure-malformed": {
+                    "type": "retry_failure",
+                    "work_item_id": self.item["id"],
+                    "failure_signature": "",
+                    "round": 1,
+                    "at": NOW - 10,
+                },
+            },
+        }
+
+        result = self.auditor(state=state).audit()
+        check = self.by_id(result, "circuit_breaker")
+
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertIn("失败事件存在缺失或无效字段", check["reason"])
+
     def test_rebase_report_with_unexpectedly_missing_file_is_drift(self):
         report = {
             "schema_version": 1,
@@ -564,49 +632,36 @@ class LoopStatusTests(unittest.TestCase):
 
     def test_v2_consumed_work_item_merged_is_readable(self):
         state = self.make_v2_state()
+        self.add_v2_merged_event(state)
 
-        event_id = "evt-" + hashlib.sha256(
-            (
-                self.item["id"] + ":WORK_ITEM_MERGED"
-            ).encode("utf-8")
-        ).hexdigest()
+        result = self.auditor(state=state).audit()
+        check = self.by_id(result, "circuit_breaker")
 
-        event = {
-            "schema_version": 1,
-            "event_id": event_id,
-            "event_type": "WORK_ITEM_MERGED",
-            "occurred_at": "2026-11-30T10:00:00+00:00",
-            "work_item_id": self.item["id"],
-            "payload": {
-                "merge_sha": SHA_MERGE,
+        self.assertEqual(check["status"], STATUS_OK)
+        self.assertIn(
+            "v2 账本不承载 retry_failure，故以规范合并事件为终态证据",
+            check["reason"],
+        )
+        self.assertIn("合并前是否存在未熔断失败不可检测", check["reason"])
+        self.assertEqual(
+            check["evidence"],
+            {
+                "failure_history_carrier": False,
+                "ledger_schema_version": 2,
+                "terminal_evidence": "canonical_WORK_ITEM_MERGED_consumed",
+                "remote_merged": True,
+                "failure_history_assessable": False,
             },
-        }
+        )
 
-        state["revision"] = 1
-        state["events"]["consumed"][event_id] = {
-            "event": event,
-            "result": {
-                "status": "APPLIED",
-                "event_id": event_id,
-                "work_item_id": self.item["id"],
-                "merge_sha": SHA_MERGE,
-                "revision": 1,
-            },
-            "consumed_revision": 1,
-        }
+    def test_v2_merged_without_canonical_event_is_unknown(self):
+        state = self.make_v2_state()
 
         result = self.auditor(state=state).audit()
         check = self.by_id(result, "circuit_breaker")
 
         self.assertEqual(check["status"], STATUS_UNKNOWN)
-        self.assertIn(
-            "账本 v2 无失败历史载体",
-            check["reason"],
-        )
-        self.assertEqual(
-            check["evidence"]["consumed_records"],
-            1,
-        )
+        self.assertIn("规范合并终态证据不完整", check["reason"])
 
     def test_v2_corrupt_structure_is_config_error(self):
         corruptions = []
@@ -637,8 +692,9 @@ class LoopStatusTests(unittest.TestCase):
                 with self.assertRaises(AuditConfigError):
                     auditor.load()
 
-    def test_v2_circuit_breaker_is_always_unknown(self):
+    def test_v2_merged_with_dead_letter_is_unknown(self):
         state = self.make_v2_state()
+        self.add_v2_merged_event(state)
 
         state["events"]["dead_letters"] = [
             {
@@ -657,10 +713,9 @@ class LoopStatusTests(unittest.TestCase):
 
         self.assertEqual(check["status"], STATUS_UNKNOWN)
         self.assertIn(
-            "账本 v2 无失败历史载体",
+            "规范合并终态证据不完整",
             check["reason"],
         )
-
 
     # WI-03: PR readiness tests.
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -1051,25 +1052,69 @@ class Audit:
             return None
         return value
 
-    def _circuit(self, item: dict, state: dict) -> dict:
+    def _circuit(self, item: dict, state: dict, pr_check: dict) -> dict:
         item_id = item["id"]
 
         # v2 的 consumed 是成功消费记录，dead_letters 是事件投递
         # 记录；两者都不是 retry_failure 的历史载体。
         if self.state_schema_version == STATE_SCHEMA_V2:
+            events_v2 = state["events"]
+            canonical_event_id = "evt-" + hashlib.sha256(
+                f"{item_id}:WORK_ITEM_MERGED".encode("utf-8")
+            ).hexdigest()
+            consumed_record = events_v2["consumed"].get(
+                canonical_event_id
+            )
+            consumed_event = (
+                consumed_record.get("event")
+                if isinstance(consumed_record, dict)
+                else None
+            )
+            canonical_merge_consumed = (
+                isinstance(consumed_event, dict)
+                and consumed_event.get("event_id") == canonical_event_id
+                and consumed_event.get("event_type") == "WORK_ITEM_MERGED"
+                and consumed_event.get("work_item_id") == item_id
+            )
+            has_dead_letter = any(
+                record.get("work_item_id") == item_id
+                or (
+                    isinstance(record.get("event"), dict)
+                    and record["event"].get("work_item_id") == item_id
+                )
+                for record in events_v2["dead_letters"]
+            )
+            pr_evidence = pr_check.get("evidence")
+            if (
+                item.get("status") == "MERGED"
+                and pr_check.get("status") == STATUS_OK
+                and isinstance(pr_evidence, dict)
+                and pr_evidence.get("remote_merged") is True
+                and canonical_merge_consumed
+                and not has_dead_letter
+            ):
+                return self._check(
+                    "circuit_breaker",
+                    STATUS_OK,
+                    "规范合并事件已消费；v2 账本不承载 retry_failure，故以规范合并事件为终态证据。合并前是否存在未熔断失败不可检测；本 OK 不代表确认无失败。",
+                    item_id,
+                    {
+                        "failure_history_carrier": False,
+                        "ledger_schema_version": STATE_SCHEMA_V2,
+                        "terminal_evidence": "canonical_WORK_ITEM_MERGED_consumed",
+                        "remote_merged": True,
+                        "failure_history_assessable": False,
+                    },
+                )
             return self._check(
                 "circuit_breaker",
                 STATUS_UNKNOWN,
-                "账本 v2 无失败历史载体",
+                "账本 v2 无失败历史载体，且规范合并终态证据不完整",
                 item_id,
                 {
                     "ledger_schema_version": STATE_SCHEMA_V2,
-                    "consumed_records": len(
-                        state["events"]["consumed"]
-                    ),
-                    "dead_letters": len(
-                        state["events"]["dead_letters"]
-                    ),
+                    "consumed_records": len(events_v2["consumed"]),
+                    "dead_letters": len(events_v2["dead_letters"]),
                 },
             )
 
@@ -1135,6 +1180,20 @@ class Audit:
                 })
 
         if not failures:
+            pr_evidence = pr_check.get("evidence")
+            if (
+                pr_check.get("status") == STATUS_OK
+                and isinstance(pr_evidence, dict)
+                and pr_evidence.get("remote_merged") is True
+                and item.get("status") == "MERGED"
+            ):
+                return self._check(
+                    "circuit_breaker",
+                    STATUS_OK,
+                    "远端 PR 已合并且本地 WorkItem 为 MERGED",
+                    item_id,
+                    {"failure_history": False, "remote_merged": True},
+                )
             return self._check(
                 "circuit_breaker",
                 STATUS_UNKNOWN,
@@ -1422,7 +1481,7 @@ class Audit:
                 self._lease(item, state)
             )
             checks.append(
-                self._circuit(item, state)
+                self._circuit(item, state, pr_check)
             )
             checks.append(
                 self._rebase(item, state, pr_check)
