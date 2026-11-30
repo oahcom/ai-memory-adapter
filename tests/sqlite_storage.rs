@@ -1629,12 +1629,13 @@ async fn store_does_not_return_existing_id_for_matching_content_hash() {
         second_id, first_id,
         "the second write must return its own id, not the existing one"
     );
-    let stored_id: String = sqlx::query_scalar("SELECT id FROM memories WHERE content = ?")
-        .bind(&second.content)
+    let stored: (String, String) = sqlx::query_as("SELECT id, content FROM memories WHERE id = ?")
+        .bind(second_id.to_string())
         .fetch_one(storage.pool())
         .await
         .unwrap();
-    assert_eq!(stored_id, second_id.to_string());
+    assert_eq!(stored.0, second_id.to_string());
+    assert_eq!(stored.1, second.content);
 
     drop(storage);
     std::fs::remove_file(&path).ok();
