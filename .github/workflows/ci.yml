@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, feat/*, fix/* ]
   pull_request:
     branches: [ main, master ]
 env:
@@ -11,6 +11,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
+    - name: Prepare private SQLite test directory
+      run: |
+        private_tmp="$RUNNER_TEMP/ai-memory-adapter-private"
+        mkdir -p "$private_tmp"
+        chmod 700 "$private_tmp"
+        echo "TMPDIR=$private_tmp" >> "$GITHUB_ENV"
     - name: Set up Python 3.12
       uses: actions/setup-python@v5
       with:

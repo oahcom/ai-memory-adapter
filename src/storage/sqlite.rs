@@ -9,6 +9,7 @@ use sqlx::{
 };
 use uuid::Uuid;
 
+use super::sqlite_permissions::{prepare_database_path, secure_database_artifacts};
 use crate::adapter::{AdapterError, AdapterResult, MemoryAdapter, MemoryEntry, Query};
 use crate::context::injector::escape_context_content;
 
@@ -317,8 +318,9 @@ impl SqliteStorage {
     /// Explicit settings prevent future third-party default changes from
     /// silently restoring that performance behavior.
     pub async fn open(path: impl AsRef<Path>) -> AdapterResult<Self> {
+        let database_path = prepare_database_path(path.as_ref())?;
         let options = SqliteConnectOptions::new()
-            .filename(path.as_ref())
+            .filename(&database_path)
             .create_if_missing(true)
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5))
@@ -362,7 +364,11 @@ impl SqliteStorage {
             }
         };
 
+        secure_database_artifacts(&database_path)?;
         initialize_schema(&pool).await?;
+        // Schema creation is the first write and may create WAL/SHM after the
+        // initial connection; tighten all live SQLite artifacts again.
+        secure_database_artifacts(&database_path)?;
 
         Ok(Self { pool })
     }

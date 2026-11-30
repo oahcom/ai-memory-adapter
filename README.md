@@ -40,8 +40,16 @@ Developed by ChatGPT on remote server `43.138.133.238` following AI-STD-001 spec
 ```bash
 cargo build --release --bin memory-stdio
 cargo test
-./target/release/memory-stdio --db /absolute/path/memory.sqlite3
+install -d -m 0700 "$HOME/.local/share/ai-memory-adapter"
+./target/release/memory-stdio --db "$HOME/.local/share/ai-memory-adapter/memory.sqlite3"
 ```
+
+The SQLite database parent directory must already exist, be owned by the
+service user, and have mode `0700` or stricter. Do not place the database in a
+shared directory such as `/tmp`; the adapter fails closed for shared or
+foreign-owned parents and for symlink/non-regular database artifacts. The
+database and SQLite sidecars (`-wal`, `-shm`, and `-journal`) are secured to
+mode `0600`.
 
 The v0.1 contract processes only the first complete JSON request line received
 on stdin. A newline terminates the request; EOF also terminates a final

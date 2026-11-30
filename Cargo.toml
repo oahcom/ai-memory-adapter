@@ -24,6 +24,9 @@ hmac = "0.12"
 faiss = { version = "0.12", optional = true }
 qdrant-client = { version = "1.12", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio-test = "0.4"
 

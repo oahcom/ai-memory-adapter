@@ -1,6 +1,7 @@
 //! Storage backends.
 
 pub mod sqlite;
+mod sqlite_permissions;
 pub mod typed_memory;
 
 pub use sqlite::SqliteStorage;
