@@ -424,7 +424,7 @@ fn rejects_uppercase_signature_encoding() {
 }
 
 #[test]
-fn unsupported_v02_is_independent_of_key_configuration() {
+fn v02_is_routed_independently_of_key_configuration() {
     let request = json!({
         "contract_version": "0.2",
         "request_id": "unsupported-version",
@@ -436,6 +436,11 @@ fn unsupported_v02_is_independent_of_key_configuration() {
         }
     });
 
-    let response = invoke(&request, false);
-    assert_error(&response, "UNSUPPORTED_VERSION");
+    // v0.2 is a supported version now; only store is implemented. Routing into
+    // the v0.2 envelope must not depend on whether a capability key is set.
+    for with_key in [false, true] {
+        let response = invoke(&request, with_key);
+        assert_error(&response, "INVALID_OPERATION");
+        assert_eq!(response["contract_version"], "0.2");
+    }
 }
