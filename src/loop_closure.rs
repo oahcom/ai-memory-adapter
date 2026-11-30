@@ -1078,9 +1078,7 @@ pub fn run_dry_run_with_read_side<P: SessionOpsReadPort>(
     // transition logic is introduced here.
     let run = run_dry_run(input, authority, remote)?;
 
-    if run.terminal_state != LoopState::MergeGated
-        || run.failure.is_some()
-    {
+    if run.terminal_state != LoopState::MergeGated || run.failure.is_some() {
         return Ok(run);
     }
 
