@@ -191,6 +191,36 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
             }
         }
 
+        // B2-STAGE-1 added the nullable column; B2-STAGE-2 fills it on write.
+        // Still no unique index and no NOT NULL: duplicates remain storable.
+        let has_content_hash = columns
+            .iter()
+            .any(|row| row.get::<String, _>("name") == "content_hash");
+        if !has_content_hash {
+            sqlx::query("ALTER TABLE memories ADD COLUMN content_hash TEXT")
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+        }
+
+        // Content hashes are not record identity: two records may share
+        // (work_item_id, content_hash) (v0.2 V2-DEDUP-01/V2-DEDUP-05). Drop the
+        // legacy unique index a previous build may have installed, and keep only
+        // a non-unique index for lookups and the audit.
+        sqlx::query("DROP INDEX IF EXISTS ux_memories_work_item_content_hash")
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_memories_work_item_content_hash
+             ON memories(work_item_id, content_hash)
+             WHERE content_hash IS NOT NULL",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_memories_work_item_last_accessed_id
              ON memories(work_item_id, last_accessed DESC, id DESC)",
@@ -198,7 +228,6 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
-
         #[cfg(test)]
         {
             let indexes = sqlx::query("PRAGMA index_list(memories)")
@@ -821,15 +850,22 @@ impl MemoryAdapter for SqliteStorage {
             .map(serde_json::to_string)
             .transpose()?;
         let metadata_json = serde_json::to_string(&entry.metadata)?;
+        // B2-STAGE-2: the hash covers exactly the UTF-8 bytes bound below, so a
+        // recomputation from the stored content always matches.
+        let content_hash = crate::storage::content_hash::content_hash(&entry.content);
 
+        // Content equality is not record identity: a second record with the same
+        // (work_item_id, content_hash) is inserted under its own id. Duplicates
+        // are legal; the audit reports them and never rejects a write.
         sqlx::query(
-            "INSERT INTO memories (id, session_id, work_item_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO memories (id, session_id, work_item_id, content, content_hash, embedding_json, metadata_json, created_at, access_count, last_accessed)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(entry.id.to_string())
         .bind(&entry.session_id)
         .bind(&entry.work_item_id)
         .bind(&entry.content)
+        .bind(&content_hash)
         .bind(embedding_json)
         .bind(metadata_json)
         .bind(entry.created_at.to_rfc3339_opts(SecondsFormat::Nanos, true))
@@ -1505,6 +1541,61 @@ mod tests {
         let path = std::env::temp_dir().join(format!("unit-test-{}-{}.db", name, Uuid::new_v4()));
         let storage = SqliteStorage::open(&path).await.unwrap();
         (storage, path)
+    }
+
+    /// B2-STAGE-2: every adapter write persists the hash of the stored bytes.
+    #[tokio::test]
+    async fn store_fills_content_hash_from_persisted_content() {
+        let (storage, path) = open_test_db("store-hash").await;
+        let mut entry = test_entry("hash-session", "  中文 content \n second line  ");
+        entry.work_item_id = Some("wi-hash".into());
+        let id = entry.id.to_string();
+        let content = entry.content.clone();
+        storage.store(entry).await.unwrap();
+
+        let stored: (String, String) =
+            sqlx::query_as("SELECT content, content_hash FROM memories WHERE id = ?")
+                .bind(&id)
+                .fetch_one(storage.pool())
+                .await
+                .unwrap();
+        assert_eq!(stored.0, content, "content must be persisted verbatim");
+        assert_eq!(
+            stored.1,
+            crate::storage::content_hash::content_hash(&content)
+        );
+
+        // Content equality is not record identity: the same content in the same
+        // work item is stored as its own record with its own id, and the audit
+        // reports the pair as one duplicate group without failing.
+        let mut twin = test_entry("hash-session", &content);
+        twin.work_item_id = Some("wi-hash".into());
+        let twin_id = storage.store(twin).await.unwrap();
+        assert_ne!(
+            twin_id.to_string(),
+            id,
+            "a distinct record id must be returned, not the existing one"
+        );
+
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 2, "both records must be stored");
+
+        let report = crate::storage::content_hash::audit(storage.pool())
+            .await
+            .unwrap();
+        assert_eq!(report.duplicate_groups, 1);
+        assert!(
+            report.is_clean(),
+            "duplicate hash groups are not an integrity failure: {report:?}"
+        );
+
+        drop(storage);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
     }
 
     /// Verify MAX_QUERY_CANDIDATES=1000 hard cap at the SQL fetch boundary.
@@ -2352,8 +2443,8 @@ mod tests {
         );
         assert_eq!(
             migrated_names.len(),
-            9,
-            "legacy schema must contain its eight original columns plus work_item_id"
+            10,
+            "legacy schema must contain its eight original columns plus work_item_id and content_hash"
         );
         assert_eq!(
             migrated_names

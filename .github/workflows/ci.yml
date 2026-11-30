@@ -23,6 +23,11 @@ jobs:
         python-version: '3.12'
     - name: Test WorkItem scheduler
       run: python scripts/test_workitem_scheduler.py
+    - name: Test advisory PR write-path overlap
+      run: python tests/test_write_overlap.py
+    - name: Check PR write-path overlap (advisory)
+      continue-on-error: true
+      run: python scripts/check_write_overlap.py --root .
     - name: Test MA loop status auditor
       run: python scripts/test_loop_status.py
     - uses: actions-rust-lang/setup-rust-toolchain@v1

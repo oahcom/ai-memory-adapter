@@ -183,8 +183,21 @@ class ApiClient:
 
         raise CaptureApiError("GitHub retry budget exhausted")
 
-    def paginated(self, path: str) -> list[dict[str, Any]]:
+    def paginated(
+        self,
+        path: str,
+        object_array_key: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch every page from an array or an object-wrapped array endpoint.
+
+        Most GitHub list endpoints return a top-level JSON array. The
+        commits/{ref}/check-runs endpoint instead returns an object containing
+        total_count and check_runs. Callers must opt into that shape explicitly
+        so an unexpected object from an array endpoint remains an API error.
+        """
+
         records: list[dict[str, Any]] = []
+        expected_total: int | None = None
 
         for page in range(1, MAX_PAGES + 1):
             separator = "&" if "?" in path else "?"
@@ -192,20 +205,67 @@ class ApiClient:
                 f"{path}{separator}per_page={PER_PAGE}&page={page}"
             )
 
-            if not isinstance(payload, list):
-                raise CaptureApiError(
-                    f"Expected array from paginated endpoint: {path}"
-                )
+            if object_array_key is None:
+                if not isinstance(payload, list):
+                    raise CaptureApiError(
+                        f"Expected array from paginated endpoint: {path}"
+                    )
+                page_records = payload
+            else:
+                if not isinstance(payload, dict):
+                    raise CaptureApiError(
+                        f"Expected object from paginated endpoint: {path}"
+                    )
 
-            if not all(isinstance(item, dict) for item in payload):
+                total_count = payload.get("total_count")
+                if (
+                    not isinstance(total_count, int)
+                    or isinstance(total_count, bool)
+                    or total_count < 0
+                ):
+                    raise CaptureApiError(
+                        f"Invalid total_count from paginated endpoint: {path}"
+                    )
+
+                page_records = payload.get(object_array_key)
+                if not isinstance(page_records, list):
+                    raise CaptureApiError(
+                        f"Expected {object_array_key} array from paginated endpoint: {path}"
+                    )
+
+                if expected_total is None:
+                    expected_total = total_count
+                elif total_count != expected_total:
+                    raise CaptureApiError(
+                        f"Inconsistent total_count from paginated endpoint: {path}"
+                    )
+
+            if not all(isinstance(item, dict) for item in page_records):
                 raise CaptureApiError(
                     f"Non-object item from paginated endpoint: {path}"
                 )
 
-            records.extend(payload)
+            records.extend(page_records)
 
-            if len(payload) < PER_PAGE:
+            if object_array_key is None:
+                if len(page_records) < PER_PAGE:
+                    return records
+                continue
+
+            assert expected_total is not None
+
+            if len(records) > expected_total:
+                raise CaptureApiError(
+                    f"Received more records than total_count from paginated endpoint: {path}"
+                )
+
+            if len(records) == expected_total:
                 return records
+
+            if not page_records:
+                raise CaptureApiError(
+                    f"Pagination ended before total_count from paginated endpoint: {path}"
+                )
 
         raise CaptureApiError("Pagination exceeded maximum page count")
 
@@ -542,7 +602,9 @@ def capture_from_api(
     # Always query the actual PR head. A conflicted PR need not have a merge
     # commit SHA or a refs/pull/{number}/merge ref.
     check_path = f"{prefix}/commits/{head_sha}/check-runs"
-    runs = normalize_check_runs(client.paginated(check_path))
+    runs = normalize_check_runs(
+        client.paginated(check_path, object_array_key="check_runs")
+    )
 
     annotations = normalize_annotations(
         runs,

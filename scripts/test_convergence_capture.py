@@ -11,14 +11,18 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 FIXTURE = SCRIPTS / "fixtures" / "convergence-capture"
 sys.path.insert(0, str(SCRIPTS))
 
+import convergence_capture as capture_module  # noqa: E402
 from convergence_capture import (  # noqa: E402
+    ApiClient,
     EXIT_INCOMPLETE,
+    Response,
     capture,
     capture_from_fixture,
 )
@@ -112,6 +116,40 @@ def run_gate(input_file: Path) -> int:
 
 
 class ConvergenceCaptureTests(unittest.TestCase):
+    def test_paginated_check_runs_object_wrapper_collects_every_page(self):
+        original_per_page = capture_module.PER_PAGE
+        capture_module.PER_PAGE = 1
+        requested_pages = []
+
+        def fixture_transport(path, _headers):
+            query = parse_qs(urlsplit(path).query)
+            page = int(query["page"][0])
+            requested_pages.append(page)
+
+            payload = {
+                "total_count": 2,
+                "check_runs": [
+                    {"id": page}
+                ] if page <= 2 else [],
+            }
+            return Response(
+                200,
+                {"content-type": "application/json"},
+                json.dumps(payload).encode("utf-8"),
+            )
+
+        try:
+            client = ApiClient(fixture_transport)
+            records = client.paginated(
+                "/repos/oahcom/ai-memory-adapter/commits/example/check-runs",
+                object_array_key="check_runs",
+            )
+        finally:
+            capture_module.PER_PAGE = original_per_page
+
+        self.assertEqual([item["id"] for item in records], [1, 2])
+        self.assertEqual(requested_pages, [1, 2])
+
     def test_recorded_pr78_fixture_preserves_original_annotation_evidence(self):
         pr = read_json(FIXTURE / "pull-request.json")
         runs = read_json(FIXTURE / "check-runs.json")["check_runs"]

@@ -534,7 +534,7 @@ idx_memories_last_accessed_id
 
 - 保留 `memories`。
 - 新增 `engineering_memories`。
-- 新增 `engineering_memory_receipts`。
+- 新增 `store_receipts`，按 §5.4 定义持久化 v0.2.1 typed Store 回执。
 - 视需要新增独立的来源审计或关系表。
 
 结构化记录不应被强行塞入 `memories.content` 后再依赖每个调用方解析自然语言。
@@ -556,9 +556,9 @@ engineering_memories
    +---- anti_pattern
    +---- anchor
 
-engineering_memory_receipts
+store_receipts
    |
-   +---- durable idempotency receipts
+   +---- durable v0.2.1 typed Store idempotency receipts
 ```
 
 ### 5.3 engineering_memories 建议字段
@@ -652,32 +652,21 @@ ON engineering_memories(
 
 OPEN: 是否将 Anchor 字段完全拆成关系列，还是在 `type_data_json` 中保存，需要根据 SQLite 查询需求和迁移成本确定。
 
-### 5.4 engineering_memory_receipts 建议字段
+### 5.4 store_receipts 建议字段
 
 ```sql
-CREATE TABLE engineering_memory_receipts (
+CREATE TABLE IF NOT EXISTS store_receipts (
     receipt_id TEXT PRIMARY KEY NOT NULL,
-
-    work_item_id TEXT NOT NULL,
-
-    memory_id TEXT NOT NULL UNIQUE,
-
-    request_id TEXT NOT NULL,
-
+    request_id TEXT NOT NULL UNIQUE,
     request_digest TEXT NOT NULL,
-
     scope_key TEXT NOT NULL,
-
-    content_hash TEXT NOT NULL,
-
-    write_status TEXT NOT NULL,
-
+    memory_id TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
 
-    UNIQUE(work_item_id, request_id),
+    UNIQUE(scope_key, request_id),
 
     FOREIGN KEY(memory_id)
-        REFERENCES engineering_memories(memory_id)
+        REFERENCES typed_memories(memory_id)
 );
 ```
 
@@ -689,9 +678,9 @@ CREATE TABLE engineering_memory_receipts (
 - 避免写入记录成功但回执丢失；
 - 避免失败事务产生虚假的成功响应。
 
-对应 MA Issue #46。
-
-目前 #46 仍为开放 Issue，不能将该结构描述为已实现功能。
+The earlier PR #46 was closed unmerged and is not the implementation authority
+for the v0.2.1 typed Store receipt contract. The required store_receipts
+implementation remains an M0 acceptance item.
 
 ### 5.5 superseded_by 的处理
 
@@ -726,7 +715,7 @@ superseded_by
 
 **Migration 2：新增持久回执**
 
-- 新建 `engineering_memory_receipts`。
+- 新建 `store_receipts`，其字段和约束遵循 §5.4。
 - 增加唯一约束。
 - 验证记录和回执的事务一致性。
 
@@ -770,7 +759,7 @@ v0.2 store (typed envelope)
 engineering_memories
      |
      v
-engineering_memory_receipts
+store_receipts
 
 v0.2 retrieve
      |
@@ -1985,9 +1974,9 @@ SO 不得因为 MA 返回了一条记录，就跳过 WorkItem 作用域二次验
 
 ## NOTES
 
-1. OPEN: `engineering_memories` 和 `engineering_memory_receipts` 是推荐目标 Schema，当前 `origin/main` 尚未证明已经存在。
+1. OPEN: `engineering_memories` 是本文档描述的结构化记忆表；`store_receipts` 是 v0.2.1 typed Store 回执表。§5.4 定义了 `store_receipts` 的目标字段和约束，但当前 `origin/main` 尚未证明该回执 Schema 已完成持久化实现。结构化记忆表与契约中 `typed_memories` 的表名映射仍须在实现迁移中统一。
 2. OPEN: 最终 SQLite DDL 和迁移编号需要检查 B2 本地提交是否已经合并，避免重复迁移。
-3. OPEN: #46 持久幂等回执仍为开放 Issue，不能作为已经交付的能力。
+3. CLOSED UNMERGED: MA PR #46 was closed without merge and is not evidence that durable v0.2.1 typed Store receipt persistence has been delivered.
 4. OPEN: SHA-256 和规范化 JSON 的具体 Rust 实现方式需要基于现有依赖评估。
 5. OPEN: Reviewer 身份认证及独立账号绑定必须由 SO/MA 双方确定。
 6. OPEN: Coordinator、Implementer、Reviewer、MergeGate 的 capability 实际签发机制尚未在本期事实中得到证明。
