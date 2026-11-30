@@ -456,7 +456,7 @@ async fn handle(
             ),
         );
     };
-    if operation != "store" && operation != "retrieve" && operation != "get_store_receipt" {
+    if operation != "store" && operation != "retrieve" {
         return error_response(
             request_id,
             &Failure::new(
@@ -489,6 +489,7 @@ async fn handle(
             ),
         );
     }
+
     if operation == "store"
         && payload
             .get("content")
@@ -503,6 +504,7 @@ async fn handle(
             ),
         );
     }
+
     if operation == "retrieve"
         && payload
             .get("query")
@@ -514,6 +516,7 @@ async fn handle(
             &Failure::new("INVALID_REQUEST", "query exceeds the 8192-byte UTF-8 limit"),
         );
     }
+
     if operation == "retrieve"
         && payload
             .get("limit")
@@ -532,7 +535,6 @@ async fn handle(
     let result = match operation {
         "store" => store(payload, db_path, storage).await,
         "retrieve" => retrieve(payload, db_path, storage).await,
-        "get_store_receipt" => get_store_receipt(payload, db_path, storage).await,
         _ => unreachable!(),
     };
 
@@ -549,6 +551,7 @@ async fn store(
 ) -> Result<Value, Failure> {
     let work_item_id = work_item_scope(payload)?;
     let session_id = required_str(payload, "session_id")?;
+
     let content = match payload.get("content") {
         Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
         Some(Value::String(_)) => {
@@ -557,6 +560,7 @@ async fn store(
         None => return Err(Failure::new("INVALID_CONTENT", "content is required")),
         Some(_) => return Err(Failure::new("INVALID_CONTENT", "content must be a string")),
     };
+
     let provenance = provenance(payload)?;
 
     let mut metadata = match payload.get("metadata") {
@@ -569,18 +573,21 @@ async fn store(
             ))
         }
     };
+
     if metadata.contains_key(PROVENANCE_KEY) {
         return Err(Failure::new(
             "INVALID_PROVENANCE",
             format!("metadata key {PROVENANCE_KEY} is reserved by the contract"),
         ));
     }
+
     metadata.insert(
         PROVENANCE_KEY.to_owned(),
         json!({ "provenance": provenance }),
     );
 
     let now = Utc::now();
+
     let entry = MemoryEntry {
         id: Uuid::new_v4(),
         session_id,
@@ -593,10 +600,26 @@ async fn store(
         last_accessed: now,
     };
 
+    // request_id and payload_digest are an optional pair.
+    // A partial pair is rejected before opening or writing to storage.
+    let idempotency = match (payload.get("request_id"), payload.get("payload_digest")) {
+        (None, None) => None,
+        (Some(Value::String(request_id)), Some(Value::String(payload_digest))) => {
+            Some((request_id.as_str(), payload_digest.as_str()))
+        }
+        _ => {
+            return Err(Failure::new(
+                "INVALID_REQUEST",
+                "request_id and payload_digest must be supplied together as strings",
+            ))
+        }
+    };
+
     let storage = open_storage(db_path, slot).await?;
-    let memory_id = match (payload.get("request_id"), payload.get("payload_digest")) {
-        (None, None) => storage.store(entry).await.map_err(storage_failure)?,
-        (Some(Value::String(request_id)), Some(Value::String(payload_digest))) => storage
+
+    let memory_id = match idempotency {
+        None => storage.store(entry).await.map_err(storage_failure)?,
+        Some((request_id, payload_digest)) => storage
             .store_idempotent(entry, request_id, payload_digest)
             .await
             .map_err(|error| match error {
@@ -608,44 +631,11 @@ async fn store(
                 }
                 other => storage_failure(other),
             })?,
-        _ => {
-            return Err(Failure::new(
-                "INVALID_REQUEST",
-                "request_id and payload_digest must be supplied together as strings",
-            ))
-        }
     };
 
-    Ok(json!({ "memory_id": memory_id.to_string() }))
-}
-
-async fn get_store_receipt(
-    payload: &Map<String, Value>,
-    db_path: &str,
-    slot: &mut Option<SqliteStorage>,
-) -> Result<Value, Failure> {
-    let work_item_id = work_item_scope(payload)?;
-    let session_id = required_str(payload, "session_id")?;
-    let request_id = required_str(payload, "request_id")?;
-    let storage = open_storage(db_path, slot).await?;
-    let receipt = storage
-        .get_store_receipt(&work_item_id, &session_id, &request_id)
-        .await
-        .map_err(storage_failure)?;
-    Ok(match receipt {
-        Some(receipt) => json!({
-            "status": "PERSISTED",
-            "receipt": {
-                "request_id": receipt.request_id,
-                "payload_digest": receipt.payload_digest,
-                "work_item_id": receipt.work_item_id,
-                "session_id": receipt.session_id,
-                "memory_id": receipt.memory_id.to_string(),
-                "created_at": receipt.created_at
-            }
-        }),
-        None => json!({ "status": "NOT_FOUND", "receipt": null }),
-    })
+    Ok(json!({
+        "memory_id": memory_id.to_string()
+    }))
 }
 
 async fn retrieve(
@@ -976,6 +966,35 @@ mod tests {
         assert_eq!(transient["error"]["retryable"], Value::Bool(true));
         let permanent = error_response("r1", &Failure::new("STORAGE_ERROR", "disk"));
         assert_eq!(permanent["error"]["retryable"], Value::Bool(false));
+    }
+
+    #[tokio::test]
+    async fn memory_stdio_rejects_third_operation() {
+        let mut storage = None;
+
+        let response = handle(
+            json!({
+                "contract_version": "0.1",
+                "request_id": "third-operation-test",
+                "operation": "get_store_receipt",
+                "payload": {}
+            }),
+            ":memory:",
+            &mut storage,
+            None,
+            false,
+        )
+        .await;
+
+        assert_eq!(response["ok"], Value::Bool(false));
+        assert_eq!(
+            response["error"]["code"],
+            Value::String("INVALID_OPERATION".into())
+        );
+        assert!(
+            storage.is_none(),
+            "unsupported operation must not open storage"
+        );
     }
 }
 

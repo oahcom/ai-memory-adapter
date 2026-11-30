@@ -2,4 +2,4 @@
 
 pub mod sqlite;
 
-pub use sqlite::{Receipt, SqliteStorage};
+pub use sqlite::SqliteStorage;
