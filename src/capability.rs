@@ -344,71 +344,6 @@ pub fn authorize_request(request: &Value, key: &[u8]) -> Result<(), CapabilityFa
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fixed_hmac_sha256_vector_is_verified() {
-        let capability: Capability = serde_json::from_value(serde_json::json!({
-            "capability_id": "cap-test-001",
-            "issuer": "SO",
-            "audience": "ma.memory-adapter",
-            "subject": "worker-001",
-            "role": "Worker",
-            "work_item_ids": [
-                "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-            ],
-            "session_ids": ["s001"],
-            "operations": [
-                "memory.store",
-                "memory.retrieve"
-            ],
-            "expires_at": 4102444800u64,
-            "max_spawn_depth": 0,
-            "current_spawn_depth": 0,
-            "signature": "a8fb496b9595793017ff37d3cec609d18951ce3fc638be67bc8fbc5bbdaad72c"
-        }))
-        .expect("fixed test capability must deserialize");
-
-        assert!(verify_signature(&capability, b"0123456789abcdef0123456789abcdef").is_ok());
-        assert_eq!(
-            verify_signature(&capability, b"wrong-test-key")
-                .err()
-                .map(|error| error.code),
-            Some("CAPABILITY_INVALID")
-        );
-    }
-
-    #[test]
-    fn uppercase_signature_hex_is_rejected() {
-        let mut capability: Capability = serde_json::from_value(serde_json::json!({
-            "capability_id": "cap-test-001",
-            "issuer": "SO",
-            "audience": "ma.memory-adapter",
-            "subject": "worker-001",
-            "role": "Worker",
-            "work_item_ids": ["wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],
-            "session_ids": ["s001"],
-            "operations": ["memory.retrieve"],
-            "expires_at": 4102444800u64,
-            "max_spawn_depth": 0,
-            "current_spawn_depth": 0,
-            "signature": "a8fb496b9595793017ff37d3cec609d18951ce3fc638be67bc8fbc5bbdaad72c"
-        }))
-        .expect("test capability must deserialize");
-
-        capability.signature = capability.signature.to_uppercase();
-
-        assert_eq!(
-            verify_signature(&capability, b"0123456789abcdef0123456789abcdef")
-                .err()
-                .map(|error| error.code),
-            Some("CAPABILITY_INVALID")
-        );
-    }
-}
-
 /// v0.2 typed Store authorization.
 ///
 /// This is deliberately separate from authorize_request(): the v0.1
@@ -593,4 +528,69 @@ pub fn authorize_typed_request(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_hmac_sha256_vector_is_verified() {
+        let capability: Capability = serde_json::from_value(serde_json::json!({
+            "capability_id": "cap-test-001",
+            "issuer": "SO",
+            "audience": "ma.memory-adapter",
+            "subject": "worker-001",
+            "role": "Worker",
+            "work_item_ids": [
+                "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+            ],
+            "session_ids": ["s001"],
+            "operations": [
+                "memory.store",
+                "memory.retrieve"
+            ],
+            "expires_at": 4102444800u64,
+            "max_spawn_depth": 0,
+            "current_spawn_depth": 0,
+            "signature": "a8fb496b9595793017ff37d3cec609d18951ce3fc638be67bc8fbc5bbdaad72c"
+        }))
+        .expect("fixed test capability must deserialize");
+
+        assert!(verify_signature(&capability, b"0123456789abcdef0123456789abcdef").is_ok());
+        assert_eq!(
+            verify_signature(&capability, b"wrong-test-key")
+                .err()
+                .map(|error| error.code),
+            Some("CAPABILITY_INVALID")
+        );
+    }
+
+    #[test]
+    fn uppercase_signature_hex_is_rejected() {
+        let mut capability: Capability = serde_json::from_value(serde_json::json!({
+            "capability_id": "cap-test-001",
+            "issuer": "SO",
+            "audience": "ma.memory-adapter",
+            "subject": "worker-001",
+            "role": "Worker",
+            "work_item_ids": ["wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],
+            "session_ids": ["s001"],
+            "operations": ["memory.retrieve"],
+            "expires_at": 4102444800u64,
+            "max_spawn_depth": 0,
+            "current_spawn_depth": 0,
+            "signature": "a8fb496b9595793017ff37d3cec609d18951ce3fc638be67bc8fbc5bbdaad72c"
+        }))
+        .expect("test capability must deserialize");
+
+        capability.signature = capability.signature.to_uppercase();
+
+        assert_eq!(
+            verify_signature(&capability, b"0123456789abcdef0123456789abcdef")
+                .err()
+                .map(|error| error.code),
+            Some("CAPABILITY_INVALID")
+        );
+    }
 }
