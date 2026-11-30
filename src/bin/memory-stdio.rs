@@ -14,6 +14,7 @@ use ai_memory_adapter::{
     adapter::{typed, AdapterError, MemoryAdapter, MemoryEntry, Query},
     context::CharBudget,
     storage::{
+        content_hash,
         receipts::ReceiptWrite,
         sqlite::{lexical_score, tokenize},
         SqliteStorage,
@@ -70,13 +71,26 @@ async fn main() {
         }
     };
 
-    let db_path = match database_path() {
+    // `memory-stdio audit --db <path>` is a read-only integrity report; anything
+    // else keeps the contract v0.1 request/response framing untouched.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (audit_mode, args) = match args.split_first() {
+        Some((first, rest)) if first == "audit" => (true, rest.to_vec()),
+        _ => (false, args),
+    };
+
+    let db_path = match database_path(args) {
         Ok(path) => path,
         Err(message) => {
             eprintln!("memory-stdio: {message}");
             std::process::exit(2);
         }
     };
+
+    if audit_mode {
+        audit_command(&db_path).await;
+        return;
+    }
 
     let mut stdout = std::io::stdout().lock();
     let mut storage = None;
@@ -275,8 +289,8 @@ fn capability_key_path() -> Result<Option<String>, String> {
 ///
 /// The contract requires an absolute path so the working directory can never
 /// silently decide where memory lands.
-fn database_path() -> Result<String, String> {
-    let mut args = std::env::args().skip(1);
+fn database_path(args: Vec<String>) -> Result<String, String> {
+    let mut args = args.into_iter();
     let mut from_flag = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -320,6 +334,38 @@ fn error_response(request_id: &str, failure: &Failure) -> Value {
         Value::String(request_id.to_owned()),
         failure,
     )
+}
+
+/// Read-only integrity audit: one JSON line on stdout, no migration, no write.
+///
+/// Exit codes: 0 clean, 1 integrity problems found, 2 the audit could not run.
+async fn audit_command(db_path: &str) {
+    let report = async {
+        let pool = content_hash::open_read_only(db_path).await?;
+        let report = content_hash::audit(&pool).await;
+        pool.close().await;
+        report
+    }
+    .await;
+
+    let (line, code) = match report {
+        Ok(report) => (
+            json!({ "ok": report.is_clean(), "audit": report }).to_string(),
+            if report.is_clean() { 0 } else { 1 },
+        ),
+        Err(error) => (
+            json!({
+                "ok": false,
+                "error": { "code": "AUDIT_FAILED", "message": error.to_string() },
+            })
+            .to_string(),
+            2,
+        ),
+    };
+
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
+    std::process::exit(code);
 }
 
 fn ok_response_with_envelope(version: &str, request_id: Value, result: Value) -> Value {

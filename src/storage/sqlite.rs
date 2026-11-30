@@ -1,5 +1,7 @@
 //! SQLite-backed memory storage.
 
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::Mutex;
 use std::{collections::HashSet, path::Path, time::Duration};
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -28,12 +30,26 @@ pub const MAX_QUERY_CANDIDATES: usize = 1000;
 
 pub struct SqliteStorage {
     pool: SqlitePool,
+    #[cfg(any(test, feature = "test-support"))]
+    query_observer: Mutex<QueryCandidateObservation>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+struct QueryCandidateObservation {
+    count: usize,
+    ids: Vec<Uuid>,
 }
 
 // Serialize schema creation and migration across independent processes. BEGIN IMMEDIATE
 // acquires SQLite's reserved write lock before inspecting the schema, so a second
 // opener re-checks the column only after the first migration has committed.
-async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
+async fn initialize_schema(
+    pool: &SqlitePool,
+    #[cfg(any(test, feature = "test-support"))] hooks: Option<
+        &crate::test_support::SchemaMigrationHooks,
+    >,
+) -> AdapterResult<()> {
     let mut connection = pool.acquire().await.map_err(storage_error)?;
     sqlx::query("BEGIN IMMEDIATE")
         .execute(&mut *connection)
@@ -185,15 +201,43 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
                 .execute(&mut *connection)
                 .await
                 .map_err(storage_error)?;
-            #[cfg(test)]
-            {
-                if let Some(hook) = crate::test_support::schema_migration_hook() {
-                    hook("after_alter_work_item_id").map_err(|error| {
-                        AdapterError::Storage(format!("test schema hook injected failure: {error}"))
-                    })?;
-                }
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(hook) = hooks.and_then(|hooks| hooks.after_alter_work_item_id.as_ref()) {
+                hook("after_alter_work_item_id").map_err(|error| {
+                    AdapterError::Storage(format!("test schema hook injected failure: {error}"))
+                })?;
             }
         }
+
+        // B2-STAGE-1 added the nullable column; B2-STAGE-2 fills it on write.
+        // Still no unique index and no NOT NULL: duplicates remain storable.
+        let has_content_hash = columns
+            .iter()
+            .any(|row| row.get::<String, _>("name") == "content_hash");
+        if !has_content_hash {
+            sqlx::query("ALTER TABLE memories ADD COLUMN content_hash TEXT")
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+        }
+
+        // Content hashes are not record identity: two records may share
+        // (work_item_id, content_hash) (v0.2 V2-DEDUP-01/V2-DEDUP-05). Drop the
+        // legacy unique index a previous build may have installed, and keep only
+        // a non-unique index for lookups and the audit.
+        sqlx::query("DROP INDEX IF EXISTS ux_memories_work_item_content_hash")
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_memories_work_item_content_hash
+             ON memories(work_item_id, content_hash)
+             WHERE content_hash IS NOT NULL",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
 
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_memories_work_item_last_accessed_id
@@ -203,8 +247,8 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .await
         .map_err(storage_error)?;
 
-        #[cfg(test)]
-        {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(hook) = hooks.and_then(|hooks| hooks.after_first_index_created.as_ref()) {
             let indexes = sqlx::query("PRAGMA index_list(memories)")
                 .fetch_all(&mut *connection)
                 .await
@@ -212,11 +256,9 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
             let first_index_exists = indexes.iter().any(|row| {
                 row.get::<String, _>("name") == "idx_memories_work_item_last_accessed_id"
             });
-            if let Some(hook) = crate::test_support::schema_migration_index_hook() {
-                hook("after_first_index_created", first_index_exists).map_err(|error| {
-                    AdapterError::Storage(format!("test schema hook injected failure: {error}"))
-                })?;
-            }
+            hook("after_first_index_created", first_index_exists).map_err(|error| {
+                AdapterError::Storage(format!("test schema hook injected failure: {error}"))
+            })?;
         }
 
         sqlx::query(
@@ -607,59 +649,37 @@ impl SqliteStorage {
     /// Explicit settings prevent future third-party default changes from
     /// silently restoring that performance behavior.
     pub async fn open(path: impl AsRef<Path>) -> AdapterResult<Self> {
-        let database_path = prepare_database_path(path.as_ref())?;
-        let options = SqliteConnectOptions::new()
-            .filename(&database_path)
-            .create_if_missing(true)
-            .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5))
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal);
-
-        // Journal-mode migration from DELETE to WAL takes an exclusive lock that
-        // SQLite cannot wait on with `busy_timeout()`. When two processes open a
-        // non-WAL database at the same time, the loser gets SQLITE_BUSY before
-        // `initialize_schema()` runs. Retry only that transient case.
-        let mut busy_retries = 0_u32;
-        let pool = loop {
-            let result = SqlitePoolOptions::new()
-                .max_connections(5)
-                .connect_with(options.clone())
-                .await;
-
-            match result {
-                Ok(pool) => break pool,
-                Err(error) => {
-                    // SQLite extended result codes keep the primary code in the
-                    // low byte, so this also covers SQLITE_BUSY_RECOVERY and
-                    // SQLITE_BUSY_SNAPSHOT. Negative values are not result codes
-                    // and must not be masked into a match.
-                    let is_sqlite_busy = match &error {
-                        sqlx::Error::Database(db_error) => {
-                            is_sqlite_busy_code(db_error.code().as_deref())
-                        }
-                        _ => false,
-                    };
-
-                    if !is_sqlite_busy || busy_retries >= 7 {
-                        return Err(storage_error(error));
-                    }
-
-                    // Bounded backoff: 50, 100, 200, 400, then 800 ms.
-                    let backoff_ms = 50_u64 * (1_u64 << busy_retries.min(4));
-                    busy_retries += 1;
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                }
-            }
-        };
-
-        secure_database_artifacts(&database_path)?;
-        initialize_schema(&pool).await?;
+        let (pool, database_path) = connect_pool(path).await?;
+        initialize_schema(
+            &pool,
+            #[cfg(any(test, feature = "test-support"))]
+            None,
+        )
+        .await?;
         // Schema creation is the first write and may create WAL/SHM after the
         // initial connection; tighten all live SQLite artifacts again.
         secure_database_artifacts(&database_path)?;
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            #[cfg(any(test, feature = "test-support"))]
+            query_observer: Mutex::new(QueryCandidateObservation::default()),
+        })
+    }
+
+    #[cfg(test)]
+    async fn open_with_schema_hooks(
+        path: impl AsRef<Path>,
+        hooks: &crate::test_support::SchemaMigrationHooks,
+    ) -> AdapterResult<Self> {
+        let (pool, database_path) = connect_pool(path).await?;
+        initialize_schema(&pool, Some(hooks)).await?;
+        secure_database_artifacts(&database_path)?;
+
+        Ok(Self {
+            pool,
+            query_observer: Mutex::new(QueryCandidateObservation::default()),
+        })
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -924,6 +944,33 @@ impl SqliteStorage {
             }
         }
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn record_query_candidates(&self, count: usize, ids: Vec<Uuid>) {
+        let mut observation = self
+            .query_observer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        observation.count = count;
+        observation.ids = ids;
+    }
+
+    #[cfg(test)]
+    fn last_query_candidate_count(&self) -> usize {
+        self.query_observer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .count
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn last_query_candidate_ids(&self) -> Vec<Uuid> {
+        self.query_observer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .ids
+            .clone()
+    }
 }
 
 /// Validate the canonical SHA-256 wire representation required by V2-CANON-04.
@@ -933,6 +980,61 @@ fn is_canonical_sha256_digest(value: &str) -> bool {
             .as_bytes()
             .iter()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+}
+
+/// Creates a SQLite pool with the production connection settings.
+///
+/// Kept separate from schema initialization so the test-only hook path uses
+/// exactly the same SQLite options and busy-retry behavior as production.
+async fn connect_pool(path: impl AsRef<Path>) -> AdapterResult<(SqlitePool, std::path::PathBuf)> {
+    let database_path = prepare_database_path(path.as_ref())?;
+    let options = SqliteConnectOptions::new()
+        .filename(&database_path)
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5))
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal);
+
+    // Journal-mode migration from DELETE to WAL takes an exclusive lock that
+    // SQLite cannot wait on with `busy_timeout()`. When two processes open a
+    // non-WAL database at the same time, the loser gets SQLITE_BUSY before
+    // `initialize_schema()` runs. Retry only that transient case.
+    let mut busy_retries = 0_u32;
+    loop {
+        let result = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect_with(options.clone())
+            .await;
+
+        match result {
+            Ok(pool) => {
+                secure_database_artifacts(&database_path)?;
+                return Ok((pool, database_path));
+            }
+            Err(error) => {
+                // SQLite extended result codes keep the primary code in the
+                // low byte, so this also covers SQLITE_BUSY_RECOVERY and
+                // SQLITE_BUSY_SNAPSHOT. Negative values are not result codes
+                // and must not be masked into a match.
+                let is_sqlite_busy = match &error {
+                    sqlx::Error::Database(db_error) => {
+                        is_sqlite_busy_code(db_error.code().as_deref())
+                    }
+                    _ => false,
+                };
+
+                if !is_sqlite_busy || busy_retries >= 7 {
+                    return Err(storage_error(error));
+                }
+
+                // Bounded backoff: 50, 100, 200, 400, then 800 ms.
+                let backoff_ms = 50_u64 * (1_u64 << busy_retries.min(4));
+                busy_retries += 1;
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -946,15 +1048,22 @@ impl MemoryAdapter for SqliteStorage {
             .map(serde_json::to_string)
             .transpose()?;
         let metadata_json = serde_json::to_string(&entry.metadata)?;
+        // B2-STAGE-2: the hash covers exactly the UTF-8 bytes bound below, so a
+        // recomputation from the stored content always matches.
+        let content_hash = crate::storage::content_hash::content_hash(&entry.content);
 
+        // Content equality is not record identity: a second record with the same
+        // (work_item_id, content_hash) is inserted under its own id. Duplicates
+        // are legal; the audit reports them and never rejects a write.
         sqlx::query(
-            "INSERT INTO memories (id, session_id, work_item_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO memories (id, session_id, work_item_id, content, content_hash, embedding_json, metadata_json, created_at, access_count, last_accessed)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(entry.id.to_string())
         .bind(&entry.session_id)
         .bind(&entry.work_item_id)
         .bind(&entry.content)
+        .bind(&content_hash)
         .bind(embedding_json)
         .bind(metadata_json)
         .bind(entry.created_at.to_rfc3339_opts(SecondsFormat::Nanos, true))
@@ -1044,18 +1153,14 @@ impl MemoryAdapter for SqliteStorage {
             }
         }
 
-        #[cfg(test)]
-        crate::test_support::LAST_QUERY_CANDIDATE_COUNT
-            .store(rows.len(), std::sync::atomic::Ordering::SeqCst);
-
         #[cfg(any(test, feature = "test-support"))]
         {
-            let ids: Vec<uuid::Uuid> = rows
+            let ids: Vec<Uuid> = rows
                 .iter()
                 .filter_map(|row| row.try_get::<String, _>("id").ok())
-                .filter_map(|text| uuid::Uuid::parse_str(&text).ok())
+                .filter_map(|text| Uuid::parse_str(&text).ok())
                 .collect();
-            crate::test_support::record_query_candidate_ids(ids);
+            self.record_query_candidates(rows.len(), ids);
         }
 
         let query_tokens = tokenize(&query.text);
@@ -1349,6 +1454,7 @@ fn is_sqlite_busy_code(code: Option<&str>) -> bool {
 mod tests {
     use super::*;
     use crate::adapter::MemoryEntry;
+    use crate::test_support::SchemaMigrationHooks;
     use chrono::Utc;
     use std::sync::Arc;
     use uuid::Uuid;
@@ -1632,10 +1738,64 @@ mod tests {
         (storage, path)
     }
 
-    /// Verify MAX_QUERY_CANDIDATES=1000 hard cap at the SQL fetch boundary.
-    /// Uses LAST_QUERY_CANDIDATE_COUNT observer (in test_support, cfg(test) only).
+    /// B2-STAGE-2: every adapter write persists the hash of the stored bytes.
     #[tokio::test]
-    #[ignore = "global observer; run with --ignored --test-threads=1"]
+    async fn store_fills_content_hash_from_persisted_content() {
+        let (storage, path) = open_test_db("store-hash").await;
+        let mut entry = test_entry("hash-session", "  中文 content \n second line  ");
+        entry.work_item_id = Some("wi-hash".into());
+        let id = entry.id.to_string();
+        let content = entry.content.clone();
+        storage.store(entry).await.unwrap();
+
+        let stored: (String, String) =
+            sqlx::query_as("SELECT content, content_hash FROM memories WHERE id = ?")
+                .bind(&id)
+                .fetch_one(storage.pool())
+                .await
+                .unwrap();
+        assert_eq!(stored.0, content, "content must be persisted verbatim");
+        assert_eq!(
+            stored.1,
+            crate::storage::content_hash::content_hash(&content)
+        );
+
+        // Content equality is not record identity: the same content in the same
+        // work item is stored as its own record with its own id, and the audit
+        // reports the pair as one duplicate group without failing.
+        let mut twin = test_entry("hash-session", &content);
+        twin.work_item_id = Some("wi-hash".into());
+        let twin_id = storage.store(twin).await.unwrap();
+        assert_ne!(
+            twin_id.to_string(),
+            id,
+            "a distinct record id must be returned, not the existing one"
+        );
+
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 2, "both records must be stored");
+
+        let report = crate::storage::content_hash::audit(storage.pool())
+            .await
+            .unwrap();
+        assert_eq!(report.duplicate_groups, 1);
+        assert!(
+            report.is_clean(),
+            "duplicate hash groups are not an integrity failure: {report:?}"
+        );
+
+        drop(storage);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    /// Verify MAX_QUERY_CANDIDATES=1000 hard cap at the SQL fetch boundary.
+    /// Uses the storage-scoped query candidate count observation.
+    #[tokio::test]
     async fn query_max_candidate_limit_1000_is_enforced() {
         let (storage, _path) = open_test_db("max-cand").await;
         let session = "max-candidate";
@@ -1660,8 +1820,7 @@ mod tests {
         assert!(results.len() <= 200, "must respect limit=200");
 
         // Directly verify the SQL candidate fetch count
-        let observed = crate::test_support::LAST_QUERY_CANDIDATE_COUNT
-            .load(std::sync::atomic::Ordering::SeqCst);
+        let observed = storage.last_query_candidate_count();
         assert_eq!(
             observed, 1000,
             "SQL must fetch exactly MAX_QUERY_CANDIDATES=1000, got {}",
@@ -2290,7 +2449,6 @@ mod tests {
     /// Failure injection after ALTER TABLE verifies transactional DDL rollback,
     /// legacy-row preservation, and successful retry of the migration.
     #[tokio::test]
-    #[ignore = "global hook; run with --ignored --test-threads=1"]
     async fn initialize_schema_rolls_back_ddl_failure_after_alter() {
         let path =
             std::env::temp_dir().join(format!("unit-test-schema-rollback-{}.db", Uuid::new_v4()));
@@ -2364,14 +2522,17 @@ mod tests {
         legacy_pool.close().await;
 
         const FAILURE: &str = "F07_SCHEMA_FAILURE_AFTER_ALTER";
-        let _guard = crate::test_support::set_schema_migration_hook(Arc::new(|stage| {
-            if stage == "after_alter_work_item_id" {
-                Err(FAILURE.to_string())
-            } else {
-                Ok(())
-            }
-        }));
-        let open_error = match SqliteStorage::open(&path).await {
+        let hooks = SchemaMigrationHooks {
+            after_alter_work_item_id: Some(Arc::new(|stage| {
+                if stage == "after_alter_work_item_id" {
+                    Err(FAILURE.to_string())
+                } else {
+                    Ok(())
+                }
+            })),
+            ..SchemaMigrationHooks::default()
+        };
+        let open_error = match SqliteStorage::open_with_schema_hooks(&path, &hooks).await {
             Ok(_) => panic!("open must fail after the injected schema change"),
             Err(error) => error,
         };
@@ -2379,8 +2540,6 @@ mod tests {
             open_error.to_string().contains(FAILURE),
             "open error must preserve injected failure identifier: {open_error}"
         );
-        drop(_guard);
-
         let inspect_pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(SqliteConnectOptions::new().filename(&path))
@@ -2477,8 +2636,8 @@ mod tests {
         );
         assert_eq!(
             migrated_names.len(),
-            9,
-            "legacy schema must contain its eight original columns plus work_item_id"
+            10,
+            "legacy schema must contain its eight original columns plus work_item_id and content_hash"
         );
         assert_eq!(
             migrated_names
@@ -2538,7 +2697,6 @@ mod tests {
     /// Failure injection after the first migration index exists in the active DDL transaction.
     /// The hook receives an in-transaction PRAGMA observation proving the index was created.
     #[tokio::test]
-    #[ignore = "global hook; run with --ignored --test-threads=1"]
     async fn initialize_schema_rolls_back_index_failure_after_first_index() {
         let path =
             std::env::temp_dir().join(format!("unit-test-index-rollback-{}.db", Uuid::new_v4()));
@@ -2612,17 +2770,18 @@ mod tests {
         legacy_pool.close().await;
 
         const FAILURE: &str = "F08_SCHEMA_FAILURE_AFTER_FIRST_INDEX";
-        let _guard = crate::test_support::set_schema_migration_index_hook(Arc::new(
-            |stage, first_index_exists| {
+        let hooks = SchemaMigrationHooks {
+            after_first_index_created: Some(Arc::new(|stage, first_index_exists| {
                 assert_eq!(stage, "after_first_index_created");
                 assert!(
                     first_index_exists,
                     "first migration index must be visible on the same transaction connection before injection"
                 );
                 Err(FAILURE.to_string())
-            },
-        ));
-        let open_error = match SqliteStorage::open(&path).await {
+            })),
+            ..SchemaMigrationHooks::default()
+        };
+        let open_error = match SqliteStorage::open_with_schema_hooks(&path, &hooks).await {
             Ok(_) => panic!("open must fail after the first migration index is created"),
             Err(error) => error,
         };
@@ -2630,8 +2789,6 @@ mod tests {
             open_error.to_string().contains(FAILURE),
             "open error must preserve injected failure identifier: {open_error}"
         );
-        drop(_guard);
-
         let expected_indexes = [
             "idx_memories_work_item_last_accessed_id",
             "idx_memories_session_created",

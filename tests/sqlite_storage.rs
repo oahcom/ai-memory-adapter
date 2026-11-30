@@ -1584,3 +1584,260 @@ mod request_id_receipt_tests {
         std::fs::remove_file(&path).ok();
     }
 }
+
+/// v0.2 V2-DEDUP-01/V2-DEDUP-05: a content hash is not record identity, so two
+/// records may share `(work_item_id, content_hash)` and both must be stored.
+#[tokio::test]
+async fn store_allows_distinct_ids_with_identical_content_hash() {
+    let (storage, path) = open_db("distinct-ids-same-hash").await;
+
+    let mut first = entry("s", "相同内容的两条记录");
+    first.work_item_id = Some("wi_same".into());
+    let first_id = storage.store(first).await.unwrap();
+
+    let mut second = entry("s", "相同内容的两条记录");
+    second.work_item_id = Some("wi_same".into());
+    let second_id = storage.store(second).await.unwrap();
+
+    assert_ne!(first_id, second_id, "each record keeps its own id");
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE work_item_id = 'wi_same'")
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+    assert_eq!(rows, 2, "both records must be stored");
+
+    drop(storage);
+    std::fs::remove_file(&path).ok();
+}
+
+/// A matching content hash must never turn a new record into a replay of an
+/// existing one.
+#[tokio::test]
+async fn store_does_not_return_existing_id_for_matching_content_hash() {
+    let (storage, path) = open_db("no-hash-fallback").await;
+
+    let mut first = entry("s", "同内容不同记录");
+    first.work_item_id = Some("wi_fallback".into());
+    let first_id = storage.store(first).await.unwrap();
+
+    let mut second = entry("s", "同内容不同记录");
+    second.work_item_id = Some("wi_fallback".into());
+    let second_id = storage.store(second.clone()).await.unwrap();
+
+    assert_ne!(
+        second_id, first_id,
+        "the second write must return its own id, not the existing one"
+    );
+    let stored: (String, String) = sqlx::query_as("SELECT id, content FROM memories WHERE id = ?")
+        .bind(second_id.to_string())
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    assert_eq!(stored.0, second_id.to_string());
+    assert_eq!(stored.1, second.content);
+
+    drop(storage);
+    std::fs::remove_file(&path).ok();
+}
+
+/// Retrieval keeps every distinct logical record: identical hashes are not
+/// folded into a single result.
+#[tokio::test]
+async fn retrieve_preserves_distinct_ids_with_identical_content_hash() {
+    let (storage, path) = open_db("retrieve-distinct-ids").await;
+
+    for _ in 0..2 {
+        let mut item = entry("s", "可检索的重复内容");
+        item.work_item_id = Some("wi_retrieve".into());
+        storage.store(item).await.unwrap();
+    }
+
+    let results = storage
+        .query(&Query {
+            text: "可检索的重复内容".into(),
+            session_id: None,
+            work_item_id: Some("wi_retrieve".into()),
+            limit: 10,
+            threshold: 0.0,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(results.len(), 2, "both records must be retrievable");
+    let ids: std::collections::HashSet<String> =
+        results.iter().map(|item| item.id.to_string()).collect();
+    assert_eq!(ids.len(), 2, "distinct ids must survive retrieval");
+
+    drop(storage);
+    std::fs::remove_file(&path).ok();
+}
+
+/// A legacy build may have installed the content-hash unique index. Schema
+/// initialization must remove it rather than keep relying on it.
+#[tokio::test]
+async fn schema_initialization_drops_legacy_content_hash_unique_index() {
+    let (storage, path) = open_db("legacy-unique-index").await;
+    sqlx::query(
+        "CREATE UNIQUE INDEX ux_memories_work_item_content_hash
+         ON memories(work_item_id, content_hash)
+         WHERE content_hash IS NOT NULL",
+    )
+    .execute(storage.pool())
+    .await
+    .unwrap();
+    drop(storage);
+
+    let reopened = SqliteStorage::open(&path).await.unwrap();
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'index' AND name = 'ux_memories_work_item_content_hash'",
+    )
+    .fetch_one(reopened.pool())
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0, "the forbidden unique index must be dropped");
+
+    drop(reopened);
+    std::fs::remove_file(&path).ok();
+}
+
+/// Removing the unique index must not delete or merge existing rows.
+#[tokio::test]
+async fn schema_initialization_preserves_duplicate_hash_rows() {
+    let (storage, path) = open_db("preserve-duplicates").await;
+    let mut first = entry("s", "已有重复内容");
+    first.work_item_id = Some("wi_keep".into());
+    storage.store(first).await.unwrap();
+    let mut second = entry("s", "已有重复内容");
+    second.work_item_id = Some("wi_keep".into());
+    storage.store(second).await.unwrap();
+    drop(storage);
+
+    let reopened = SqliteStorage::open(&path).await.unwrap();
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE work_item_id = 'wi_keep'")
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap();
+    assert_eq!(rows, 2, "migration must not merge duplicate hash rows");
+
+    drop(reopened);
+    std::fs::remove_file(&path).ok();
+}
+
+/// After migration the table still accepts another record with the same
+/// `(work_item_id, content_hash)`.
+#[tokio::test]
+async fn schema_initialization_allows_duplicate_hash_rows_after_migration() {
+    let (storage, path) = open_db("allow-duplicates-after-migration").await;
+    let mut first = entry("s", "迁移后重复内容");
+    first.work_item_id = Some("wi_after".into());
+    storage.store(first).await.unwrap();
+    drop(storage);
+
+    let reopened = SqliteStorage::open(&path).await.unwrap();
+    let mut second = entry("s", "迁移后重复内容");
+    second.work_item_id = Some("wi_after".into());
+    reopened.store(second).await.unwrap();
+
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE work_item_id = 'wi_after'")
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap();
+    assert_eq!(rows, 2, "duplicate hash rows stay writable after migration");
+
+    drop(reopened);
+    std::fs::remove_file(&path).ok();
+}
+
+/// Any content-hash lookup index must be non-unique.
+#[tokio::test]
+async fn schema_initialization_uses_only_non_unique_hash_index() {
+    let (storage, path) = open_db("non-unique-hash-index").await;
+    let indexes = sqlx::query("PRAGMA index_list(memories)")
+        .fetch_all(storage.pool())
+        .await
+        .unwrap();
+    let hash_index = indexes
+        .iter()
+        .find(|row| row.get::<String, _>("name") == "idx_memories_work_item_content_hash");
+    let hash_index = hash_index.expect("the lookup index must exist");
+    assert_eq!(
+        hash_index.get::<i64, _>("unique"),
+        0,
+        "the hash index must not be unique"
+    );
+
+    drop(storage);
+    std::fs::remove_file(&path).ok();
+}
+
+/// B2-FOLLOWUP: duplicate content under a NULL work item is storable and must be
+/// counted by the audit. Nothing here is index-protected, and duplicate groups
+/// are reported without being treated as an integrity failure.
+#[tokio::test]
+async fn null_work_item_duplicates_are_reported_as_unprotected() {
+    use ai_memory_adapter::storage::content_hash;
+
+    let (storage, path) = open_db("followup-null-work-item").await;
+    let pool = storage.pool();
+
+    // 1. duplicate content under a NULL work item is stored twice, not deduped.
+    let first = entry("s", "没有工作项的重复内容");
+    assert_eq!(first.work_item_id, None);
+    let first_id = storage.store(first).await.unwrap();
+    let second_id = storage
+        .store(entry("s", "没有工作项的重复内容"))
+        .await
+        .unwrap();
+    assert_ne!(
+        second_id, first_id,
+        "a NULL work item is outside the unique index"
+    );
+    let null_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE work_item_id IS NULL")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(null_rows, 2);
+
+    // 2. a scoped row joins the same table, so both ranges are populated.
+    let mut scoped = entry("s", "受保护的内容");
+    scoped.work_item_id = Some("wi_x".into());
+    storage.store(scoped).await.unwrap();
+
+    let report = content_hash::audit(pool).await.unwrap();
+    assert!(
+        !report.index_protection.forbidden_index_present,
+        "the forbidden unique index must not be installed"
+    );
+    assert_eq!(
+        report.index_protection.forbidden_index_name,
+        "ux_memories_work_item_content_hash"
+    );
+    assert_eq!(report.rows_scanned, 3);
+    assert_eq!(report.null_work_item_rows, 2);
+    assert_eq!(report.duplicate_groups_null_work_item, 1);
+    assert_eq!(report.duplicate_groups_work_item_scoped, 0);
+    assert_eq!(report.duplicate_groups, 1, "total semantics unchanged");
+    assert_eq!(report.missing_hash_rows, 0);
+    assert!(
+        report.is_clean(),
+        "duplicate hash groups are reported, not treated as an integrity failure"
+    );
+
+    // 3. the audit wrote nothing: still two NULL rows, one duplicate group.
+    let null_rows_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE work_item_id IS NULL")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(null_rows_after, 2, "audit must not clean or rewrite rows");
+
+    drop(storage);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+    }
+}

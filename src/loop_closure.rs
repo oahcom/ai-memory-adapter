@@ -231,6 +231,210 @@ pub enum LoopError {
 
     #[error("merge commit CI did not succeed")]
     MergeCiFailed,
+
+    #[error("SessionOps read operation failed: {0:?}")]
+    SessionOpsFailure(SessionOpsErrorCode),
+
+    #[error("SessionOps work item does not match the loop input")]
+    SessionOpsWorkItemMismatch,
+
+    #[error("SessionOps authority changed during loop execution")]
+    SessionOpsAuthorityChanged,
+
+    #[error("SessionOps returned no linked session for the work item")]
+    SessionOpsNoLinkedSession,
+
+    #[error("SessionOps returned invalid or incomplete evidence")]
+    SessionOpsInvalidEvidence,
+
+    #[error("merge receipt is not yet available or remains incomplete")]
+    MergeReceiptIncomplete,
+}
+
+/// Stable error codes returned by the read-only SessionOps boundary.
+///
+/// These are transport/domain observations from SessionOps. They are
+/// deliberately not aliases for BrokerErrorCode or LoopError.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SessionOpsErrorCode {
+    Unauthenticated,
+    PermissionDenied,
+    ResourceExhausted,
+    Timeout,
+    Internal,
+    InvalidArgument,
+    NotFound,
+    Conflict,
+    QuarantinedSession,
+    DependencyUnavailable,
+}
+
+/// A work-item observation returned by SessionOps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOpsWorkItem {
+    pub work_item_id: String,
+    pub status: String,
+    pub updated_at: String,
+}
+
+/// A SessionOps association between a session and a work item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOpsSessionLink {
+    pub session_id: String,
+    pub work_item_id: String,
+}
+
+/// Context observed for one SessionOps session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOpsContext {
+    pub session_id: String,
+    pub context: String,
+}
+
+/// The read operation recorded by the in-memory test adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionOpsCall {
+    WorkItemGet(String),
+    WorkItemList,
+    SessionList(String),
+    SessionContext(String, String),
+}
+
+/// Read-only SessionOps boundary.
+///
+/// This trait intentionally exposes exactly four read operations. It has
+/// no update, create, link, unlink, grant, revoke, or other mutation method.
+///
+/// ```compile_fail
+/// use ai_memory_adapter::loop_closure::SessionOpsReadPort;
+///
+/// fn forbidden(port: &mut dyn SessionOpsReadPort) {
+///     let _ = port.work_item_update("wi_123", "completed");
+/// }
+/// ```
+pub trait SessionOpsReadPort {
+    /// Reads one work item by its stable identifier.
+    fn work_item_get(
+        &mut self,
+        work_item_id: &str,
+    ) -> Result<SessionOpsWorkItem, SessionOpsErrorCode>;
+
+    /// Lists work items, optionally filtered and paginated.
+    fn work_item_list(
+        &mut self,
+        status: Option<&str>,
+        page_size: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<Vec<SessionOpsWorkItem>, SessionOpsErrorCode>;
+
+    /// Lists sessions associated with a work item.
+    fn session_list(
+        &mut self,
+        work_item_id: &str,
+        include_unlinked: bool,
+        page_size: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<Vec<SessionOpsSessionLink>, SessionOpsErrorCode>;
+
+    /// Reads context for a session and query.
+    fn session_context(
+        &mut self,
+        session_id: &str,
+        query: &str,
+        limit: Option<u32>,
+    ) -> Result<SessionOpsContext, SessionOpsErrorCode>;
+}
+
+/// Deterministic in-memory implementation of the read-only SessionOps port.
+///
+/// The adapter records every attempted read before returning either its
+/// configured failure or its configured in-memory result.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MemorySessionOpsReadPort {
+    /// Optional work-item observation returned by get and list.
+    pub work_item: Option<SessionOpsWorkItem>,
+    /// Session associations returned by `session_list`.
+    pub sessions: Vec<SessionOpsSessionLink>,
+    /// Optional context returned by `session_context`.
+    pub context: Option<SessionOpsContext>,
+    /// Optional error returned by every operation after recording its call.
+    pub failure: Option<SessionOpsErrorCode>,
+    /// Ordered record of attempted read operations.
+    pub calls: Vec<SessionOpsCall>,
+}
+
+impl MemorySessionOpsReadPort {
+    /// Returns the number of attempted read operations.
+    pub fn call_count(&self) -> usize {
+        self.calls.len()
+    }
+}
+
+impl SessionOpsReadPort for MemorySessionOpsReadPort {
+    fn work_item_get(
+        &mut self,
+        work_item_id: &str,
+    ) -> Result<SessionOpsWorkItem, SessionOpsErrorCode> {
+        self.calls
+            .push(SessionOpsCall::WorkItemGet(work_item_id.to_owned()));
+
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+
+        self.work_item.clone().ok_or(SessionOpsErrorCode::NotFound)
+    }
+
+    fn work_item_list(
+        &mut self,
+        _status: Option<&str>,
+        _page_size: Option<u32>,
+        _cursor: Option<&str>,
+    ) -> Result<Vec<SessionOpsWorkItem>, SessionOpsErrorCode> {
+        self.calls.push(SessionOpsCall::WorkItemList);
+
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+
+        Ok(self.work_item.clone().into_iter().collect())
+    }
+
+    fn session_list(
+        &mut self,
+        work_item_id: &str,
+        _include_unlinked: bool,
+        _page_size: Option<u32>,
+        _cursor: Option<&str>,
+    ) -> Result<Vec<SessionOpsSessionLink>, SessionOpsErrorCode> {
+        self.calls
+            .push(SessionOpsCall::SessionList(work_item_id.to_owned()));
+
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+
+        Ok(self.sessions.clone())
+    }
+
+    fn session_context(
+        &mut self,
+        session_id: &str,
+        query: &str,
+        _limit: Option<u32>,
+    ) -> Result<SessionOpsContext, SessionOpsErrorCode> {
+        self.calls.push(SessionOpsCall::SessionContext(
+            session_id.to_owned(),
+            query.to_owned(),
+        ));
+
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+
+        self.context.clone().ok_or(SessionOpsErrorCode::NotFound)
+    }
 }
 
 /// A stable explanation of the state reached by the executor.
@@ -386,6 +590,43 @@ fn blocked(
         autonomous_publication: false,
         merge_receipt: None,
     }
+}
+
+fn session_ops_error(code: SessionOpsErrorCode) -> LoopError {
+    LoopError::SessionOpsFailure(code)
+}
+
+/// Converts an already-created run into a fail-closed read-side result.
+///
+/// In particular, a broker plan must not survive a read-side authority
+/// failure, because the plan was created against evidence that is no
+/// longer considered authoritative by this execution.
+fn block_read_side(mut run: LoopRun, state: LoopState, error: LoopError) -> LoopRun {
+    run.terminal_state = LoopState::Blocked;
+    run.failure = Some(LoopFailure {
+        code: error,
+        blocked_at: state,
+    });
+    run.broker_plan = None;
+    run.merge_receipt = None;
+    run
+}
+
+/// Validates the identity and minimum completeness of a SessionOps
+/// work-item observation.
+fn validate_session_ops_work_item(
+    item: &SessionOpsWorkItem,
+    expected_work_item_id: &str,
+) -> Result<(), LoopError> {
+    if item.work_item_id != expected_work_item_id {
+        return Err(LoopError::SessionOpsWorkItemMismatch);
+    }
+
+    if !non_empty(&item.status) || !non_empty(&item.updated_at) {
+        return Err(LoopError::SessionOpsInvalidEvidence);
+    }
+
+    Ok(())
 }
 
 fn broker_error_mapping(code: BrokerErrorCode) -> LoopError {
@@ -734,4 +975,199 @@ pub fn observe_merge_receipt(run: &LoopRun, receipt: &MergeReceipt) -> LoopRun {
 /// Exposed for exhaustive mapping tests and downstream audit consumers.
 pub fn map_broker_rejection(code: BrokerErrorCode) -> LoopError {
     broker_error_mapping(code)
+}
+
+/// Executes a broker-gated dry run using read-only SessionOps observations.
+///
+/// The operation order is fixed:
+///
+/// 1. Read the work item and verify that it appears in the work-item list.
+/// 2. Read its linked sessions and context for one matching session.
+/// 3. Execute the existing `run_dry_run` implementation unchanged.
+/// 4. Re-read the work item and reject any authority change.
+/// 5. If a receipt is supplied, compare its configured target branch before
+///    delegating all receipt validation to `observe_merge_receipt`.
+///
+/// This function never invokes a SessionOps mutation, Broker write method,
+/// GitHub client, or `FakeRemote` publication method.
+///
+/// `Err(LoopError::MergeReceiptIncomplete)` means the run remains at the
+/// merge gate because no receipt was supplied or #88 determined that
+/// external facts are still pending. It is not a BLOCKED result.
+pub fn run_dry_run_with_read_side<P: SessionOpsReadPort>(
+    input: &LoopInput,
+    authority: &HeadAuthority,
+    remote: &FakeRemote,
+    session_ops: &mut P,
+    expected_target_branch: &str,
+    receipt: Option<&MergeReceipt>,
+) -> Result<LoopRun, LoopError> {
+    // Initial work-item authority read.
+    let initial_item = match session_ops.work_item_get(&input.work_item_id) {
+        Ok(item) => item,
+        Err(code) => {
+            return Ok(blocked(
+                input,
+                Vec::new(),
+                LoopState::Intake,
+                session_ops_error(code),
+            ));
+        }
+    };
+
+    if let Err(error) = validate_session_ops_work_item(&initial_item, &input.work_item_id) {
+        return Ok(blocked(input, Vec::new(), LoopState::Intake, error));
+    }
+
+    // Cross-check the point read against the list view. The list operation
+    // is read-only and is not treated as a replacement for the point read.
+    let listed_items = match session_ops.work_item_list(Some(&initial_item.status), Some(100), None)
+    {
+        Ok(items) => items,
+        Err(code) => {
+            return Ok(blocked(
+                input,
+                Vec::new(),
+                LoopState::Intake,
+                session_ops_error(code),
+            ));
+        }
+    };
+
+    if !listed_items.iter().any(|item| item == &initial_item) {
+        return Ok(blocked(
+            input,
+            Vec::new(),
+            LoopState::Intake,
+            LoopError::SessionOpsWorkItemMismatch,
+        ));
+    }
+
+    // Require at least one link for this work item. Unrelated links returned
+    // by an adapter are ignored rather than being used as authority.
+    let session_links = match session_ops.session_list(&input.work_item_id, false, Some(100), None)
+    {
+        Ok(links) => links,
+        Err(code) => {
+            return Ok(blocked(
+                input,
+                Vec::new(),
+                LoopState::Intake,
+                session_ops_error(code),
+            ));
+        }
+    };
+
+    let linked_session = match session_links
+        .iter()
+        .find(|link| link.work_item_id == input.work_item_id && non_empty(&link.session_id))
+    {
+        Some(link) => link,
+        None => {
+            return Ok(blocked(
+                input,
+                Vec::new(),
+                LoopState::Intake,
+                LoopError::SessionOpsNoLinkedSession,
+            ));
+        }
+    };
+
+    let session_context =
+        match session_ops.session_context(&linked_session.session_id, "loop-closure", Some(100)) {
+            Ok(context) => context,
+            Err(code) => {
+                return Ok(blocked(
+                    input,
+                    Vec::new(),
+                    LoopState::Intake,
+                    session_ops_error(code),
+                ));
+            }
+        };
+
+    if session_context.session_id != linked_session.session_id
+        || !non_empty(&session_context.context)
+    {
+        return Ok(blocked(
+            input,
+            Vec::new(),
+            LoopState::Intake,
+            LoopError::SessionOpsInvalidEvidence,
+        ));
+    }
+
+    // Reuse the existing FSM and broker authorization path. No duplicate
+    // transition logic is introduced here.
+    let run = run_dry_run(input, authority, remote)?;
+
+    if run.terminal_state != LoopState::MergeGated
+        || run.broker_plan.is_none()
+        || run.failure.is_some()
+    {
+        return Ok(run);
+    }
+
+    // Re-read the work item after dry-run authorization. A changed status,
+    // timestamp, or identity invalidates the observations used above.
+    let final_item = match session_ops.work_item_get(&input.work_item_id) {
+        Ok(item) => item,
+        Err(code) => {
+            return Ok(block_read_side(
+                run,
+                LoopState::MergeGated,
+                session_ops_error(code),
+            ));
+        }
+    };
+
+    if let Err(error) = validate_session_ops_work_item(&final_item, &input.work_item_id) {
+        return Ok(block_read_side(run, LoopState::MergeGated, error));
+    }
+
+    if final_item != initial_item {
+        return Ok(block_read_side(
+            run,
+            LoopState::MergeGated,
+            LoopError::SessionOpsAuthorityChanged,
+        ));
+    }
+
+    let receipt = match receipt {
+        Some(receipt) => receipt,
+        None => return Err(LoopError::MergeReceiptIncomplete),
+    };
+
+    // The configured target is checked before invoking the #88 validator.
+    // The validator remains the sole authority for receipt consistency.
+    if !non_empty(expected_target_branch)
+        || receipt.expected_target_branch != expected_target_branch
+    {
+        return Ok(block_read_side(
+            run,
+            LoopState::MergeGated,
+            LoopError::MergeTargetBranchMismatch,
+        ));
+    }
+
+    let observed = observe_merge_receipt(&run, receipt);
+
+    match observed.terminal_state {
+        LoopState::Merged => Ok(observed),
+        LoopState::Blocked => Ok(block_read_side(
+            observed.clone(),
+            LoopState::MergeGated,
+            observed
+                .failure
+                .as_ref()
+                .map(|failure| failure.code.clone())
+                .unwrap_or(LoopError::MergeReceiptMissing),
+        )),
+        LoopState::MergeGated => Err(LoopError::MergeReceiptIncomplete),
+        _ => Ok(block_read_side(
+            observed,
+            LoopState::MergeGated,
+            LoopError::MergeReceiptMissing,
+        )),
+    }
 }
