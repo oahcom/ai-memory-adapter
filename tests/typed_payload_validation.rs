@@ -95,7 +95,11 @@ fn payload(kind: MemoryKind) -> Value {
 fn expected_external_verification_error(kind: MemoryKind) -> bool {
     matches!(
         kind,
-        MemoryKind::AntiPattern | MemoryKind::ExactAnchor | MemoryKind::DeterministicCheckOutput
+        MemoryKind::AttemptRecord
+            | MemoryKind::AntiPattern
+            | MemoryKind::ExactAnchor
+            | MemoryKind::FrozenSpec
+            | MemoryKind::DeterministicCheckOutput
     )
 }
 
