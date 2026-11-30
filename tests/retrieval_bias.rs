@@ -354,7 +354,7 @@ async fn measure_recency_candidate_selection_bias() {
             .await
             .expect("query execution must succeed");
 
-        let candidate_ids = ai_memory_adapter::test_support_api::last_query_candidate_ids();
+        let candidate_ids = ai_memory_adapter::test_support_api::last_query_candidate_ids(&storage);
 
         let candidate_set: HashSet<Uuid> = candidate_ids.iter().copied().collect();
 
@@ -746,7 +746,7 @@ async fn measure_layered_candidate_quota_sensitivity() {
             .await
             .expect("production query execution must succeed");
 
-        let candidate_ids = ai_memory_adapter::test_support_api::last_query_candidate_ids();
+        let candidate_ids = ai_memory_adapter::test_support_api::last_query_candidate_ids(&storage);
         let candidate_set: HashSet<Uuid> = candidate_ids.iter().copied().collect();
 
         assert!(
@@ -1317,7 +1317,7 @@ async fn measure_threshold(dataset: &Dataset, threshold: Option<f32>, label: &st
             .await
             .expect("untimed threshold query must succeed");
 
-        let candidate_ids = ai_memory_adapter::test_support_api::last_query_candidate_ids();
+        let candidate_ids = ai_memory_adapter::test_support_api::last_query_candidate_ids(&storage);
 
         let candidate_set: HashSet<Uuid> = candidate_ids.iter().copied().collect();
 
