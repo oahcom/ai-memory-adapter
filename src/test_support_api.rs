@@ -7,8 +7,10 @@
 
 use uuid::Uuid;
 
-/// Returns the candidate ids that the most recent `SqliteStorage::query()` call
-/// actually selected, before scoring. Empty if no query has run yet.
-pub fn last_query_candidate_ids() -> Vec<Uuid> {
-    crate::test_support::last_query_candidate_ids()
+use crate::storage::SqliteStorage;
+
+/// Returns the candidate ids selected by the most recent query on `storage`,
+/// before scoring. Empty if no query has run on this storage instance yet.
+pub fn last_query_candidate_ids(storage: &SqliteStorage) -> Vec<Uuid> {
+    storage.last_query_candidate_ids()
 }

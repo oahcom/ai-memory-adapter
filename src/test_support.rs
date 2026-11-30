@@ -1,73 +1,23 @@
-//! Test-only support for fault injection and synchronization.
+//! Test-only support for schema migration fault injection.
 //! Only compiled during `cargo test` or with the `test-support` feature.
 #![cfg_attr(all(feature = "test-support", not(test)), allow(dead_code))]
 
-use std::sync::{Arc, Mutex};
-use uuid::Uuid;
+use std::sync::Arc;
 
-type SchemaMigrationHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
-static SCHEMA_MIGRATION_TEST_HOOK: Mutex<Option<SchemaMigrationHook>> = Mutex::new(None);
-type SchemaMigrationIndexHook = Arc<dyn Fn(&str, bool) -> Result<(), String> + Send + Sync>;
-static SCHEMA_MIGRATION_INDEX_TEST_HOOK: Mutex<Option<SchemaMigrationIndexHook>> = Mutex::new(None);
+/// Hook invoked after the legacy memories table receives `work_item_id`.
+pub(crate) type SchemaMigrationHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
-/// Get the schema migration hook that observes in-transaction index visibility.
-pub(crate) fn schema_migration_index_hook() -> Option<SchemaMigrationIndexHook> {
-    SCHEMA_MIGRATION_INDEX_TEST_HOOK.lock().unwrap().clone()
-}
+/// Hook invoked after the first memories migration index is created.
+pub(crate) type SchemaMigrationIndexHook =
+    Arc<dyn Fn(&str, bool) -> Result<(), String> + Send + Sync>;
 
-/// Set the schema migration index hook. Returns a guard that clears it on drop.
-pub(crate) fn set_schema_migration_index_hook(
-    hook: SchemaMigrationIndexHook,
-) -> SchemaMigrationIndexHookGuard {
-    *SCHEMA_MIGRATION_INDEX_TEST_HOOK.lock().unwrap() = Some(hook);
-    SchemaMigrationIndexHookGuard
-}
-
-pub(crate) struct SchemaMigrationIndexHookGuard;
-
-impl Drop for SchemaMigrationIndexHookGuard {
-    fn drop(&mut self) {
-        *SCHEMA_MIGRATION_INDEX_TEST_HOOK.lock().unwrap() = None;
-    }
-}
-
-/// Get the current schema migration hook.
-pub(crate) fn schema_migration_hook() -> Option<SchemaMigrationHook> {
-    SCHEMA_MIGRATION_TEST_HOOK.lock().unwrap().clone()
-}
-
-/// Set the schema migration hook. Returns a guard that clears it on drop.
-pub(crate) fn set_schema_migration_hook(hook: SchemaMigrationHook) -> SchemaMigrationHookGuard {
-    *SCHEMA_MIGRATION_TEST_HOOK.lock().unwrap() = Some(hook);
-    SchemaMigrationHookGuard
-}
-
-pub(crate) struct SchemaMigrationHookGuard;
-
-impl Drop for SchemaMigrationHookGuard {
-    fn drop(&mut self) {
-        *SCHEMA_MIGRATION_TEST_HOOK.lock().unwrap() = None;
-    }
-}
-
-/// Test-only observer for query() candidate fetch count.
-pub(crate) static LAST_QUERY_CANDIDATE_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-static LAST_QUERY_CANDIDATE_IDS: Mutex<Vec<Uuid>> = Mutex::new(Vec::new());
-
-/// Record candidate ids selected by query().
-pub(crate) fn record_query_candidate_ids(ids: Vec<Uuid>) {
-    *LAST_QUERY_CANDIDATE_IDS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = ids;
-}
-
-/// Read back the ids recorded by the most recent query().
-#[cfg(feature = "test-support")]
-pub(crate) fn last_query_candidate_ids() -> Vec<Uuid> {
-    LAST_QUERY_CANDIDATE_IDS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
+/// Explicit fault-injection hooks for one schema initialization.
+///
+/// This value is owned by the caller and is never stored globally. Passing it
+/// to `SqliteStorage::open_with_schema_hooks` scopes both callbacks to that
+/// single open operation.
+#[derive(Default)]
+pub(crate) struct SchemaMigrationHooks {
+    pub(crate) after_alter_work_item_id: Option<SchemaMigrationHook>,
+    pub(crate) after_first_index_created: Option<SchemaMigrationIndexHook>,
 }
