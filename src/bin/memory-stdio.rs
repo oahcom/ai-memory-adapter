@@ -11,18 +11,25 @@
 use std::io::{BufRead, Cursor, Read, Write};
 
 use ai_memory_adapter::{
-    adapter::{AdapterError, MemoryAdapter, MemoryEntry, Query},
-    context::CharBudget,
+    adapter::{
+        AdapterError, ExactAnchor, MemoryAdapter, MemoryEntry, Query, RecordContent, RecordType,
+        Role, TypedRecord, TypedRecordInput, Visibility,
+    },
+    context::{CharBudget, RoleCompiler},
     storage::{
         sqlite::{lexical_score, tokenize},
         SqliteStorage,
     },
 };
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-const CONTRACT_VERSION: &str = "0.1";
+const CONTRACT_VERSION: &str = "0.2";
+const LEGACY_CONTRACT_VERSION: &str = "0.1";
+const MAX_TYPED_RECORD_BYTES: usize = 60_000;
+const MAX_TYPED_EVIDENCE_REFS: usize = 100;
+const MAX_TYPED_EVIDENCE_REF_BYTES: usize = 2_048;
 /// Reserved metadata key that carries SO provenance (contract §7).
 const PROVENANCE_KEY: &str = "_so_contract";
 const SOURCE_TYPES: [&str; 4] = [
@@ -125,7 +132,11 @@ async fn main() {
             .get("request_id")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        error_response(
+        error_response_for(
+            response
+                .get("contract_version")
+                .and_then(Value::as_str)
+                .unwrap_or(LEGACY_CONTRACT_VERSION),
             request_id,
             &Failure::new(
                 "SERIALIZATION_ERROR",
@@ -244,24 +255,23 @@ fn database_path() -> Result<String, String> {
 }
 
 fn ok_response(request_id: &str, result: Value) -> Value {
-    json!({
-        "contract_version": CONTRACT_VERSION,
-        "request_id": request_id,
-        "ok": true,
-        "result": result,
-    })
+    ok_response_for(LEGACY_CONTRACT_VERSION, request_id, result)
+}
+
+fn ok_response_for(version: &str, request_id: &str, result: Value) -> Value {
+    json!({ "contract_version": version, "request_id": request_id, "ok": true, "result": result })
 }
 
 fn error_response(request_id: &str, failure: &Failure) -> Value {
+    error_response_for(LEGACY_CONTRACT_VERSION, request_id, failure)
+}
+
+fn error_response_for(version: &str, request_id: &str, failure: &Failure) -> Value {
     json!({
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": version,
         "request_id": request_id,
         "ok": false,
-        "error": {
-            "code": failure.code,
-            "message": failure.message,
-            "retryable": is_retryable(failure.code),
-        },
+        "error": { "code": failure.code, "message": failure.message, "retryable": is_retryable(failure.code) }
     })
 }
 
@@ -272,7 +282,7 @@ fn is_retryable(code: &str) -> bool {
     matches!(code, "ADAPTER_UNAVAILABLE" | "ADAPTER_TIMEOUT")
 }
 
-async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorage>) -> Value {
+async fn handle_v01(request: Value, db_path: &str, storage: &mut Option<SqliteStorage>) -> Value {
     let Some(object) = request.as_object() else {
         return error_response(
             "",
@@ -293,7 +303,7 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     };
-    if version != CONTRACT_VERSION {
+    if version != LEGACY_CONTRACT_VERSION {
         return error_response(
             request_id,
             &Failure::new(
@@ -409,6 +419,186 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
     match result {
         Ok(result) => ok_response(request_id, result),
         Err(failure) => error_response(request_id, &failure),
+    }
+}
+
+async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorage>) -> Value {
+    let incoming_version = request.get("contract_version").and_then(Value::as_str);
+    if incoming_version.is_none() || incoming_version == Some(LEGACY_CONTRACT_VERSION) {
+        return handle_v01(request, db_path, storage).await;
+    }
+    let Some(object) = request.as_object() else {
+        return error_response(
+            "",
+            &Failure::new("INVALID_REQUEST", "request must be a JSON object"),
+        );
+    };
+    let request_id = object
+        .get("request_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(version) = object.get("contract_version").and_then(Value::as_str) else {
+        return error_response(
+            request_id,
+            &Failure::new(
+                "INVALID_REQUEST",
+                "contract_version is required and must be a string",
+            ),
+        );
+    };
+    if version != LEGACY_CONTRACT_VERSION && version != CONTRACT_VERSION {
+        return error_response_for(
+            CONTRACT_VERSION,
+            request_id,
+            &Failure::new(
+                "UNSUPPORTED_VERSION",
+                format!("unsupported contract_version: {version}"),
+            ),
+        );
+    }
+    let Some(versioned_id) = (!request_id.trim().is_empty()
+        && request_id.len() <= MAX_REQUEST_ID_BYTES)
+        .then_some(request_id)
+    else {
+        return error_response_for(
+            version,
+            "",
+            &Failure::new(
+                "INVALID_REQUEST",
+                "request_id must be a non-empty string of at most 128 bytes",
+            ),
+        );
+    };
+    if version == CONTRACT_VERSION && Uuid::parse_str(request_id).is_err() {
+        return error_response_for(
+            version,
+            versioned_id,
+            &Failure::new("INVALID_REQUEST", "v0.2 request_id must be a UUID string"),
+        );
+    }
+    let Some(operation) = object.get("operation").and_then(Value::as_str) else {
+        return error_response_for(
+            version,
+            versioned_id,
+            &Failure::new(
+                "INVALID_REQUEST",
+                "operation is required and must be a string",
+            ),
+        );
+    };
+    let legacy_operation = operation == "store" || operation == "retrieve";
+    let typed_operation =
+        operation == "store_typed" || operation == "retrieve_typed" || operation == "compile_view";
+    if typed_operation && (object.contains_key("role") || object.contains_key("created_by_role")) {
+        return error_response_for(
+            version,
+            versioned_id,
+            &Failure::new(
+                "AUTHORIZATION_DENIED",
+                "role and created_by_role must not be supplied in JSON",
+            ),
+        );
+    }
+    if !legacy_operation && !(version == CONTRACT_VERSION && typed_operation) {
+        return error_response_for(
+            version,
+            versioned_id,
+            &Failure::new(
+                "INVALID_OPERATION",
+                format!("unsupported operation for contract version {version}: {operation}"),
+            ),
+        );
+    }
+    let Some(payload) = object.get("payload").and_then(Value::as_object) else {
+        return error_response_for(
+            version,
+            versioned_id,
+            &Failure::new(
+                "INVALID_REQUEST",
+                "payload is required and must be a JSON object",
+            ),
+        );
+    };
+    if legacy_operation {
+        if payload
+            .get("metadata")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.len() > MAX_METADATA_PROPERTIES)
+        {
+            return error_response_for(
+                version,
+                versioned_id,
+                &Failure::new(
+                    "INVALID_REQUEST",
+                    "metadata exceeds the protocol resource limit",
+                ),
+            );
+        }
+        if operation == "store"
+            && payload
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.len() > MAX_CONTENT_BYTES)
+        {
+            return error_response_for(
+                version,
+                versioned_id,
+                &Failure::new(
+                    "INVALID_CONTENT",
+                    "content exceeds the 8192-byte UTF-8 limit",
+                ),
+            );
+        }
+        if operation == "retrieve"
+            && payload
+                .get("query")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.len() > MAX_QUERY_BYTES)
+        {
+            return error_response_for(
+                version,
+                versioned_id,
+                &Failure::new("INVALID_REQUEST", "query exceeds the 8192-byte UTF-8 limit"),
+            );
+        }
+        if operation == "retrieve"
+            && payload
+                .get("limit")
+                .and_then(Value::as_u64)
+                .is_some_and(|v| v > MAX_RESULTS as u64)
+        {
+            return error_response_for(
+                version,
+                versioned_id,
+                &Failure::new(
+                    "INVALID_REQUEST",
+                    "limit exceeds the 50-result protocol limit",
+                ),
+            );
+        }
+    } else if serde_json::to_vec(payload).map_or(true, |bytes| bytes.len() > MAX_TYPED_RECORD_BYTES)
+    {
+        return error_response_for(
+            version,
+            versioned_id,
+            &Failure::new(
+                "INVALID_TYPED_RECORD",
+                "typed payload exceeds the 60000-byte limit",
+            ),
+        );
+    }
+
+    let result = match operation {
+        "store" => store(payload, db_path, storage).await,
+        "retrieve" => retrieve(payload, db_path, storage).await,
+        "store_typed" => store_typed(payload, db_path, storage).await,
+        "retrieve_typed" => retrieve_typed(payload, db_path, storage).await,
+        "compile_view" => compile_view(payload, db_path, storage).await,
+        _ => Err(Failure::new("INVALID_OPERATION", "unsupported operation")),
+    };
+    match result {
+        Ok(value) => ok_response_for(version, versioned_id, value),
+        Err(failure) => error_response_for(version, versioned_id, &failure),
     }
 }
 
@@ -613,6 +803,297 @@ async fn retrieve(
         "entries_included": entries_included,
         "entries_omitted": entries_omitted,
     }))
+}
+
+fn session_role() -> Result<Role, Failure> {
+    match std::env::var("MA_SESSION_ROLE").as_deref() {
+        Ok("owner") => Ok(Role::Owner),
+        Ok("implementer") => Ok(Role::Implementer),
+        Ok("independent_reviewer") => Ok(Role::IndependentReviewer),
+        _ => Err(Failure::new(
+            "AUTHORIZATION_DENIED",
+            "MA_SESSION_ROLE must be owner, implementer, or independent_reviewer",
+        )),
+    }
+}
+
+fn adapter_failure(error: AdapterError) -> Failure {
+    let message = error.to_string();
+    let code = if message.contains("IDEMPOTENCY_CONFLICT") {
+        "IDEMPOTENCY_CONFLICT"
+    } else if message.contains("BUDGET_INSUFFICIENT") {
+        "BUDGET_INSUFFICIENT"
+    } else if message.contains("FINDING_CLOSE_DENIED") {
+        "FINDING_CLOSE_DENIED"
+    } else if message.contains("FINDING_CLOSE_INVALID") {
+        "FINDING_CLOSE_INVALID"
+    } else if message.contains("AUTHORIZATION_DENIED") {
+        "AUTHORIZATION_DENIED"
+    } else if message.contains("anchor") {
+        "INVALID_ANCHOR"
+    } else if matches!(error, AdapterError::Storage(_)) {
+        "STORAGE_ERROR"
+    } else {
+        "INVALID_TYPED_RECORD"
+    };
+    Failure::new(code, message)
+}
+
+async fn store_typed(
+    payload: &Map<String, Value>,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+) -> Result<Value, Failure> {
+    if payload.contains_key("role") || payload.contains_key("created_by_role") {
+        return Err(Failure::new(
+            "AUTHORIZATION_DENIED",
+            "role and created_by_role are assigned by the trusted process",
+        ));
+    }
+    let role = session_role()?;
+    let work_item_id = required_str(payload, "work_item_id")?;
+    if !is_work_item_id(&work_item_id) {
+        return Err(Failure::new(
+            "INVALID_REQUEST",
+            "work_item_id must match wi_<uuidv4>",
+        ));
+    }
+    let idempotency_key = required_str(payload, "idempotency_key")?;
+    if idempotency_key.len() > 256 {
+        return Err(Failure::new(
+            "INVALID_TYPED_RECORD",
+            "idempotency_key exceeds 256 bytes",
+        ));
+    }
+    let content_value = payload
+        .get("content")
+        .ok_or_else(|| Failure::new("INVALID_TYPED_RECORD", "content is required"))?;
+    if serde_json::to_vec(content_value).map_or(true, |bytes| bytes.len() > MAX_CONTENT_BYTES) {
+        return Err(Failure::new(
+            "INVALID_TYPED_RECORD",
+            "content exceeds 8192 bytes",
+        ));
+    }
+    let content: RecordContent = serde_json::from_value(content_value.clone())
+        .map_err(|e| Failure::new("INVALID_TYPED_RECORD", e.to_string()))?;
+    let created_at_text = required_str(payload, "created_at")?;
+    let created_at = DateTime::parse_from_rfc3339(&created_at_text)
+        .map_err(|e| {
+            Failure::new(
+                "INVALID_TYPED_RECORD",
+                format!("created_at must be RFC3339: {e}"),
+            )
+        })?
+        .with_timezone(&Utc);
+    let visibility: Visibility = serde_json::from_value(
+        payload
+            .get("visibility")
+            .cloned()
+            .ok_or_else(|| Failure::new("INVALID_TYPED_RECORD", "visibility is required"))?,
+    )
+    .map_err(|e| Failure::new("INVALID_TYPED_RECORD", e.to_string()))?;
+    let exact_anchor: ExactAnchor = serde_json::from_value(
+        payload
+            .get("exact_anchor")
+            .cloned()
+            .ok_or_else(|| Failure::new("INVALID_ANCHOR", "exact_anchor is required"))?,
+    )
+    .map_err(|e| Failure::new("INVALID_ANCHOR", e.to_string()))?;
+    exact_anchor
+        .validate()
+        .map_err(|e| Failure::new("INVALID_ANCHOR", e.to_string()))?;
+    let evidence_refs: Vec<String> = serde_json::from_value(
+        payload
+            .get("evidence_refs")
+            .cloned()
+            .ok_or_else(|| Failure::new("INVALID_TYPED_RECORD", "evidence_refs is required"))?,
+    )
+    .map_err(|e| Failure::new("INVALID_TYPED_RECORD", e.to_string()))?;
+    if evidence_refs.len() > MAX_TYPED_EVIDENCE_REFS
+        || evidence_refs
+            .iter()
+            .any(|v| v.trim().is_empty() || v.len() > MAX_TYPED_EVIDENCE_REF_BYTES)
+    {
+        return Err(Failure::new(
+            "INVALID_TYPED_RECORD",
+            "evidence_refs exceeds its count or item-size limit",
+        ));
+    }
+    let record = TypedRecord::new(TypedRecordInput {
+        work_item_id,
+        idempotency_key,
+        content,
+        created_at,
+        created_by_role: role,
+        visibility,
+        exact_anchor,
+        evidence_refs,
+    });
+    record.validate().map_err(adapter_failure)?;
+    let storage = open_storage(db_path, slot).await?;
+    let outcome = storage
+        .engineering()
+        .store_typed(&record)
+        .await
+        .map_err(adapter_failure)?;
+    Ok(json!({"record": outcome.record, "deduplicated": outcome.deduplicated}))
+}
+
+async fn retrieve_typed(
+    payload: &Map<String, Value>,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+) -> Result<Value, Failure> {
+    if payload.contains_key("role") || payload.contains_key("created_by_role") {
+        return Err(Failure::new(
+            "AUTHORIZATION_DENIED",
+            "role and created_by_role must not be supplied in JSON",
+        ));
+    }
+    let role = session_role()?;
+    let work_item_id = required_str(payload, "work_item_id")?;
+    if !is_work_item_id(&work_item_id) {
+        return Err(Failure::new(
+            "INVALID_REQUEST",
+            "work_item_id must match wi_<uuidv4>",
+        ));
+    }
+    let limit = match payload.get("limit") {
+        None | Some(Value::Null) => 50,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| Failure::new("INVALID_REQUEST", "limit must be an integer"))?,
+    };
+    if limit == 0 || limit > 500 {
+        return Err(Failure::new("INVALID_REQUEST", "limit must be in 1..=500"));
+    }
+    let include_superseded = match payload.get("include_superseded") {
+        None => false,
+        Some(Value::Bool(v)) => *v,
+        _ => {
+            return Err(Failure::new(
+                "INVALID_REQUEST",
+                "include_superseded must be boolean",
+            ))
+        }
+    };
+    let record_type = payload
+        .get("record_type")
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            serde_json::from_value::<RecordType>(value.clone())
+                .map_err(|e| Failure::new("UNSUPPORTED_RECORD_TYPE", e.to_string()))
+        })
+        .transpose()?;
+    let record_id = match payload.get("record_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.trim().is_empty() && value.len() <= 128 => {
+            Some(value.as_str())
+        }
+        _ => {
+            return Err(Failure::new(
+                "INVALID_REQUEST",
+                "record_id must be a non-empty string of at most 128 bytes when supplied",
+            ))
+        }
+    };
+    let storage = open_storage(db_path, slot).await?;
+    let store = storage.engineering();
+    let mut records = if let Some(record_id) = record_id {
+        store
+            .get_typed(&work_item_id, record_id, role)
+            .await
+            .map_err(adapter_failure)?
+            .into_iter()
+            .collect()
+    } else {
+        store
+            .list_typed(&work_item_id, role, limit as u32)
+            .await
+            .map_err(adapter_failure)?
+    };
+    records.retain(|record| {
+        (include_superseded || record.state == ai_memory_adapter::adapter::RecordState::Active)
+            && record_type.is_none_or(|kind| record.record_type == kind)
+    });
+    let records_included = records.len();
+    Ok(json!({"records": records, "records_included": records_included}))
+}
+
+async fn compile_view(
+    payload: &Map<String, Value>,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+) -> Result<Value, Failure> {
+    if payload.contains_key("role") || payload.contains_key("created_by_role") {
+        return Err(Failure::new(
+            "AUTHORIZATION_DENIED",
+            "role and created_by_role must not be supplied in JSON",
+        ));
+    }
+    let role = session_role()?;
+    let work_item_id = required_str(payload, "work_item_id")?;
+    if !is_work_item_id(&work_item_id) {
+        return Err(Failure::new(
+            "INVALID_REQUEST",
+            "work_item_id must match wi_<uuidv4>",
+        ));
+    }
+    let limit = match payload.get("limit") {
+        None | Some(Value::Null) => 100,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| Failure::new("INVALID_REQUEST", "limit must be an integer"))?,
+    };
+    let max_chars = match payload.get("max_chars") {
+        None | Some(Value::Null) => 8_000,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| Failure::new("INVALID_REQUEST", "max_chars must be an integer"))?,
+    };
+    if limit == 0 || limit > 500 || max_chars == 0 || max_chars > 100_000 {
+        return Err(Failure::new(
+            "INVALID_REQUEST",
+            "limit or max_chars is outside its resource bounds",
+        ));
+    }
+    let include_superseded = match payload.get("include_superseded") {
+        None => false,
+        Some(Value::Bool(v)) => *v,
+        _ => {
+            return Err(Failure::new(
+                "INVALID_REQUEST",
+                "include_superseded must be boolean",
+            ))
+        }
+    };
+    let current_anchor = payload
+        .get("current_anchor")
+        .cloned()
+        .map(serde_json::from_value::<ExactAnchor>)
+        .transpose()
+        .map_err(|e| Failure::new("INVALID_ANCHOR", e.to_string()))?;
+    if let Some(anchor) = current_anchor.as_ref() {
+        anchor
+            .validate()
+            .map_err(|e| Failure::new("INVALID_ANCHOR", e.to_string()))?;
+    }
+    let storage = open_storage(db_path, slot).await?;
+    let result = RoleCompiler::new(&storage.engineering())
+        .compile_view(
+            &work_item_id,
+            role,
+            current_anchor.as_ref(),
+            limit as u32,
+            max_chars as usize,
+            include_superseded,
+        )
+        .await
+        .map_err(adapter_failure)?;
+    Ok(
+        json!({"role_view": role, "text": result.text, "records_included": result.records_included,
+        "entries_omitted": result.entries_omitted, "chars_used": result.chars_used}),
+    )
 }
 
 fn work_item_scope(payload: &Map<String, Value>) -> Result<String, Failure> {

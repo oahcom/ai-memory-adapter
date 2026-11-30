@@ -1453,3 +1453,82 @@ fn retrieve_query_exact_utf8_byte_limit_is_accepted() {
     let response = response(&invoke(&db, &request.to_string()));
     assert_eq!(response["ok"], Value::Bool(true));
 }
+
+#[test]
+fn v01_store_semantics_unchanged_on_v02_binary() {
+    let db = database_path("v01-store-v02-binary");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let result = response(&invoke(
+        &db,
+        &store_request("v01_store", &item, "session-v01", "migration completed"),
+    ));
+    assert_eq!(result["contract_version"], "0.1");
+    assert_eq!(result["ok"], true);
+    assert!(Uuid::parse_str(result["result"]["memory_id"].as_str().unwrap()).is_ok());
+}
+
+#[test]
+fn v01_retrieve_semantics_unchanged_on_v02_binary() {
+    let db = database_path("v01-retrieve-v02-binary");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let stored = response(&invoke(
+        &db,
+        &store_request(
+            "v01_store",
+            &item,
+            "session-v01",
+            "The migration was completed.",
+        ),
+    ));
+    assert_eq!(stored["contract_version"], "0.1");
+    let result = response(&invoke(&db, &retrieve_request("v01_retrieve", &item, None)));
+    assert_eq!(result["contract_version"], "0.1");
+    assert_eq!(result["result"]["entries_included"], 1);
+    assert_eq!(
+        result["result"]["entries"][0]["content"],
+        "The migration was completed."
+    );
+}
+
+#[test]
+fn v02_operation_rejected_under_v01_version() {
+    let db = database_path("v02-op-under-v01");
+    let _cleanup = Removal(db.clone());
+    let request = serde_json::json!({"contract_version":"0.1", "request_id":"v01-typed", "operation":"store_typed", "payload":{}});
+    let result = response(&invoke(&db, &request.to_string()));
+    assert_eq!(result["contract_version"], "0.1");
+    assert_eq!(error_code(&result), "INVALID_OPERATION");
+}
+
+#[test]
+fn version_03_is_rejected() {
+    let db = database_path("version-03");
+    let _cleanup = Removal(db.clone());
+    let request = serde_json::json!({"contract_version":"0.3", "request_id":"version-03", "operation":"store", "payload":{}});
+    let result = response(&invoke(&db, &request.to_string()));
+    assert_eq!(result["contract_version"], "0.2");
+    assert_eq!(error_code(&result), "UNSUPPORTED_VERSION");
+}
+
+#[test]
+fn version_10_is_rejected() {
+    let db = database_path("version-10");
+    let _cleanup = Removal(db.clone());
+    let request = serde_json::json!({"contract_version":"1.0", "request_id":"version-10", "operation":"store", "payload":{}});
+    let result = response(&invoke(&db, &request.to_string()));
+    assert_eq!(result["contract_version"], "0.2");
+    assert_eq!(error_code(&result), "UNSUPPORTED_VERSION");
+}
+
+#[test]
+fn v02_response_echoes_contract_version() {
+    let db = database_path("v02-response-version");
+    let _cleanup = Removal(db.clone());
+    let request = serde_json::json!({"contract_version":"0.2", "request_id":"00000000-0000-4000-8000-000000000001", "operation":"not_registered", "payload":{}});
+    let result = response(&invoke(&db, &request.to_string()));
+    assert_eq!(result["contract_version"], "0.2");
+    assert_eq!(result["request_id"], "00000000-0000-4000-8000-000000000001");
+    assert_eq!(error_code(&result), "INVALID_OPERATION");
+}
