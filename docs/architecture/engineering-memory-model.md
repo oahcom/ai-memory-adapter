@@ -1976,7 +1976,7 @@ SO 不得因为 MA 返回了一条记录，就跳过 WorkItem 作用域二次验
 
 1. OPEN: `engineering_memories` 是本文档描述的结构化记忆表；`store_receipts` 是 v0.2.1 typed Store 回执表。§5.4 定义了 `store_receipts` 的目标字段和约束，但当前 `origin/main` 尚未证明该回执 Schema 已完成持久化实现。结构化记忆表与契约中 `typed_memories` 的表名映射仍须在实现迁移中统一。
 2. OPEN: 最终 SQLite DDL 和迁移编号需要检查 B2 本地提交是否已经合并，避免重复迁移。
-3. OPEN: #46 持久幂等回执仍为开放 Issue，不能作为已经交付的能力。
+3. CLOSED UNMERGED: MA PR #46 was closed without merge and is not evidence that durable v0.2.1 typed Store receipt persistence has been delivered.
 4. OPEN: SHA-256 和规范化 JSON 的具体 Rust 实现方式需要基于现有依赖评估。
 5. OPEN: Reviewer 身份认证及独立账号绑定必须由 SO/MA 双方确定。
 6. OPEN: Coordinator、Implementer、Reviewer、MergeGate 的 capability 实际签发机制尚未在本期事实中得到证明。
