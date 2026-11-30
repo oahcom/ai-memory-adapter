@@ -19,6 +19,7 @@ dependencies = [
  "qdrant-client",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "thiserror",
  "tokio",

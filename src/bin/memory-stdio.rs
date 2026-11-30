@@ -22,7 +22,7 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-const CONTRACT_VERSION: &str = "0.1";
+const CONTRACT_VERSION: &str = "0.2";
 /// Reserved metadata key that carries SO provenance (contract §7).
 const PROVENANCE_KEY: &str = "_so_contract";
 const SOURCE_TYPES: [&str; 4] = [
@@ -243,9 +243,9 @@ fn database_path() -> Result<String, String> {
     Ok(path)
 }
 
-fn ok_response(request_id: &str, result: Value) -> Value {
+fn ok_response_with_version(contract_version: &str, request_id: &str, result: Value) -> Value {
     json!({
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": contract_version,
         "request_id": request_id,
         "ok": true,
         "result": result,
@@ -253,8 +253,16 @@ fn ok_response(request_id: &str, result: Value) -> Value {
 }
 
 fn error_response(request_id: &str, failure: &Failure) -> Value {
+    error_response_with_version(CONTRACT_VERSION, request_id, failure)
+}
+
+fn error_response_with_version(
+    contract_version: &str,
+    request_id: &str,
+    failure: &Failure,
+) -> Value {
     json!({
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": contract_version,
         "request_id": request_id,
         "ok": false,
         "error": {
@@ -274,18 +282,21 @@ fn is_retryable(code: &str) -> bool {
 
 async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorage>) -> Value {
     let Some(object) = request.as_object() else {
-        return error_response(
+        return error_response_with_version(
+            CONTRACT_VERSION,
             "",
             &Failure::new("INVALID_REQUEST", "request must be a JSON object"),
         );
     };
+
     let request_id = object
         .get("request_id")
         .and_then(Value::as_str)
         .unwrap_or_default();
 
     let Some(version) = object.get("contract_version").and_then(Value::as_str) else {
-        return error_response(
+        return error_response_with_version(
+            CONTRACT_VERSION,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -293,8 +304,12 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     };
-    if version != CONTRACT_VERSION {
-        return error_response(
+
+    let response_version = version;
+
+    if version != "0.1" && version != "0.2" {
+        return error_response_with_version(
+            response_version,
             request_id,
             &Failure::new(
                 "UNSUPPORTED_VERSION",
@@ -302,8 +317,10 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     }
+
     if request_id.trim().is_empty() {
-        return error_response(
+        return error_response_with_version(
+            response_version,
             "",
             &Failure::new(
                 "INVALID_REQUEST",
@@ -311,15 +328,18 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     }
+
     if request_id.len() > MAX_REQUEST_ID_BYTES {
-        return error_response(
+        return error_response_with_version(
+            response_version,
             "",
             &Failure::new("INVALID_REQUEST", "request_id exceeds the 128-byte limit"),
         );
     }
 
     let Some(operation) = object.get("operation").and_then(Value::as_str) else {
-        return error_response(
+        return error_response_with_version(
+            response_version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -327,8 +347,16 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     };
-    if operation != "store" && operation != "retrieve" && operation != "get_store_status" {
-        return error_response(
+
+    let operation_supported = match version {
+        "0.1" => operation == "store" || operation == "retrieve",
+        "0.2" => operation == "store" || operation == "retrieve" || operation == "get_store_status",
+        _ => false,
+    };
+
+    if !operation_supported {
+        return error_response_with_version(
+            response_version,
             request_id,
             &Failure::new(
                 "INVALID_OPERATION",
@@ -338,7 +366,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
     }
 
     let Some(payload) = object.get("payload").and_then(Value::as_object) else {
-        return error_response(
+        return error_response_with_version(
+            response_version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -352,7 +381,8 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
         .and_then(Value::as_object)
         .is_some_and(|m| m.len() > MAX_METADATA_PROPERTIES)
     {
-        return error_response(
+        return error_response_with_version(
+            response_version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -360,13 +390,15 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     }
+
     if operation == "store"
         && payload
             .get("content")
             .and_then(Value::as_str)
             .is_some_and(|v| v.len() > MAX_CONTENT_BYTES)
     {
-        return error_response(
+        return error_response_with_version(
+            response_version,
             request_id,
             &Failure::new(
                 "INVALID_CONTENT",
@@ -374,24 +406,28 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     }
+
     if operation == "retrieve"
         && payload
             .get("query")
             .and_then(Value::as_str)
             .is_some_and(|v| v.len() > MAX_QUERY_BYTES)
     {
-        return error_response(
+        return error_response_with_version(
+            response_version,
             request_id,
             &Failure::new("INVALID_REQUEST", "query exceeds the 8192-byte UTF-8 limit"),
         );
     }
+
     if operation == "retrieve"
         && payload
             .get("limit")
             .and_then(Value::as_u64)
             .is_some_and(|v| v > MAX_RESULTS as u64)
     {
-        return error_response(
+        return error_response_with_version(
+            response_version,
             request_id,
             &Failure::new(
                 "INVALID_REQUEST",
@@ -401,15 +437,15 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
     }
 
     let result = match operation {
-        "store" => store(payload, db_path, storage).await,
+        "store" => store(payload, db_path, storage, version).await,
         "retrieve" => retrieve(payload, db_path, storage).await,
         "get_store_status" => get_store_status(payload, db_path, storage).await,
         _ => unreachable!(),
     };
 
     match result {
-        Ok(result) => ok_response(request_id, result),
-        Err(failure) => error_response(request_id, &failure),
+        Ok(result) => ok_response_with_version(response_version, request_id, result),
+        Err(failure) => error_response_with_version(response_version, request_id, &failure),
     }
 }
 
@@ -417,9 +453,11 @@ async fn store(
     payload: &Map<String, Value>,
     db_path: &str,
     slot: &mut Option<SqliteStorage>,
+    contract_version: &str,
 ) -> Result<Value, Failure> {
     let work_item_id = work_item_scope(payload)?;
     let session_id = required_str(payload, "session_id")?;
+
     let content = match payload.get("content") {
         Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
         Some(Value::String(_)) => {
@@ -428,6 +466,7 @@ async fn store(
         None => return Err(Failure::new("INVALID_CONTENT", "content is required")),
         Some(_) => return Err(Failure::new("INVALID_CONTENT", "content must be a string")),
     };
+
     let provenance = provenance(payload)?;
 
     let mut metadata = match payload.get("metadata") {
@@ -440,18 +479,21 @@ async fn store(
             ))
         }
     };
+
     if metadata.contains_key(PROVENANCE_KEY) {
         return Err(Failure::new(
             "INVALID_PROVENANCE",
             format!("metadata key {PROVENANCE_KEY} is reserved by the contract"),
         ));
     }
+
     metadata.insert(
         PROVENANCE_KEY.to_owned(),
         json!({ "provenance": provenance }),
     );
 
     let now = Utc::now();
+
     let entry = MemoryEntry {
         id: Uuid::new_v4(),
         session_id,
@@ -465,29 +507,78 @@ async fn store(
     };
 
     let storage = open_storage(db_path, slot).await?;
-    let memory_id = match (
-        payload.get("idempotency_key"),
-        payload.get("payload_digest"),
-    ) {
-        (None, None) => storage.store(entry).await.map_err(storage_failure)?,
-        (Some(Value::String(key)), Some(Value::String(digest))) => storage
-            .store_idempotent(entry, key, digest)
-            .await
-            .map_err(|error| match error {
-                AdapterError::Validation(message) if message == "IDEMPOTENCY_CONFLICT" => {
-                    Failure::new("IDEMPOTENCY_CONFLICT", "idempotency key binding conflict")
+
+    let memory_id = match contract_version {
+        "0.1" => {
+            match (
+                payload.get("idempotency_key"),
+                payload.get("payload_digest"),
+            ) {
+                (None, None) => storage.store(entry).await.map_err(storage_failure)?,
+                (Some(Value::String(key)), Some(Value::String(digest))) => storage
+                    .store_idempotent(entry, key, digest)
+                    .await
+                    .map_err(|error| match error {
+                        AdapterError::Validation(message) if message == "IDEMPOTENCY_CONFLICT" => {
+                            Failure::new("IDEMPOTENCY_CONFLICT", "idempotency key binding conflict")
+                        }
+                        other => storage_failure(other),
+                    })?,
+                _ => {
+                    return Err(Failure::new(
+                        "INVALID_REQUEST",
+                        "idempotency_key and payload_digest must be supplied together as strings",
+                    ));
                 }
-                other => storage_failure(other),
-            })?,
+            }
+        }
+
+        "0.2" => {
+            let key = required_str(payload, "idempotency_key")?;
+
+            if payload.contains_key("payload_digest") {
+                return Err(Failure::new(
+                    "INVALID_REQUEST",
+                    "payload_digest is server-generated in contract_version 0.2",
+                ));
+            }
+
+            // serde_json::Map uses deterministic key ordering under the
+            // default serde_json configuration. Exclude the transport-level
+            // idempotency key so that the canonical bytes represent the
+            // operation payload rather than its delivery identifier.
+            let mut canonical_payload = payload.clone();
+            canonical_payload.remove("idempotency_key");
+
+            let canonical_bytes = serde_json::to_vec(&canonical_payload).map_err(|error| {
+                Failure::new(
+                    "INVALID_REQUEST",
+                    format!("failed to canonicalize store payload: {error}"),
+                )
+            })?;
+
+            storage
+                .store_idempotent_canonical(entry, &key, "store", &canonical_bytes)
+                .await
+                .map_err(|error| match error {
+                    AdapterError::Validation(message) if message == "IDEMPOTENCY_CONFLICT" => {
+                        Failure::new("IDEMPOTENCY_CONFLICT", "idempotency key binding conflict")
+                    }
+                    other => storage_failure(other),
+                })?
+        }
+
         _ => {
             return Err(Failure::new(
-                "INVALID_REQUEST",
-                "idempotency_key and payload_digest must be supplied together as strings",
-            ))
+                "UNSUPPORTED_VERSION",
+                format!("unsupported contract_version: {contract_version}"),
+            ));
         }
     };
 
-    Ok(json!({ "memory_id": memory_id.to_string() }))
+    Ok(json!({
+        "memory_id": memory_id.to_string()
+    }))
 }
 
 async fn get_store_status(
@@ -498,15 +589,28 @@ async fn get_store_status(
     let work_item_id = work_item_scope(payload)?;
     let session_id = required_str(payload, "session_id")?;
     let key = required_str(payload, "idempotency_key")?;
-    let digest = required_str(payload, "payload_digest")?;
+
     let storage = open_storage(db_path, slot).await?;
+
     let receipt = storage
-        .get_store_status(&work_item_id, &session_id, &key, &digest)
+        .get_store_status_receipt(&work_item_id, &session_id, &key)
         .await
         .map_err(storage_failure)?;
+
     Ok(match receipt {
-        Some(id) => json!({ "status": "PERSISTED", "memory_id": id.to_string() }),
-        None => json!({ "status": "NOT_FOUND" }),
+        Some(receipt) => {
+            json!({
+                "status": "PERSISTED",
+                "memory_id": receipt.memory_id.to_string(),
+                "operation_type": receipt.operation_type,
+                "payload_digest": receipt.payload_digest,
+            })
+        }
+        None => {
+            json!({
+                "status": "NOT_FOUND"
+            })
+        }
     })
 }
 

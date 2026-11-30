@@ -3,6 +3,7 @@
 use std::{collections::HashSet, path::Path, time::Duration};
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use sha2::{Digest, Sha256};
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
     Row, SqlitePool,
@@ -23,6 +24,15 @@ pub const MAX_QUERY_CANDIDATES: usize = 1000;
 
 pub struct SqliteStorage {
     pool: SqlitePool,
+}
+
+// BLOCKER B-03: expose the operation type and server-computed digest
+// associated with a durable receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreReceipt {
+    pub memory_id: Uuid,
+    pub operation_type: String,
+    pub payload_digest: String,
 }
 
 // Serialize schema creation and migration across independent processes. BEGIN IMMEDIATE
@@ -59,6 +69,8 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
                 work_item_id TEXT NOT NULL,
                 session_id TEXT NOT NULL,
                 payload_digest TEXT NOT NULL,
+                operation_type TEXT NOT NULL DEFAULT 'store',
+                canonical_payload BLOB,
                 memory_id TEXT NOT NULL UNIQUE,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY(memory_id) REFERENCES memories(id) ON DELETE CASCADE
@@ -67,6 +79,36 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+
+        // BLOCKER B-03: migrate receipts created by the pre-operation-type schema.
+        // Existing receipts are retained and classified as legacy "store" receipts.
+        let receipt_columns = sqlx::query("PRAGMA table_info(memory_idempotency)")
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+        let has_operation_type = receipt_columns
+            .iter()
+            .any(|row| row.get::<String, _>("name") == "operation_type");
+        if !has_operation_type {
+            sqlx::query(
+                "ALTER TABLE memory_idempotency
+                 ADD COLUMN operation_type TEXT NOT NULL DEFAULT 'store'",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+        }
+        let has_canonical_payload = receipt_columns
+            .iter()
+            .any(|row| row.get::<String, _>("name") == "canonical_payload");
+        if !has_canonical_payload {
+            sqlx::query(
+                "ALTER TABLE memory_idempotency ADD COLUMN canonical_payload BLOB",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+        }
 
         // This check intentionally happens after BEGIN IMMEDIATE. Another process
         // may have migrated while this connection was waiting for the write lock.
@@ -243,72 +285,178 @@ impl SqliteStorage {
     }
 
     /// Persist a memory and its idempotency receipt in one SQLite transaction.
-    /// A replay returns the original UUID only when key, work item, session and
-    /// digest all match; a mismatched binding never reveals the prior receipt.
+    /// Legacy v0.1 path: the caller-provided digest remains accepted for
+    /// compatibility. New v0.2 callers must use store_idempotent_canonical().
     pub async fn store_idempotent(
         &self,
         entry: MemoryEntry,
         idempotency_key: &str,
         payload_digest: &str,
     ) -> AdapterResult<Uuid> {
+        self.store_idempotent_with_digest(entry, idempotency_key, "store", payload_digest, None)
+            .await
+    }
+
+    // BLOCKER B-02: canonical bytes are supplied by the protocol layer after
+    // normalization; the digest is always computed here, never trusted from
+    // the caller.
+    pub async fn store_idempotent_canonical(
+        &self,
+        entry: MemoryEntry,
+        idempotency_key: &str,
+        operation_type: &str,
+        canonical_payload: &[u8],
+    ) -> AdapterResult<Uuid> {
+        let digest = sha256_payload_digest(canonical_payload);
+        self.store_idempotent_with_digest(
+            entry,
+            idempotency_key,
+            operation_type,
+            &digest,
+            Some(canonical_payload),
+        )
+        .await
+    }
+
+    // This internal seam also permits C-10 to inject an identical digest with
+    // different canonical bytes, without relying on a real SHA-256 collision.
+    async fn store_idempotent_with_digest(
+        &self,
+        entry: MemoryEntry,
+        idempotency_key: &str,
+        operation_type: &str,
+        payload_digest: &str,
+        canonical_payload: Option<&[u8]>,
+    ) -> AdapterResult<Uuid> {
         entry.validate()?;
         let work_item_id = entry.work_item_id.as_deref().ok_or_else(|| {
             AdapterError::Validation("idempotent store requires work_item_id".into())
         })?;
-        if idempotency_key.trim().is_empty() || payload_digest.trim().is_empty() {
+        if idempotency_key.trim().is_empty()
+            || payload_digest.trim().is_empty()
+            || operation_type.trim().is_empty()
+        {
             return Err(AdapterError::Validation(
-                "idempotency_key and payload_digest are required".into(),
+                "idempotency_key, operation_type and payload_digest are required".into(),
             ));
         }
-        let mut tx = self.pool.begin().await.map_err(storage_error)?;
-        let prior = sqlx::query(
-            "SELECT work_item_id, session_id, payload_digest, memory_id FROM memory_idempotency WHERE idempotency_key = ?",
-        )
-        .bind(idempotency_key)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage_error)?;
-        if let Some(row) = prior {
-            let matches = row
-                .try_get::<String, _>("work_item_id")
-                .map_err(storage_error)?
-                == work_item_id
-                && row
-                    .try_get::<String, _>("session_id")
-                    .map_err(storage_error)?
-                    == entry.session_id
-                && row
-                    .try_get::<String, _>("payload_digest")
-                    .map_err(storage_error)?
-                    == payload_digest;
-            if !matches {
-                return Err(AdapterError::Validation("IDEMPOTENCY_CONFLICT".into()));
+
+        // BLOCKER B-01: take SQLite's write reservation before reading the
+        // receipt. A competing process waits here, then observes the committed
+        // receipt instead of attempting a stale deferred-transaction upgrade.
+        let mut connection = self.pool.acquire().await.map_err(storage_error)?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+        let result: AdapterResult<Uuid> = async {
+            let prior = sqlx::query(
+                "SELECT work_item_id, session_id, payload_digest, operation_type,
+                        canonical_payload, memory_id
+                 FROM memory_idempotency
+                 WHERE idempotency_key = ?",
+            )
+            .bind(idempotency_key)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            if let Some(row) = prior {
+                let prior_work_item: String = row.try_get("work_item_id").map_err(storage_error)?;
+                let prior_session: String = row.try_get("session_id").map_err(storage_error)?;
+                let prior_digest: String = row.try_get("payload_digest").map_err(storage_error)?;
+                let prior_operation: String =
+                    row.try_get("operation_type").map_err(storage_error)?;
+                let prior_canonical: Option<Vec<u8>> =
+                    row.try_get("canonical_payload").map_err(storage_error)?;
+
+                let canonical_matches = match (canonical_payload, prior_canonical.as_deref()) {
+                    (None, None) => true,
+                    (Some(expected), Some(actual)) => expected == actual,
+                    _ => false,
+                };
+
+                let matches = prior_work_item == work_item_id
+                    && prior_session == entry.session_id
+                    && prior_digest == payload_digest
+                    && prior_operation == operation_type
+                    && canonical_matches;
+
+                if !matches {
+                    return Err(AdapterError::Validation("IDEMPOTENCY_CONFLICT".into()));
+                }
+
+                let id: String = row.try_get("memory_id").map_err(storage_error)?;
+                return Uuid::parse_str(&id)
+                    .map_err(|e| AdapterError::Storage(format!("invalid receipt UUID: {e}")));
             }
-            let id: String = row.try_get("memory_id").map_err(storage_error)?;
-            tx.commit().await.map_err(storage_error)?;
-            return Uuid::parse_str(&id)
-                .map_err(|e| AdapterError::Storage(format!("invalid receipt UUID: {e}")));
-        }
-        let embedding_json = entry
-            .embedding
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
-        let metadata_json = serde_json::to_string(&entry.metadata)?;
-        sqlx::query("INSERT INTO memories (id, session_id, work_item_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-            .bind(entry.id.to_string()).bind(&entry.session_id).bind(&entry.work_item_id)
-            .bind(&entry.content).bind(embedding_json).bind(metadata_json)
+
+            let embedding_json = entry
+                .embedding
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let metadata_json = serde_json::to_string(&entry.metadata)?;
+
+            sqlx::query(
+                "INSERT INTO memories
+                 (id, session_id, work_item_id, content, embedding_json, metadata_json,
+                  created_at, access_count, last_accessed)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(entry.id.to_string())
+            .bind(&entry.session_id)
+            .bind(&entry.work_item_id)
+            .bind(&entry.content)
+            .bind(embedding_json)
+            .bind(metadata_json)
             .bind(entry.created_at.to_rfc3339_opts(SecondsFormat::Nanos, true))
             .bind(entry.access_count)
-            .bind(entry.last_accessed.to_rfc3339_opts(SecondsFormat::Nanos, true))
-            .execute(&mut *tx).await.map_err(storage_error)?;
-        sqlx::query("INSERT INTO memory_idempotency (idempotency_key, work_item_id, session_id, payload_digest, memory_id, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-            .bind(idempotency_key).bind(work_item_id).bind(&entry.session_id)
-            .bind(payload_digest).bind(entry.id.to_string())
+            .bind(
+                entry
+                    .last_accessed
+                    .to_rfc3339_opts(SecondsFormat::Nanos, true),
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            sqlx::query(
+                "INSERT INTO memory_idempotency
+                 (idempotency_key, work_item_id, session_id, payload_digest,
+                  operation_type, canonical_payload, memory_id, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(idempotency_key)
+            .bind(work_item_id)
+            .bind(&entry.session_id)
+            .bind(payload_digest)
+            .bind(operation_type)
+            .bind(canonical_payload.map(|bytes| bytes.to_vec()))
+            .bind(entry.id.to_string())
             .bind(Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true))
-            .execute(&mut *tx).await.map_err(storage_error)?;
-        tx.commit().await.map_err(storage_error)?;
-        Ok(entry.id)
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            Ok(entry.id)
+        }
+        .await;
+
+        match result {
+            Ok(id) => {
+                sqlx::query("COMMIT")
+                    .execute(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+                Ok(id)
+            }
+            Err(error) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+                Err(error)
+            }
+        }
     }
 
     /// Scope-bound, read-only reconciliation of a durable store receipt.
@@ -329,6 +477,44 @@ impl SqliteStorage {
         })
         .transpose()
     }
+
+    // BLOCKER B-03: v0.2 status lookup does not require the caller to know or
+    // supply the digest. Scope and globally unique key prevent cross-scope
+    // receipt disclosure.
+    pub async fn get_store_status_receipt(
+        &self,
+        work_item_id: &str,
+        session_id: &str,
+        idempotency_key: &str,
+    ) -> AdapterResult<Option<StoreReceipt>> {
+        let row = sqlx::query(
+            "SELECT memory_id, operation_type, payload_digest
+             FROM memory_idempotency
+             WHERE work_item_id = ? AND session_id = ? AND idempotency_key = ?",
+        )
+        .bind(work_item_id)
+        .bind(session_id)
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_error)?;
+
+        row.map(|row| {
+            let id: String = row.try_get("memory_id").map_err(storage_error)?;
+            Ok(StoreReceipt {
+                memory_id: Uuid::parse_str(&id)
+                    .map_err(|e| AdapterError::Storage(format!("invalid receipt UUID: {e}")))?,
+                operation_type: row.try_get("operation_type").map_err(storage_error)?,
+                payload_digest: row.try_get("payload_digest").map_err(storage_error)?,
+            })
+        })
+        .transpose()
+    }
+}
+
+// BLOCKER B-02: fixed digest representation used by the v0.2 receipt contract.
+fn sha256_payload_digest(canonical_payload: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(canonical_payload))
 }
 
 #[async_trait::async_trait]
@@ -841,6 +1027,90 @@ mod tests {
             Some(id)
         );
         drop(reopened);
+        remove_db_files(&path);
+    }
+
+    // BLOCKER B-01: concurrent callers on separate pooled connections must
+    // converge on one receipt and one persisted memory row.
+    #[tokio::test]
+    async fn concurrent_idempotent_stores_converge_on_one_receipt() {
+        let (storage, path) = open_test_db("idempotency_concurrent").await;
+        let storage = Arc::new(storage);
+        let mut entry = test_entry("session-concurrent", "one durable memory");
+        entry.work_item_id = Some("work-concurrent".into());
+        let canonical = br#"{"content":"one durable memory","operation_type":"store"}"#;
+
+        let (left, right) = tokio::join!(
+            storage.store_idempotent_canonical(entry.clone(), "concurrent-key", "store", canonical),
+            storage.store_idempotent_canonical(entry, "concurrent-key", "store", canonical)
+        );
+
+        let left = left.unwrap();
+        let right = right.unwrap();
+        assert_eq!(left, right);
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memories WHERE work_item_id = ? AND session_id = ?",
+        )
+        .bind("work-concurrent")
+        .bind("session-concurrent")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+
+        drop(storage);
+        remove_db_files(&path);
+    }
+
+    // BLOCKER B-02 / C-10: deliberately force equal digests for different
+    // canonical byte strings. Digest equality alone must never authorize replay.
+    #[tokio::test]
+    async fn equal_digest_with_different_canonical_bytes_conflicts() {
+        let (storage, path) = open_test_db("idempotency_canonical_bytes").await;
+        let mut entry = test_entry("session-canonical", "canonical memory");
+        entry.work_item_id = Some("work-canonical".into());
+
+        let id = storage
+            .store_idempotent_with_digest(
+                entry.clone(),
+                "canonical-key",
+                "store",
+                "sha256:forced-test-digest",
+                Some(b"{\"content\":\"first\"}"),
+            )
+            .await
+            .unwrap();
+
+        let conflict = storage
+            .store_idempotent_with_digest(
+                entry,
+                "canonical-key",
+                "store",
+                "sha256:forced-test-digest",
+                Some(b"{\"content\":\"second\"}"),
+            )
+            .await;
+
+        assert!(
+            matches!(
+                conflict,
+                Err(AdapterError::Validation(message))
+                    if message == "IDEMPOTENCY_CONFLICT"
+            ),
+            "same digest with different canonical bytes must conflict"
+        );
+
+        let receipt = storage
+            .get_store_status_receipt("work-canonical", "session-canonical", "canonical-key")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.memory_id, id);
+        assert_eq!(receipt.operation_type, "store");
+        assert_eq!(receipt.payload_digest, "sha256:forced-test-digest");
+
+        drop(storage);
         remove_db_files(&path);
     }
 

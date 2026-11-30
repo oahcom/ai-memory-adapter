@@ -7,6 +7,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, Barrier},
 };
 
 use serde_json::Value;
@@ -142,6 +143,128 @@ fn retrieve_request(request_id: &str, work_item: &str, session: Option<&str>) ->
 fn error_code(response: &Value) -> &str {
     assert_eq!(response["ok"], Value::Bool(false), "{response}");
     response["error"]["code"].as_str().expect("error code")
+}
+
+// BLOCKER B-02 / B-03 / B-04: exercise the provisional v0.2 contract through
+// the real process boundary. NEEDS_CONFIRMATION: exact v0.2 field names and
+// response shape must be ratified by the SO/MA contract owner.
+#[test]
+fn v02_store_computes_digest_and_exposes_receipt_operation_type() {
+    let db = database_path("v02-idempotency");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    let request = serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": "req_v02_store",
+        "operation": "store",
+        "payload": {
+            "work_item_id": item,
+            "session_id": "session-v02",
+            "idempotency_key": "v02-stable-key",
+            "content": "v02 canonical durable memory",
+            "provenance": {
+                "source_type": "execution_result",
+                "source_id": "session-v02",
+                "captured_at": "2026-11-21T10:00:00Z"
+            },
+            "metadata": {"owner": "so"}
+        }
+    });
+    let first = response(&invoke(&db, &request.to_string()));
+    assert_eq!(first["contract_version"], "0.2");
+    assert_eq!(first["ok"], Value::Bool(true));
+    let first_id = first["result"]["memory_id"].as_str().unwrap().to_owned();
+
+    let mut replay_request = request.clone();
+    replay_request["request_id"] = Value::String("req_v02_replay".into());
+    let replay = response(&invoke(&db, &replay_request.to_string()));
+    assert_eq!(replay["ok"], Value::Bool(true));
+    assert_eq!(replay["result"]["memory_id"], first_id);
+
+    let status_request = serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": "req_v02_status",
+        "operation": "get_store_status",
+        "payload": {
+            "work_item_id": item,
+            "session_id": "session-v02",
+            "idempotency_key": "v02-stable-key"
+        }
+    });
+    let status = response(&invoke(&db, &status_request.to_string()));
+    assert_eq!(status["contract_version"], "0.2");
+    assert_eq!(status["result"]["status"], "PERSISTED");
+    assert_eq!(status["result"]["memory_id"], first_id);
+    assert_eq!(status["result"]["operation_type"], "store");
+    let digest = status["result"]["payload_digest"].as_str().unwrap();
+    assert!(digest.starts_with("sha256:"));
+    assert_eq!(digest.len(), 71);
+
+    let mut changed = request;
+    changed["request_id"] = Value::String("req_v02_changed".into());
+    changed["payload"]["content"] = Value::String("different canonical payload".into());
+    let conflict = response(&invoke(&db, &changed.to_string()));
+    assert_eq!(error_code(&conflict), "IDEMPOTENCY_CONFLICT");
+    assert_eq!(conflict["error"]["retryable"], Value::Bool(false));
+}
+
+// BLOCKER B-01: two independent processes racing on the same key and payload
+// must both receive the same durable memory ID, not SQLITE_BUSY_SNAPSHOT.
+#[test]
+fn v02_concurrent_process_stores_converge_on_one_receipt() {
+    let db = database_path("v02-concurrent");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let request = serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": "req_v02_concurrent",
+        "operation": "store",
+        "payload": {
+            "work_item_id": item,
+            "session_id": "session-concurrent",
+            "idempotency_key": "v02-concurrent-key",
+            "content": "one concurrent payload",
+            "provenance": {
+                "source_type": "execution_result",
+                "source_id": "session-concurrent",
+                "captured_at": "2026-11-21T10:00:00Z"
+            },
+            "metadata": {"owner": "so"}
+        }
+    })
+    .to_string();
+
+    let barrier = Arc::new(Barrier::new(3));
+    let (left, right) = std::thread::scope(|scope| {
+        let left_barrier = barrier.clone();
+        let left_db = db.clone();
+        let left_request = request.clone();
+        let left = scope.spawn(move || {
+            left_barrier.wait();
+            invoke(&left_db, &left_request)
+        });
+
+        let right_barrier = barrier.clone();
+        let right_db = db.clone();
+        let right_request = request.clone();
+        let right = scope.spawn(move || {
+            right_barrier.wait();
+            invoke(&right_db, &right_request)
+        });
+
+        barrier.wait();
+        (left.join().unwrap(), right.join().unwrap())
+    });
+
+    let left = response(&left);
+    let right = response(&right);
+    assert_eq!(left["ok"], Value::Bool(true), "{left}");
+    assert_eq!(right["ok"], Value::Bool(true), "{right}");
+    assert_eq!(
+        left["result"]["memory_id"], right["result"]["memory_id"],
+        "both processes must converge on the same receipt"
+    );
 }
 
 #[test]
