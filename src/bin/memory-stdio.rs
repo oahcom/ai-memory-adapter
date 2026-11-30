@@ -11,10 +11,16 @@
 use std::io::{BufRead, Cursor, Read, Write};
 
 use ai_memory_adapter::{
-    adapter::{AdapterError, MemoryAdapter, MemoryEntry, Query},
-    context::CharBudget,
+    adapter::{
+        typed::{
+            CompileContextRequest, ExactAnchor, Finding, FindingCloseAction, TypedMemoryRecord,
+        },
+        AdapterError, MemoryAdapter, MemoryEntry, Query,
+    },
+    context::{compiler::compile_context, CharBudget},
     storage::{
         sqlite::{lexical_score, tokenize},
+        typed_sqlite::TypedSqliteStorage,
         SqliteStorage,
     },
 };
@@ -69,6 +75,7 @@ async fn main() {
 
     let mut stdout = std::io::stdout().lock();
     let mut storage = None;
+    let mut typed_storage = None;
 
     // Contract v0.1 is deliberately one request per process invocation: only the
     // first request frame is read, and a second request is never executed.
@@ -107,7 +114,9 @@ async fn main() {
                     format!("JSON nesting exceeds {MAX_JSON_DEPTH} levels"),
                 ),
             ),
-            Ok(request) => handle(request, &db_path, &mut storage).await,
+            Ok(request) => {
+                handle(request, &db_path, &mut storage, &mut typed_storage).await
+            }
             Err(error) => error_response(
                 "",
                 &Failure::new(
@@ -272,7 +281,12 @@ fn is_retryable(code: &str) -> bool {
     matches!(code, "ADAPTER_UNAVAILABLE" | "ADAPTER_TIMEOUT")
 }
 
-async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorage>) -> Value {
+async fn handle(
+    request: Value,
+    db_path: &str,
+    storage: &mut Option<SqliteStorage>,
+    typed_storage: &mut Option<TypedSqliteStorage>,
+) -> Value {
     let Some(object) = request.as_object() else {
         return error_response(
             "",
@@ -293,7 +307,7 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     };
-    if version != CONTRACT_VERSION {
+    if version != "0.1" && version != "0.2" {
         return error_response(
             request_id,
             &Failure::new(
@@ -327,12 +341,20 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     };
-    if operation != "store" && operation != "retrieve" {
+    let operation_allowed = if version == "0.1" {
+        operation == "store" || operation == "retrieve"
+    } else {
+        matches!(
+            operation,
+            "typed_record" | "exact_anchor" | "finding" | "compile_context"
+        )
+    };
+    if !operation_allowed {
         return error_response(
             request_id,
             &Failure::new(
                 "INVALID_OPERATION",
-                format!("unsupported operation: {operation}"),
+                format!("unsupported operation for contract {version}: {operation}"),
             ),
         );
     }
@@ -346,6 +368,16 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     };
+
+    if version == "0.2" {
+        let result =
+            handle_v02_operation(operation, payload, db_path, typed_storage).await;
+
+        return match result {
+            Ok(result) => ok_response_for_version(version, request_id, result),
+            Err(failure) => error_response_for_version(version, request_id, &failure),
+        };
+    }
 
     if payload
         .get("metadata")
@@ -409,6 +441,148 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
     match result {
         Ok(result) => ok_response(request_id, result),
         Err(failure) => error_response(request_id, &failure),
+    }
+}
+
+fn ok_response_for_version(version: &str, request_id: &str, result: Value) -> Value {
+    json!({
+        "contract_version": version,
+        "request_id": request_id,
+        "ok": true,
+        "result": result,
+    })
+}
+
+fn error_response_for_version(version: &str, request_id: &str, failure: &Failure) -> Value {
+    json!({
+        "contract_version": version,
+        "request_id": request_id,
+        "ok": false,
+        "error": {
+            "code": failure.code,
+            "message": failure.message,
+            "retryable": is_retryable(failure.code),
+        },
+    })
+}
+
+/// conservative: server-side timestamps. The v0.2 contract examples omit
+/// `created_at` / `opened_at` / `closed_at`; the storage layer requires them.
+fn with_default_timestamp(value: Value, field: &str) -> Value {
+    let Value::Object(mut object) = value else {
+        return value;
+    };
+    object.entry(field.to_owned()).or_insert_with(|| {
+        Value::String(Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true))
+    });
+    Value::Object(object)
+}
+
+async fn open_typed_storage<'a>(
+    db_path: &str,
+    slot: &'a mut Option<TypedSqliteStorage>,
+) -> Result<&'a TypedSqliteStorage, Failure> {
+    if slot.is_none() {
+        let opened = TypedSqliteStorage::open(db_path)
+            .await
+            .map_err(storage_failure)?;
+        *slot = Some(opened);
+    }
+    slot.as_ref()
+        .ok_or_else(|| Failure::new("INTERNAL_ERROR", "typed storage handle unavailable"))
+}
+
+async fn handle_v02_operation(
+    operation: &str,
+    payload: &Map<String, Value>,
+    db_path: &str,
+    slot: &mut Option<TypedSqliteStorage>,
+) -> Result<Value, Failure> {
+    let storage = open_typed_storage(db_path, slot).await?;
+
+    match operation {
+        "exact_anchor" => {
+            let raw = payload
+                .get("anchor")
+                .cloned()
+                .ok_or_else(|| Failure::new("INVALID_REQUEST", "payload.anchor is required"))?;
+            let anchor: ExactAnchor =
+                serde_json::from_value(with_default_timestamp(raw, "created_at"))
+                    .map_err(|error| Failure::new("INVALID_REQUEST", error.to_string()))?;
+
+            storage.create_anchor(&anchor).await.map_err(storage_failure)?;
+            Ok(json!({"anchor_id": anchor.anchor_id}))
+        }
+        "typed_record" => {
+            let raw = payload
+                .get("record")
+                .cloned()
+                .ok_or_else(|| Failure::new("INVALID_REQUEST", "payload.record is required"))?;
+            let record: TypedMemoryRecord =
+                serde_json::from_value(with_default_timestamp(raw, "created_at"))
+                    .map_err(|error| Failure::new("INVALID_REQUEST", error.to_string()))?;
+
+            storage.create_record(&record).await.map_err(storage_failure)?;
+            Ok(json!({"record_id": record.record_id}))
+        }
+        "finding" => {
+            let action = payload
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Failure::new("INVALID_REQUEST", "finding action is required"))?;
+
+            match action {
+                "create" | "update" => {
+                    let raw = payload.get("finding").cloned().ok_or_else(|| {
+                        Failure::new("INVALID_REQUEST", "payload.finding is required")
+                    })?;
+                    let finding: Finding =
+                        serde_json::from_value(with_default_timestamp(raw, "opened_at"))
+                            .map_err(|error| {
+                                Failure::new("INVALID_REQUEST", error.to_string())
+                            })?;
+
+                    if action == "create" {
+                        storage.create_finding(&finding).await.map_err(storage_failure)?;
+                    } else {
+                        storage.update_finding(&finding).await.map_err(storage_failure)?;
+                    }
+                    Ok(json!({"finding_id": finding.finding_id}))
+                }
+                "close" => {
+                    let raw = payload.get("close_action").cloned().ok_or_else(|| {
+                        Failure::new("INVALID_REQUEST", "payload.close_action is required")
+                    })?;
+                    let close: FindingCloseAction =
+                        serde_json::from_value(with_default_timestamp(raw, "closed_at"))
+                            .map_err(|error| {
+                                Failure::new("INVALID_REQUEST", error.to_string())
+                            })?;
+                    storage.close_finding(&close).await.map_err(storage_failure)?;
+                    Ok(json!({"finding_id": close.finding_id, "status": "closed"}))
+                }
+                _ => Err(Failure::new(
+                    "INVALID_OPERATION",
+                    format!("unsupported finding action: {action}"),
+                )),
+            }
+        }
+        "compile_context" => {
+            let request: CompileContextRequest =
+                serde_json::from_value(Value::Object(payload.clone()))
+                    .map_err(|error| Failure::new("INVALID_REQUEST", error.to_string()))?;
+
+            let result = compile_context(storage, &request)
+                .await
+                .map_err(storage_failure)?;
+
+            serde_json::to_value(result)
+                .map_err(|error| Failure::new("SERIALIZATION_ERROR", error.to_string()))
+        }
+        _ => Err(Failure::new(
+            "INVALID_OPERATION",
+            format!("unsupported v0.2 operation: {operation}"),
+        )),
     }
 }
 
@@ -768,7 +942,13 @@ async fn open_storage<'a>(
 }
 
 fn storage_failure(error: AdapterError) -> Failure {
-    Failure::new("STORAGE_ERROR", error.to_string())
+    let message = error.to_string();
+    // Contract §9: a duplicate identifier is DUPLICATE_RECORD, not a generic
+    // storage failure. Anchor and record inserts both surface this way.
+    if message.contains("UNIQUE constraint failed") {
+        return Failure::new("DUPLICATE_RECORD", message);
+    }
+    Failure::new("STORAGE_ERROR", message)
 }
 
 #[cfg(test)]

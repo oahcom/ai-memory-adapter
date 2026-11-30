@@ -477,6 +477,107 @@ pub struct CompiledContextEntry {
     pub provenance: TypedProvenance,
 }
 
+/// A first-class Finding included in implementer context.
+///
+/// Finding identity is deliberately distinct from `record_id` and
+/// `RecordType`; this object is never persisted in `typed_memory_records`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CompiledFindingEntry {
+    pub finding_id: Uuid,
+    pub finding_key: String,
+    pub anchor_id: Uuid,
+    pub severity: FindingSeverity,
+    pub status: FindingStatus,
+    pub description: String,
+    pub source_refs: Vec<String>,
+    pub closing_head_sha: Option<String>,
+    pub close_evidence_refs: Option<Vec<String>>,
+}
+
+/// Heterogeneous context item.
+///
+/// `untagged` preserves the direct object shape of record entries while
+/// distinguishing findings by their disjoint `finding_id` field.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum CompiledContextItem {
+    Record(CompiledContextEntry),
+    Finding(CompiledFindingEntry),
+}
+
+impl CompiledContextItem {
+    pub fn validate_for_role(&self, role: CompileRole) -> AdapterResult<()> {
+        match self {
+            Self::Record(entry) => {
+                if role == CompileRole::Reviewer
+                    && !entry.record_type.is_reviewer_visible()
+                {
+                    return Err(validation_error(
+                        "REVIEWER_SCOPE_VIOLATION: prohibited record in reviewer result",
+                    ));
+                }
+                if entry.source_ref.trim().is_empty() {
+                    return Err(validation_error(
+                        "compiled context source_ref must not be empty",
+                    ));
+                }
+                if entry.content.trim().is_empty() {
+                    return Err(validation_error(
+                        "compiled context content must not be empty",
+                    ));
+                }
+                entry.provenance.validate()
+            }
+            Self::Finding(finding) => {
+                // Reviewer isolation is enforced by the result type's
+                // validation path, not by caller convention or serializer.
+                if role == CompileRole::Reviewer {
+                    return Err(validation_error(
+                        "REVIEWER_SCOPE_VIOLATION: reviewer context must contain zero findings",
+                    ));
+                }
+
+                if finding.finding_key.trim().is_empty()
+                    || finding.description.trim().is_empty()
+                    || finding.source_refs.iter().any(|v| v.trim().is_empty())
+                {
+                    return Err(validation_error(
+                        "compiled finding identity, description, and source references must be non-empty",
+                    ));
+                }
+
+                match finding.status {
+                    FindingStatus::Open | FindingStatus::InProgress => {
+                        if finding.closing_head_sha.is_some()
+                            || finding.close_evidence_refs.is_some()
+                        {
+                            return Err(validation_error(
+                                "non-closed compiled finding must not contain closure fields",
+                            ));
+                        }
+                    }
+                    FindingStatus::Closed => {
+                        let sha = finding.closing_head_sha.as_deref().ok_or_else(|| {
+                            validation_error("closed compiled finding requires closing_head_sha")
+                        })?;
+                        validate_git_sha(sha, "closing_head_sha")?;
+                        let refs = finding.close_evidence_refs.as_ref().ok_or_else(|| {
+                            validation_error("closed compiled finding requires close evidence")
+                        })?;
+                        if refs.is_empty() || refs.iter().any(|v| v.trim().is_empty()) {
+                            return Err(validation_error(
+                                "closed compiled finding requires non-empty close evidence",
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Budget accounting returned by the compiler.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -498,7 +599,7 @@ pub struct CompileContextResult {
     pub budget: ContextBudgetReport,
     pub truncated: bool,
     pub truncation_reason: TruncationReason,
-    pub entries: Vec<CompiledContextEntry>,
+    pub entries: Vec<CompiledContextItem>,
 }
 
 impl CompileContextResult {
@@ -511,9 +612,7 @@ impl CompileContextResult {
         validate_work_item_id(&self.work_item_id)?;
 
         if self.entries.len() > requested_budget.max_entries {
-            return Err(validation_error(
-                "compiled context exceeds max_entries",
-            ));
+            return Err(validation_error("compiled context exceeds max_entries"));
         }
 
         if self.budget.max_output_bytes != requested_budget.max_output_bytes
@@ -530,25 +629,8 @@ impl CompileContextResult {
             ));
         }
 
-        let serialized = serde_json::to_vec(self)?;
-        let actual_bytes = serialized.len();
-
-        if actual_bytes > requested_budget.max_output_bytes {
-            return Err(validation_error(
-                "CONTEXT_BUDGET_EXCEEDED: serialized result exceeds max_output_bytes",
-            ));
-        }
-
-        if self.budget.output_bytes != actual_bytes {
-            return Err(validation_error(
-                "output_bytes does not match serialized result byte length",
-            ));
-        }
-
         if self.truncated != (self.budget.entries_omitted > 0) {
-            return Err(validation_error(
-                "truncated must match entries_omitted",
-            ));
+            return Err(validation_error("truncated must match entries_omitted"));
         }
 
         if !self.truncated && self.truncation_reason != TruncationReason::None {
@@ -556,7 +638,6 @@ impl CompileContextResult {
                 "untruncated result must use truncation_reason none",
             ));
         }
-
         if self.truncated && self.truncation_reason == TruncationReason::None {
             return Err(validation_error(
                 "truncated result must specify a truncation reason",
@@ -564,27 +645,28 @@ impl CompileContextResult {
         }
 
         for entry in &self.entries {
-            if self.role == CompileRole::Reviewer
-                && !entry.record_type.is_reviewer_visible()
-            {
-                return Err(validation_error(
-                    "REVIEWER_SCOPE_VIOLATION: prohibited record in reviewer result",
-                ));
+            // Hard invariant: a Reviewer result containing any Finding is
+            // rejected, regardless of Finding status or source.
+            entry.validate_for_role(self.role)?;
+            if let CompiledContextItem::Finding(finding) = entry {
+                if finding.anchor_id != self.anchor_id {
+                    return Err(validation_error(
+                        "compiled finding ExactAnchor mismatch",
+                    ));
+                }
             }
+        }
 
-            if entry.source_ref.trim().is_empty() {
-                return Err(validation_error(
-                    "compiled context source_ref must not be empty",
-                ));
-            }
-
-            if entry.content.trim().is_empty() {
-                return Err(validation_error(
-                    "compiled context content must not be empty",
-                ));
-            }
-
-            entry.provenance.validate()?;
+        let actual_bytes = serde_json::to_vec(self)?.len();
+        if actual_bytes > requested_budget.max_output_bytes {
+            return Err(validation_error(
+                "CONTEXT_BUDGET_EXCEEDED: serialized result exceeds max_output_bytes",
+            ));
+        }
+        if self.budget.output_bytes != actual_bytes {
+            return Err(validation_error(
+                "output_bytes does not match serialized result byte length",
+            ));
         }
 
         Ok(())
