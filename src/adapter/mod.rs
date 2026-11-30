@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod models;
+pub mod typed;
 
 pub use error::{AdapterError, AdapterResult};
 pub use models::{MemoryEntry, Query};
