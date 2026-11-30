@@ -6,12 +6,14 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use thiserror::Error;
 use uuid::Uuid;
 
 pub const MAX_STATE_PACKET_BYTES: usize = 32 * 1024;
-pub const DIGEST_PREFIX: &str = "fnv1a64-v1";
+pub const DIGEST_PREFIX: &str = "sha256-v2";
+pub const STATE_PACKET_DOMAIN: &[u8] = b"ai-memory-adapter/state-packet/v2\0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -239,15 +241,24 @@ pub fn parse_event(envelope: &EventEnvelope) -> Result<ValidatedEvent, DriverErr
     })
 }
 
-pub fn deterministic_digest(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
+pub fn digest_with_domain(domain: &[u8], bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(bytes);
 
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
+    let digest = hasher.finalize();
+    let mut encoded = String::with_capacity(digest.len() * 2);
+
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut encoded, "{byte:02x}");
     }
 
-    format!("{DIGEST_PREFIX}:{hash:016x}")
+    format!("{DIGEST_PREFIX}:{encoded}")
+}
+
+pub fn deterministic_digest(bytes: &[u8]) -> String {
+    digest_with_domain(STATE_PACKET_DOMAIN, bytes)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
