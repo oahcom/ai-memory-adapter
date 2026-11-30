@@ -22,6 +22,9 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+#[path = "memory-stdio/v02_store.rs"]
+mod v02_store;
+
 const CONTRACT_VERSION: &str = "0.1";
 /// Reserved metadata key that carries SO provenance (contract §7).
 const PROVENANCE_KEY: &str = "_so_contract";
@@ -367,7 +370,7 @@ async fn handle(
     };
 
     // Contract support is independent of capability-key configuration.
-    if version != CONTRACT_VERSION {
+    if version != CONTRACT_VERSION && version != "0.2" {
         return error_response(
             request_id,
             &Failure::new(
@@ -375,6 +378,19 @@ async fn handle(
                 format!("unsupported contract_version: {version}"),
             ),
         );
+    }
+
+    // v0.2 has its own envelope, so its request_id errors must come back as
+    // v0.2 responses. This branch sits before every v0.1 validation step.
+    if version == "0.2" {
+        return v02_store::handle(
+            request,
+            db_path,
+            storage,
+            capability_key_path,
+            require_capability,
+        )
+        .await;
     }
 
     if request_id.trim().is_empty() {

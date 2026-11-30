@@ -20,6 +20,12 @@ sha2 = { version = "=0.10.9", default-features = false, features = ["std"] }
 hex = "0.4.3"
 hmac = "0.12"
 
+# RFC 8785 JSON Canonicalization Scheme; default features enabled.
+serde_jcs = { version = "0.2.0", default-features = true }
+
+# Unicode NFC normalization; default features enabled.
+unicode-normalization = { version = "0.1.24", default-features = true }
+
 
 faiss = { version = "0.12", optional = true }
 qdrant-client = { version = "1.12", optional = true }

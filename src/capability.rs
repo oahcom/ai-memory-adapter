@@ -408,3 +408,189 @@ mod tests {
         );
     }
 }
+
+/// v0.2 typed Store authorization.
+///
+/// This is deliberately separate from authorize_request(): the v0.1
+/// payload.work_item_id / payload.session_id authorization path stays intact.
+pub fn authorize_typed_request(
+    request: &Value,
+    key: &[u8],
+    kind: crate::adapter::typed::MemoryKind,
+) -> Result<(), CapabilityFailure> {
+    let object = request.as_object().ok_or_else(|| {
+        CapabilityFailure::new("CAPABILITY_INVALID", "capability request must be an object")
+    })?;
+
+    if object.get("contract_version").and_then(Value::as_str) != Some("0.2")
+        || object.get("operation").and_then(Value::as_str) != Some("store")
+    {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_INVALID",
+            "typed capability authorization requires contract_version 0.2 and operation store",
+        ));
+    }
+
+    let capability_value = object
+        .get("capability")
+        .ok_or_else(|| CapabilityFailure::new("CAPABILITY_INVALID", "capability is required"))?;
+
+    let capability: Capability =
+        serde_json::from_value(capability_value.clone()).map_err(|_| {
+            CapabilityFailure::new("CAPABILITY_INVALID", "capability structure is invalid")
+        })?;
+
+    if !matches!(
+        capability.role.as_str(),
+        "Worker" | "Reviewer" | "Coordinator"
+    ) {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_INVALID",
+            "capability role must be Worker, Reviewer, or Coordinator",
+        ));
+    }
+
+    if capability.capability_id.trim().is_empty()
+        || capability.issuer.trim().is_empty()
+        || capability.audience.trim().is_empty()
+        || capability.subject.trim().is_empty()
+        || capability.work_item_ids.is_empty()
+        || capability.session_ids.is_empty()
+        || capability.operations.is_empty()
+    {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_INVALID",
+            "capability contains empty required fields",
+        ));
+    }
+
+    // Same MA-CAPABILITY-V1 signing bytes as v0.1.
+    verify_signature(&capability, key)?;
+
+    if capability.issuer != EXPECTED_ISSUER {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_ISSUER_DENIED",
+            "capability issuer is not trusted",
+        ));
+    }
+    if capability.audience != EXPECTED_AUDIENCE {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_AUDIENCE_DENIED",
+            "capability audience does not identify this adapter",
+        ));
+    }
+    if capability.max_spawn_depth > 1 || capability.current_spawn_depth > capability.max_spawn_depth
+    {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_DEPTH_EXCEEDED",
+            "capability spawn depth exceeds its limit",
+        ));
+    }
+    if capability.expires_at <= now_unix_seconds()? {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_EXPIRED",
+            "capability has expired",
+        ));
+    }
+
+    if !operation_allowed(&capability, "memory.store") {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_OPERATION_DENIED",
+            "capability does not grant this operation",
+        ));
+    }
+
+    if capability.role == "Coordinator" {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_OPERATION_DENIED",
+            "role does not permit this memory operation",
+        ));
+    }
+
+    let scope = object
+        .get("scope")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            CapabilityFailure::new("CAPABILITY_SCOPE_DENIED", "scope is not authorized")
+        })?;
+    let work_item_id = scope
+        .get("work_item_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CapabilityFailure::new("CAPABILITY_SCOPE_DENIED", "work_item_id is not authorized")
+        })?;
+
+    if !capability
+        .work_item_ids
+        .iter()
+        .any(|authorized| authorized == work_item_id)
+    {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_SCOPE_DENIED",
+            "requested work_item_id is outside capability scope",
+        ));
+    }
+
+    let memory = object
+        .get("memory")
+        .and_then(Value::as_object)
+        .ok_or_else(|| CapabilityFailure::new("CAPABILITY_INVALID", "memory must be an object"))?;
+    let created_by = memory
+        .get("created_by")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            CapabilityFailure::new("AUTHORITY_VIOLATION", "memory.created_by is required")
+        })?;
+
+    // Never infer this session from scope, payload, headers, or capability subject.
+    let session_id = created_by
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            CapabilityFailure::new(
+                "AUTHORITY_VIOLATION",
+                "memory.created_by.session_id is required",
+            )
+        })?;
+
+    if !capability
+        .session_ids
+        .iter()
+        .any(|authorized| authorized == session_id)
+    {
+        return Err(CapabilityFailure::new(
+            "AUTHORITY_VIOLATION",
+            "memory.created_by.session_id is outside capability scope",
+        ));
+    }
+
+    let created_by_role = created_by
+        .get("role")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CapabilityFailure::new("ROLE_FORBIDDEN", "memory.created_by.role is required")
+        })?;
+
+    let expected_created_by_role = match capability.role.as_str() {
+        "Worker" => "implementer",
+        "Reviewer" => "reviewer",
+        "Coordinator" => "coordinator",
+        _ => unreachable!("role enum was checked above"),
+    };
+    if created_by_role != expected_created_by_role {
+        return Err(CapabilityFailure::new(
+            "ROLE_FORBIDDEN",
+            "capability role does not authorize memory.created_by.role",
+        ));
+    }
+
+    if capability.role == "Reviewer" && kind != crate::adapter::typed::MemoryKind::OpenFinding {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_OPERATION_DENIED",
+            "role does not permit this memory kind",
+        ));
+    }
+
+    Ok(())
+}
