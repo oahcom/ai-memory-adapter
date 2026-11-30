@@ -424,10 +424,10 @@ fn rejects_uppercase_signature_encoding() {
 }
 
 #[test]
-fn unsupported_v02_is_independent_of_key_configuration() {
+fn v02_request_without_typed_envelope_is_rejected_regardless_of_key_configuration() {
     let request = json!({
         "contract_version": "0.2",
-        "request_id": "unsupported-version",
+        "request_id": "missing-typed-envelope",
         "operation": "retrieve",
         "payload": {
             "work_item_id": WI_A,
@@ -437,5 +437,5 @@ fn unsupported_v02_is_independent_of_key_configuration() {
     });
 
     let response = invoke(&request, false);
-    assert_error(&response, "UNSUPPORTED_VERSION");
+    assert_error(&response, "INVALID_TYPED_MEMORY");
 }
