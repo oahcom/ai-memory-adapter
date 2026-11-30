@@ -1,4 +1,4 @@
-﻿//! AI Memory Adapter.
+//! AI Memory Adapter.
 //!
 //! The loop driver and sandbox broker are deterministic orchestration
 //! boundaries. They do not perform network or model operations.
