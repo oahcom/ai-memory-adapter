@@ -122,6 +122,90 @@ async fn initialize_schema(pool: &SqlitePool) -> AdapterResult<()> {
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+
+        // Typed engineering memory is an additive v0.2 migration.
+        // Keep this DDL inside the same BEGIN IMMEDIATE transaction as
+        // the legacy schema migration so a failure rolls back both changes.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS engineering_memories (
+                memory_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                memory_type TEXT NOT NULL,
+                schema_version INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                status TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                author_role TEXT NOT NULL,
+                captured_at TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                supersedes TEXT,
+                type_data_json TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                CHECK (
+                    memory_type IN (
+                        'blocker',
+                        'finding',
+                        'invariant',
+                        'ruling',
+                        'attempt',
+                        'anti_pattern',
+                        'anchor'
+                    )
+                ),
+                UNIQUE(work_item_id, content_hash)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_eng_memory_work_item_type_status
+             ON engineering_memories(
+                 work_item_id, memory_type, status, memory_id
+             )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_eng_memory_work_item_captured
+             ON engineering_memories(
+                 work_item_id, captured_at DESC, memory_id
+             )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_eng_memory_supersedes
+             ON engineering_memories(work_item_id, supersedes)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS engineering_memory_receipts (
+                receipt_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                memory_id TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                write_status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(work_item_id, content_hash),
+                FOREIGN KEY(memory_id)
+                    REFERENCES engineering_memories(memory_id)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
         Ok::<(), AdapterError>(())
     }
     .await;

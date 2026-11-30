@@ -17,6 +17,12 @@ jobs:
         mkdir -p "$private_tmp"
         chmod 700 "$private_tmp"
         echo "TMPDIR=$private_tmp" >> "$GITHUB_ENV"
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Test WorkItem scheduler
+      run: python scripts/test_workitem_scheduler.py
     - uses: actions-rust-lang/setup-rust-toolchain@v1
     - run: cargo build --verbose
     - run: cargo test --verbose

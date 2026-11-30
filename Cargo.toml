@@ -16,6 +16,9 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }
+sha2 = "0.10.9"
+hex = "0.4.3"
+hmac = "0.12"
 
 faiss = { version = "0.12", optional = true }
 qdrant-client = { version = "1.12", optional = true }

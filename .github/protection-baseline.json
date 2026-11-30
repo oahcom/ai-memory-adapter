@@ -1,0 +1,34 @@
+{
+  "branch": "main",
+  "checks": [
+    {
+      "app_id": 15368,
+      "context": "test"
+    }
+  ],
+  "contexts": [
+    "test"
+  ],
+  "enforce_admins": true,
+  "repository": "oahcom/ai-memory-adapter",
+  "rulesets": [
+    {
+      "bypass_actors": [],
+      "enforcement": "active",
+      "id": 27830208,
+      "name": "保护分支",
+      "rules": [
+        {
+          "parameters": null,
+          "type": "deletion"
+        },
+        {
+          "parameters": null,
+          "type": "non_fast_forward"
+        }
+      ],
+      "target": "branch"
+    }
+  ],
+  "strict": false
+}
