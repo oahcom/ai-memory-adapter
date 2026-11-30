@@ -1143,7 +1143,6 @@ async fn query_and_context_skip_oversized_legacy_metadata_and_embedding_without_
     let _ = std::fs::remove_file(path);
 }
 
-
 /// B2-STAGE-3: the partial unique index and the writer's conflict handling must
 /// agree with the audit, item by item.
 #[tokio::test]
