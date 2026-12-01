@@ -4,11 +4,11 @@ pub mod compiler;
 pub mod injector;
 
 pub use crate::adapter::{
-    CheckArtifactFields, CompiledContext, CompiledItem, DiffArtifactFields, MissingItem,
-    MissingReason,
+    CheckArtifactFields, CompileRole, CompiledContext, CompiledItem, DiffArtifactFields,
+    MissingItem, MissingReason,
 };
 pub use compiler::{
-    compile, compile_at_anchor, CompileRole, QueryTypedForCompileRequest,
-    QueryTypedForCompileResponse, TypedMemoryStore,
+    compile, compile_at_anchor, QueryTypedForCompileRequest, QueryTypedForCompileResponse,
+    TypedMemoryStore,
 };
 pub use injector::{CharBudget, ContextConfig, ContextInjector, ContextResult};

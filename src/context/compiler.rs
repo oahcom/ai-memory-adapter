@@ -8,7 +8,6 @@ use std::cmp::Ordering;
 
 use async_trait::async_trait;
 use chrono::DateTime;
-use serde::{Deserialize, Serialize};
 
 use crate::adapter::{
     AdapterError, AdapterResult, CheckArtifactFields, CompileRole, CompiledContext,
