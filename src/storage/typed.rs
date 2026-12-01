@@ -91,37 +91,6 @@ pub async fn initialize_typed_schema(pool: &SqlitePool) -> AdapterResult<()> {
     Ok(())
 }
 
-fn validate_record(record: &TypedMemoryRecord) -> AdapterResult<()> {
-    if record.memory_id.trim().is_empty()
-        || record.work_item_id.trim().is_empty()
-        || record.content_hash.trim().is_empty()
-    {
-        return Err(AdapterError::Validation(
-            "memory_id, work_item_id and content_hash must not be empty".into(),
-        ));
-    }
-
-    if record.schema_version == 0 {
-        return Err(AdapterError::Validation(
-            "schema_version must be greater than zero".into(),
-        ));
-    }
-
-    if record.memory_type != record.content.kind() {
-        return Err(AdapterError::Validation(
-            "memory_type does not match content variant".into(),
-        ));
-    }
-
-    if !is_sha256_hash(&record.content_hash) {
-        return Err(AdapterError::Validation(
-            "content_hash must be a sha256:<64-hex> digest".into(),
-        ));
-    }
-
-    Ok(())
-}
-
 fn canonical_json<T: Serialize>(value: &T) -> AdapterResult<String> {
     let json = serde_json::to_value(value)?;
     let canonical = canonicalize(json);
@@ -152,73 +121,6 @@ fn is_sha256_hash(value: &str) -> bool {
         .strip_prefix("sha256:")
         .map(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .unwrap_or(false)
-}
-
-fn optional_string(value: &serde_json::Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-}
-
-fn required_string(value: &serde_json::Value, key: &str) -> AdapterResult<String> {
-    value
-        .get(key)
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| AdapterError::Validation(format!("{key} is required")))
-}
-
-fn required_i64(value: &serde_json::Value, key: &str) -> AdapterResult<i64> {
-    value
-        .get(key)
-        .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| AdapterError::Validation(format!("{key} must be an integer")))
-}
-
-fn deserialize_field<T: DeserializeOwned>(
-    value: &serde_json::Value,
-    key: &str,
-) -> AdapterResult<T> {
-    let field = value
-        .get(key)
-        .cloned()
-        .ok_or_else(|| AdapterError::Validation(format!("{key} is required")))?;
-    serde_json::from_value(field).map_err(AdapterError::from)
-}
-
-fn type_is_requested(requested: &serde_json::Value, kind: &TypedMemoryKind) -> AdapterResult<bool> {
-    if requested.is_null() {
-        return Ok(true);
-    }
-
-    let values = requested
-        .as_array()
-        .ok_or_else(|| AdapterError::Validation("include_types must be an array".into()))?;
-
-    for value in values {
-        let parsed: TypedMemoryKind = serde_json::from_value(value.clone())?;
-        if &parsed == kind {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn role_allows_record(role: &str, record: &TypedMemoryRecord) -> bool {
-    match role {
-        "reviewer" => matches!(
-            record.memory_type,
-            TypedMemoryKind::Invariant
-                | TypedMemoryKind::Ruling
-                | TypedMemoryKind::ExactAnchor
-                | TypedMemoryKind::DiffArtifact
-                | TypedMemoryKind::CheckArtifact
-        ),
-        "implementer" => !matches!(record.memory_type, TypedMemoryKind::AntiPattern),
-        "coordinator" => true,
-        _ => false,
-    }
 }
 
 fn kind_order(kind: &TypedMemoryKind) -> u8 {
@@ -366,44 +268,6 @@ fn record_matches_anchor(record: &TypedMemoryRecord, anchor_sha: &str) -> Adapte
     .any(|sha| sha == anchor_sha);
 
     Ok(matches)
-}
-
-fn calculate_missing_items(
-    records: &[TypedMemoryRecord],
-    request: &serde_json::Value,
-) -> AdapterResult<Vec<MissingItem>> {
-    let mut missing = Vec::new();
-    let required = request
-        .get("required_types")
-        .and_then(serde_json::Value::as_array);
-
-    if let Some(required) = required {
-        for kind_value in required {
-            let memory_type: TypedMemoryKind = serde_json::from_value(kind_value.clone())?;
-
-            if !records
-                .iter()
-                .any(|record| record.memory_type == memory_type)
-            {
-                missing.push(MissingItem {
-                    memory_type,
-                    item_id: None,
-                    requirement: "A record of this required memory type must be present".into(),
-                    reason: MissingReason::RequiredTypeAbsent,
-                });
-            }
-        }
-    }
-
-    missing.sort_by_key(MissingItem::sort_key);
-    missing.dedup_by(|left, right| {
-        left.memory_type == right.memory_type
-            && left.item_id == right.item_id
-            && left.reason == right.reason
-            && left.requirement == right.requirement
-    });
-
-    Ok(missing)
 }
 
 fn validate_finding_transition(
