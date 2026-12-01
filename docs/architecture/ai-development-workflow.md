@@ -194,7 +194,7 @@ rebase 和 squash 后，必须核对原 PR 变更是否完整保留。无冲突�
 
 | 能力 / 要求 | 状态 | 可观察证据与边界 |
 |---|---|---|
-| P1-01 文件锁 fail-closed | **NOT_VERIFIED** | 历史记录：`f6a0434` 曾报告 104/104 测试通过；这是历史 Commit 的测试结果，不是当前基线验证。对本轮 Adapter `origin/main` `c704eb91fdb1b75f035f3a9b7fd654686c557c10`，该能力尚无本轮独立复测证据；亦无生产环境验证证据。不得将历史测试结果表述为当前基线或生产状态已验证。 |
+| P1-01 文件锁 fail-closed | **NOT_VERIFIED** | 历史记录：`oahcom/chatgpt-session-ops` 的 Commit `f6a04347d24ec92b73fbfbc2dc9d0b2d4be76069` 曾报告 104/104 测试通过；这是 Session Ops 仓库的历史测试结果，不是当前基线验证。对本轮 `oahcom/chatgpt-session-ops` HEAD `ea303ce47921d55274d51631dd561999582cb756`，该能力尚无本轮独立复测证据；亦无生产环境验证证据。不得将历史测试结果表述为当前基线或生产状态已验证。 |
 | ChatGPT 会话投递/收割 | **PARTIAL** | `--new`、续接、`--tail` 属于已记录的会话操作能力；账号轮转属于排除的旧传输能力，不计入合规 Agent 工作流。当前部署和端到端验收未由此证明。 |
 | GitHub 证据闭环 | **PARTIAL** | Issue、PR、Commit、Review 和验收具有可关联的证据载体；REQ-04 AC6 Prompt→Commit 测量为 0/133 TRACEABLE，不能宣称完整闭环。 |
 | REQ-04 #265 AC6：Prompt→Commit traceability | **PARTIAL** | 按 REQ-04 #265 的需求级状态记录为 PARTIAL；最新测量为 0/133 TRACEABLE，表示当前测量样本中没有任何 Prompt 达到端到端 Prompt→Commit 可追溯标准。因此该端到端能力目前尚未实现/证实，PARTIAL 是需求跟踪分类，不表示已有样本达到 TRACEABLE。 |
