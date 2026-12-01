@@ -1,0 +1,114 @@
+{
+  "schema_version": "1.0",
+  "repository": "oahcom/ai-memory-adapter",
+  "policy": {
+    "revival_window_days": 30,
+    "canonical_carrier_rule": "One canonical PR per concern.",
+    "subordinate_carrier_rule": "A subordinate carrier must reference its registered protocol parent.",
+    "followup_carrier_rule": "A follow-up carrier must reference a closed, unmerged previous carrier and provide concrete delta evidence.",
+    "retired_candidate_rule": "A retired candidate whose status is not CLOSED_DUPLICATE cannot claim its registered concern.",
+    "registry_change_rule": "Registry changes require review and must not assert unverified PR closure facts."
+  },
+  "concerns": {
+    "CARRIER-GOVERNANCE": {
+      "description": "Repository carrier governance registry, PR template, and read-only CI enforcement.",
+      "status": "ACTIVE",
+      "canonical_pr": null,
+      "protocol_parent": null,
+      "allowed_roles": [
+        "CANONICAL"
+      ]
+    },
+    "HOP-PROTOCOL": {
+      "description": "SO-MA-HOP/0.1 canonical protocol specification.",
+      "status": "ACTIVE",
+      "canonical_pr": 57,
+      "protocol_parent": null,
+      "allowed_roles": [
+        "CANONICAL",
+        "FOLLOWUP"
+      ]
+    },
+    "HOP-IMPLEMENTATION": {
+      "description": "Implementation subordinate to the canonical SO-MA-HOP/0.1 protocol.",
+      "status": "ACTIVE",
+      "canonical_pr": null,
+      "protocol_parent": 57,
+      "allowed_roles": [
+        "SUBORDINATE",
+        "FOLLOWUP"
+      ]
+    },
+    "TYPED-STORE-CONTRACT": {
+      "description": "Canonical v0.2 typed-memory capability and receipt contract.",
+      "status": "ACTIVE",
+      "canonical_pr": 112,
+      "protocol_parent": null,
+      "allowed_roles": [
+        "CANONICAL",
+        "FOLLOWUP"
+      ]
+    },
+    "TYPED-MEMORY-IMPLEMENTATION": {
+      "description": "Implementation of the v0.2 typed-memory contract, separate from the canonical contract concern.",
+      "status": "ACTIVE",
+      "canonical_pr": 104,
+      "protocol_parent": null,
+      "allowed_roles": [
+        "CANONICAL",
+        "FOLLOWUP"
+      ]
+    },
+    "STDIO-DISPATCH": {
+      "description": "memory-stdio typed-memory operation dispatch and implementation.",
+      "status": "ACTIVE",
+      "canonical_pr": null,
+      "protocol_parent": null,
+      "allowed_roles": [
+        "FOLLOWUP"
+      ]
+    },
+    "WORKITEM-LIFECYCLE": {
+      "description": "WorkItem lifecycle implementation and audit evidence.",
+      "status": "ACTIVE",
+      "canonical_pr": null,
+      "protocol_parent": null,
+      "allowed_roles": [
+        "FOLLOWUP"
+      ]
+    }
+  },
+  "retired_candidates": [
+    {
+      "pr": 77,
+      "concern": "TYPED-STORE-CONTRACT",
+      "status": "CLOSED_SUPERSEDED",
+      "duplicate_of": [
+        112
+      ]
+    },
+    {
+      "pr": 92,
+      "concern": "TYPED-STORE-CONTRACT",
+      "status": "CLOSED_UNMERGED",
+      "duplicate_of": [
+        91
+      ]
+    },
+    {
+      "pr": 98,
+      "concern": "STDIO-DISPATCH",
+      "status": "PENDING_CLOSE",
+      "duplicate_of": [
+        91,
+        92
+      ]
+    },
+    {
+      "pr": 100,
+      "concern": "WORKITEM-LIFECYCLE",
+      "status": "CLOSED_UNMERGED",
+      "duplicate_of": []
+    }
+  ]
+}
