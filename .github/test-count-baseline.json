@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "baseline": {
+    "branch": "feat/ma-m1-store-receipts",
+    "head": "c122777",
+    "suite": "cargo test --verbose",
+    "passed": 435,
+    "failed": 0,
+    "ignored": 2
+  },
+  "gate": {
+    "minimum_passed": 435,
+    "maximum_failed": 0,
+    "expected_ignored": 2
+  },
+  "policy": {
+    "new_tests_require_baseline_change": false,
+    "baseline_reduction_requires_explicit_review": true,
+    "required_regression_test_names_remain_enforced": true
+  }
+}

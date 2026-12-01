@@ -106,11 +106,96 @@ jobs:
 
           read -r passed failed ignored <<<"$summary"
 
-          printf 'CHECK: run=%s passed=%s failed=%s ignored=%s expected=435/0/2\n' \
-            "$iteration" "$passed" "$failed" "$ignored"
+          if ! baseline_output="$(python3 - <<'PY'
+import json
+import sys
+from pathlib import Path
 
-          if (( passed != 435 || failed != 0 || ignored != 2 )); then
-            printf 'ERROR: unexpected test totals on run %s\n' "$iteration" >&2
+path = Path(".github/test-count-baseline.json")
+
+try:
+    with path.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+except FileNotFoundError:
+    print(f"ERROR: baseline file not found: {path}", file=sys.stderr)
+    sys.exit(1)
+except json.JSONDecodeError as exc:
+    print(
+        f"ERROR: baseline file contains invalid JSON: {path}: "
+        f"line {exc.lineno}, column {exc.colno}: {exc.msg}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+except OSError as exc:
+    print(f"ERROR: cannot read baseline file {path}: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    gate = data["gate"]
+except (TypeError, KeyError):
+    print("ERROR: baseline JSON is missing the required object: gate", file=sys.stderr)
+    sys.exit(1)
+
+required_fields = (
+    "minimum_passed",
+    "maximum_failed",
+    "expected_ignored",
+)
+
+values = []
+for field in required_fields:
+    if field not in gate:
+        print(
+            f"ERROR: baseline JSON is missing required field: gate.{field}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    value = gate[field]
+    if isinstance(value, bool) or not isinstance(value, int):
+        print(
+            f"ERROR: baseline field gate.{field} must be an integer; "
+            f"got {type(value).__name__}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if value < 0:
+        print(
+            f"ERROR: baseline field gate.{field} must be non-negative; got {value}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    values.append(value)
+
+for value in values:
+    print(value)
+PY
+          )"; then
+            printf 'ERROR: failed to load test-count baseline from .github/test-count-baseline.json\n' >&2
+            return 1
+          fi
+
+          mapfile -t baseline_values <<< "$baseline_output"
+          if (( ${#baseline_values[@]} != 3 )); then
+            printf 'ERROR: test-count baseline parser returned %s values; expected 3\n' \
+              "${#baseline_values[@]}" >&2
+            return 1
+          fi
+
+          minimum_passed="${baseline_values[0]}"
+          maximum_failed="${baseline_values[1]}"
+          expected_ignored="${baseline_values[2]}"
+
+          printf 'CHECK: run=%s passed=%s failed=%s ignored=%s minimum_passed=%s maximum_failed=%s expected_ignored=%s\n' \
+            "$iteration" "$passed" "$failed" "$ignored" \
+            "$minimum_passed" "$maximum_failed" "$expected_ignored"
+
+          if (( passed < minimum_passed || failed > maximum_failed || ignored != expected_ignored )); then
+            printf 'ERROR: test totals violate baseline gate on run %s (passed=%s minimum_passed=%s failed=%s maximum_failed=%s ignored=%s expected_ignored=%s)\n' \
+              "$iteration" "$passed" "$minimum_passed" \
+              "$failed" "$maximum_failed" "$ignored" "$expected_ignored" >&2
             return 1
           fi
 
