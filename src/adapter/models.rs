@@ -1823,7 +1823,7 @@ mod tests {
             items: vec![],
             complete: true,
             missing_items: vec![MissingItem {
-                kind: TypedMemoryKind::ExactAnchor,
+                memory_type: TypedMemoryKind::ExactAnchor,
                 item_id: None,
                 requirement: "current anchor".into(),
                 reason: MissingReason::NotFound,
@@ -1839,31 +1839,85 @@ mod tests {
     fn missing_items_have_stable_ordering() {
         let mut missing = vec![
             MissingItem {
-                kind: TypedMemoryKind::CheckArtifact,
+                memory_type: TypedMemoryKind::CheckArtifact,
                 item_id: None,
                 requirement: "check".into(),
                 reason: MissingReason::NotFound,
             },
             MissingItem {
-                kind: TypedMemoryKind::Invariant,
-                item_id: Some("invariant-1".into()),
-                requirement: "spec".into(),
+                memory_type: TypedMemoryKind::Invariant,
+                item_id: Some("z-item".into()),
+                requirement: "z item".into(),
                 reason: MissingReason::NotFound,
             },
             MissingItem {
-                kind: TypedMemoryKind::Invariant,
+                memory_type: TypedMemoryKind::Invariant,
+                item_id: Some("a-item".into()),
+                requirement: "z requirement".into(),
+                reason: MissingReason::NotFound,
+            },
+            MissingItem {
+                memory_type: TypedMemoryKind::Invariant,
+                item_id: Some("a-item".into()),
+                requirement: "invalid artifact".into(),
+                reason: MissingReason::InvalidArtifact,
+            },
+            MissingItem {
+                memory_type: TypedMemoryKind::Invariant,
                 item_id: None,
-                requirement: "spec".into(),
+                requirement: "required type".into(),
+                reason: MissingReason::RequiredTypeAbsent,
+            },
+            MissingItem {
+                memory_type: TypedMemoryKind::Invariant,
+                item_id: None,
+                requirement: "not found".into(),
+                reason: MissingReason::NotFound,
+            },
+            MissingItem {
+                memory_type: TypedMemoryKind::Invariant,
+                item_id: Some("a-item".into()),
+                requirement: "a requirement".into(),
+                reason: MissingReason::NotFound,
+            },
+            MissingItem {
+                memory_type: TypedMemoryKind::Ruling,
+                item_id: None,
+                requirement: "ruling".into(),
                 reason: MissingReason::NotFound,
             },
         ];
 
         missing.sort_by_key(MissingItem::sort_key);
 
-        assert_eq!(missing[0].kind, TypedMemoryKind::Invariant);
+        assert_eq!(missing.len(), 8);
+
+        // memory_type ordering: Invariant, Ruling, CheckArtifact.
+        assert_eq!(missing[0].memory_type, TypedMemoryKind::Invariant);
+        assert_eq!(missing[7].memory_type, TypedMemoryKind::CheckArtifact);
+        assert_eq!(missing[6].memory_type, TypedMemoryKind::Ruling);
+
+        // For the same memory_type, item_id=None sorts before Some(...).
         assert_eq!(missing[0].item_id, None);
-        assert_eq!(missing[1].item_id.as_deref(), Some("invariant-1"));
-        assert_eq!(missing[2].kind, TypedMemoryKind::CheckArtifact);
+        assert_eq!(missing[1].item_id, None);
+
+        // For item_id=None, reason ordering precedes requirement ordering.
+        assert_eq!(missing[0].reason, MissingReason::NotFound);
+        assert_eq!(missing[0].requirement, "not found");
+        assert_eq!(missing[1].reason, MissingReason::RequiredTypeAbsent);
+
+        // For item_id=Some(...), item_id value sorts before reason.
+        assert_eq!(missing[2].item_id.as_deref(), Some("a-item"));
+        assert_eq!(missing[3].item_id.as_deref(), Some("a-item"));
+        assert_eq!(missing[4].item_id.as_deref(), Some("a-item"));
+        assert_eq!(missing[5].item_id.as_deref(), Some("z-item"));
+
+        // For identical memory_type and item_id, reason then requirement sort.
+        assert_eq!(missing[2].reason, MissingReason::NotFound);
+        assert_eq!(missing[2].requirement, "a requirement");
+        assert_eq!(missing[3].reason, MissingReason::NotFound);
+        assert_eq!(missing[3].requirement, "z requirement");
+        assert_eq!(missing[4].reason, MissingReason::InvalidArtifact);
     }
 
     #[test]
@@ -1885,6 +1939,7 @@ mod tests {
     fn passed_check_requires_zero_exit_code() {
         let fields = TypedMemoryFields::CheckArtifact(CheckArtifactFields {
             artifact_id: "check-001".into(),
+            finding_id: "finding-001".into(),
             work_item_id: "work-item-001".into(),
             anchor_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
             subject_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
