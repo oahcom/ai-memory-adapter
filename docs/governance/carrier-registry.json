@@ -13,7 +13,7 @@
     "CARRIER-GOVERNANCE": {
       "description": "Repository carrier governance registry, PR template, and read-only CI enforcement.",
       "status": "ACTIVE",
-      "canonical_pr": null,
+      "canonical_pr": 132,
       "protocol_parent": null,
       "allowed_roles": [
         "CANONICAL"
