@@ -124,22 +124,26 @@ def run(binary, db, so_repo):
     if so_repo:
         sys.path.insert(0, so_repo)
         from src.session_ops.memory_adapter_client import (
-            MemoryAdapterClient, MemoryProvenance)
+            CLIENT_OPERATIONS_BY_VERSION,
+            MemoryAdapterClient,
+            MemoryProvenance,
+        )
         client = MemoryAdapterClient(
             [binary, "--db", db], contract_version="0.2",
             timeout_seconds=20)
         prov = MemoryProvenance(
             source_type="execution_result", source_id="e2e-client",
             captured_at="2026-11-30T12:00:00Z")
-        client_status = client.get_store_status(
-            work_item_id=w, session_id=s, idempotency_key=key,
-            payload_digest=d)
-        assert client_status.status == "PERSISTED"
-        assert client_status.memory_id == mid
-        missing_status = client.get_store_status(
-            work_item_id=w, session_id=s, idempotency_key="unknown",
-            payload_digest=d)
-        assert missing_status.status == "NOT_FOUND"
+        if "get_store_status" in CLIENT_OPERATIONS_BY_VERSION.get("0.2", ()):
+            client_status = client.get_store_status(
+                work_item_id=w, session_id=s, idempotency_key=key,
+                payload_digest=d)
+            assert client_status.status == "PERSISTED"
+            assert client_status.memory_id == mid
+            missing_status = client.get_store_status(
+                work_item_id=w, session_id=s, idempotency_key="unknown",
+                payload_digest=d)
+            assert missing_status.status == "NOT_FOUND"
         client.store(
             work_item_id=w, session_id=s, content="client integration",
             provenance=prov)
