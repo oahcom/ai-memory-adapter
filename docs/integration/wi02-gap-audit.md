@@ -173,3 +173,31 @@ The audit found the persistence layer shipped in #70 was close but not contract-
 5. The v0.2 typed write path had no request identity, so replay could only be approximated by content hash.
 
 Everything else in sections 4 and 5 was either already satisfied or belongs to WI-03..WI-05. This change closes the five WI-02 gaps and leaves WI-03..WI-05 untouched.
+
+## 6. Post-#125 status (2026-11-30)
+
+The historical findings above describe the implementation audited before
+the v0.2 typed-memory convergence in #125 (`48dca0a`). They must not be
+interpreted as a description of the current `origin/main` storage schema.
+
+PR #125 has merged the canonical v0.2 typed-memory persistence implementation:
+
+- `typed_memories` stores v0.2 typed-memory records;
+- `store_receipts` provides request-identity-based store receipts;
+- `engineering_memory_migration_rejects` records auditable migration rejects;
+- typed records use the contract-defined logical identity and flat
+  `content_hash` preimage;
+- `payload.scope` is a sibling of `payload.memory`, as required by contract
+  section 9.2.
+
+Consequently, the historical storage gaps concerning typed request identity,
+receipt persistence, and the duplicate content-hash uniqueness constraint
+must be reassessed against #125 rather than treated as currently open.
+The pre-#125 implementation preserved on `audit/wi02-typed-schema-gap`
+must not be replayed as an independent storage implementation.
+
+Remaining WI-02 integration work is to connect the stdio Store/Retrieve
+protocol paths and typed-request authorization to the canonical storage
+implementation. PR #91 (`feat/ma-m1-store-receipts`) is the designated
+integration candidate, subject to convergence against `origin/main`.
+This addendum does not change the scope of WI-03..WI-05.
