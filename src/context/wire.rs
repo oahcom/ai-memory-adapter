@@ -1,7 +1,7 @@
 use serde_json::{Map, Value};
 
-use crate::capability::{capability_author_role, Capability};
-use crate::storage::structured::{MemoryRole, StructuredMemoryStore, StructuredPrincipal};
+use crate::capability::{capability_author_role, VerifiedCapability};
+use crate::storage::structured::{MemoryRole, PrincipalAuthenticator, StructuredMemoryStore};
 use crate::storage::typed_memory::AuthorRole;
 use crate::storage::SqliteStorage;
 
@@ -11,13 +11,13 @@ use super::{
 
 /// Compile a typed context using the already-verified capability.
 ///
-/// The caller must pass only a Capability returned by
-/// `capability::authorized_capability`. This function never reads identity
+/// The caller must pass only a VerifiedCapability returned by
+/// `capability::verify_typed_and_authenticate`. This function never reads identity
 /// or author-role information from the request payload.
 pub async fn compile_context(
     db_path: &str,
     payload: &Map<String, Value>,
-    capability: &Capability,
+    capability: &VerifiedCapability,
 ) -> Result<Value, &'static str> {
     let work_item_id = payload
         .get("scope")
@@ -26,6 +26,10 @@ pub async fn compile_context(
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
         .ok_or("COMPILE_CONTEXT_INVALID")?;
+
+    if !capability.permits_work_item(work_item_id) {
+        return Err("CAPABILITY_SCOPE_DENIED");
+    }
 
     // The role is derived exclusively from the verified capability.
     let role_name = capability_author_role(capability).map_err(|_| "CAPABILITY_ROLE_DENIED")?;
@@ -81,7 +85,8 @@ pub async fn compile_context(
         .map_err(|_| "COMPILE_CONTEXT_FAILED")?;
     let store = StructuredMemoryStore::new(storage);
 
-    let principal = StructuredPrincipal::new(role, true, true);
+    let principal = PrincipalAuthenticator::from_verified_capability(capability)
+        .map_err(|_| "CAPABILITY_ROLE_DENIED")?;
     let compiler = ContextCompiler::new(&store);
 
     let result = compiler

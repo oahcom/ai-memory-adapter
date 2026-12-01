@@ -201,7 +201,9 @@ fn operation_allowed(capability: &Capability, operation: &str) -> bool {
 ///
 /// Coordinator and unknown roles are deliberately rejected. The caller must
 /// only invoke this function after capability verification has succeeded.
-pub fn capability_author_role(capability: &Capability) -> Result<&'static str, CapabilityFailure> {
+pub fn capability_author_role(
+    capability: &VerifiedCapability,
+) -> Result<&'static str, CapabilityFailure> {
     match capability.role.as_str() {
         "Worker" => Ok("implementer"),
         "Reviewer" => Ok("reviewer"),
@@ -261,28 +263,12 @@ pub fn authorize_typed_request(request: &Value, key: &[u8]) -> Result<(), Capabi
     authorize_request_inner(request, key, true).map(|_| ())
 }
 
-/// Returns the verified capability for a typed request.
-///
-/// This is the entry point for compile-context dispatch. It performs
-/// verification and authorization once, returning the same capability that
-/// passed all checks. Callers must not first call `authorize_typed_request`.
-pub fn authorized_capability(request: &Value, key: &[u8]) -> Result<Capability, CapabilityFailure> {
-    authorize_request_inner(request, key, true)
-}
-
 /// Strict typed authorization. Missing or malformed scope never falls back to legacy authorization.
 pub fn verify_typed_and_authenticate(
     request: &Value,
     key: &[u8],
 ) -> Result<VerifiedCapability, CapabilityFailure> {
-    authorize_typed_request(request, key)?;
-    let capability_value = request
-        .get("capability")
-        .ok_or_else(|| CapabilityFailure::new("CAPABILITY_INVALID", "capability is required"))?;
-    let capability: Capability =
-        serde_json::from_value(capability_value.clone()).map_err(|_| {
-            CapabilityFailure::new("CAPABILITY_INVALID", "capability structure is invalid")
-        })?;
+    let capability = authorize_request_inner(request, key, true)?;
     if !matches!(capability.role.as_str(), "Worker" | "Reviewer" | "System") {
         return Err(CapabilityFailure::new(
             "CAPABILITY_ROLE_DENIED",
@@ -763,7 +749,8 @@ mod tests {
         let request = typed_request(capability, "retrieve");
 
         let verified =
-            authorized_capability(&request, key).expect("typed capability must be authorized");
+            verify_typed_and_authenticate(&request, key)
+                .expect("typed capability must be authorized");
 
         assert_eq!(verified.role, "Worker");
         assert_eq!(capability_author_role(&verified), Ok("implementer"));
@@ -780,7 +767,7 @@ mod tests {
             .remove("session_id");
         request["payload"]["capability"] = Value::String("compile_context".into());
 
-        let verified = authorized_capability(&request, key)
+        let verified = verify_typed_and_authenticate(&request, key)
             .expect("compile_context uses work-item scope without session binding");
 
         assert_eq!(verified.role, "Reviewer");
@@ -789,28 +776,27 @@ mod tests {
 
     #[test]
     fn coordinator_and_unknown_roles_are_denied_for_compilation() {
-        for role in ["Coordinator", "Unknown"] {
-            let capability = Capability {
-                capability_id: "role-test".into(),
-                issuer: EXPECTED_ISSUER.into(),
-                audience: EXPECTED_AUDIENCE.into(),
-                subject: "role-test".into(),
-                role: role.into(),
-                work_item_ids: vec!["wi".into()],
-                session_ids: vec!["session".into()],
-                operations: vec!["memory.retrieve".into()],
-                expires_at: 4_102_444_800,
-                max_spawn_depth: 0,
-                current_spawn_depth: 0,
-                signature: String::new(),
-            };
+        let key = b"0123456789abcdef0123456789abcdef";
 
-            assert_eq!(
-                capability_author_role(&capability)
-                    .expect_err("role must fail closed")
-                    .code,
-                "CAPABILITY_ROLE_DENIED"
-            );
+        for role in ["Coordinator", "Unknown"] {
+            let capability = signed_capability(role, &["memory.retrieve"], key);
+            let request = typed_request(capability, "retrieve");
+            let failure = verify_typed_and_authenticate(&request, key)
+                .expect_err("unsupported role must fail authorization");
+
+            assert_eq!(failure.code, "CAPABILITY_OPERATION_DENIED");
         }
+
+        let capability = signed_capability("System", &["memory.retrieve"], key);
+        let request = typed_request(capability, "retrieve");
+        let verified =
+            verify_typed_and_authenticate(&request, key).expect("System capability verifies");
+
+        assert_eq!(
+            capability_author_role(&verified)
+                .expect_err("System must not compile typed context")
+                .code,
+            "CAPABILITY_ROLE_DENIED"
+        );
     }
 }

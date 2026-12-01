@@ -505,7 +505,7 @@ async fn handle(
 
         if version == CONTRACT_VERSION_V2 {
             verified_capability =
-                match ai_memory_adapter::capability::authorized_capability(&request, &key) {
+                match ai_memory_adapter::capability::verify_typed_and_authenticate(&request, &key) {
                     Ok(capability) => Some(capability),
                     Err(failure) => {
                         return error_response_with_envelope(
@@ -592,6 +592,9 @@ async fn handle(
                 let message = match code {
                     "CAPABILITY_ROLE_DENIED" => {
                         "capability role is not permitted to compile typed context"
+                    }
+                    "CAPABILITY_SCOPE_DENIED" => {
+                        "capability is not authorized for this work item"
                     }
                     "COMPILE_CONTEXT_INVALID" => "compile_context request is invalid",
                     _ => "typed context compilation failed",
