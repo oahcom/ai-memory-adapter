@@ -589,6 +589,18 @@ def self_test():
                 "rules": [
                     {"type": "deletion", "parameters": None},
                     {"type": "non_fast_forward", "parameters": None},
+                    {
+                        "type": "workflows",
+                        "parameters": {
+                            "workflows": [
+                                {
+                                    "path": ".github/workflows/ci.yml",
+                                    "ref": "refs/heads/main",
+                                    "repository_id": 1,
+                                }
+                            ]
+                        },
+                    },
                 ],
             }
         ],
@@ -657,9 +669,10 @@ def self_test():
 
         run_case("C STRICT RELAXED", flipped, 2)
 
-        # D: remove one existing ruleset protection rule.
-        # Both deletion and non_fast_forward must remain protected.
-        rules_drift = json.loads(canonical_json(baseline))
+        # D: removing any one of the three required rules is loosening.
+        # Use the current strict=true baseline established by case C so
+        # this case isolates the ruleset change.
+        rules_drift = json.loads(canonical_json(relaxed))
 
         if len(rules_drift["rulesets"]) != 1:
             raise AssertionError(
@@ -668,9 +681,9 @@ def self_test():
 
         original_rules = rules_drift["rulesets"][0]["rules"]
 
-        if len(original_rules) != 2:
+        if len(original_rules) != 3:
             raise AssertionError(
-                "AC-D requires exactly two baseline rules"
+                "AC-D requires exactly three baseline rules"
             )
 
         original_types = {
@@ -681,6 +694,7 @@ def self_test():
         if original_types != {
             "deletion",
             "non_fast_forward",
+            "workflows",
         }:
             raise AssertionError(
                 f"Unexpected AC-D baseline rules: {original_types}"
@@ -695,6 +709,21 @@ def self_test():
         run_case(
             "D RULESET RULE REMOVED",
             rules_drift,
+            2,
+        )
+
+        # E: specifically prove that removing the workflow protection
+        # rule is classified as loosening.
+        workflow_drift = json.loads(canonical_json(relaxed))
+        workflow_drift["rulesets"][0]["rules"] = [
+            item
+            for item in workflow_drift["rulesets"][0]["rules"]
+            if item["type"] != "workflows"
+        ]
+
+        run_case(
+            "E WORKFLOWS RULE REMOVED",
+            workflow_drift,
             2,
         )
 

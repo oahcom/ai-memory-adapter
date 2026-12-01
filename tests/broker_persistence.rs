@@ -1,47 +1,24 @@
-use ai_memory_adapter::broker_store::{BrokerStore, BrokerStoreError, OutboxState};
+use ai_memory_adapter::broker_store::{BrokerStore, BrokerStoreError};
 use ai_memory_adapter::loop_driver::ProcessingState;
-use ai_memory_adapter::sandbox_broker::{
-    AuthoritySnapshot, BrokerErrorCode, PublishAction, PublishDecision, PublishRequest,
-};
+use ai_memory_adapter::sandbox_broker::{AuthoritySnapshot, PublishAction};
 use sqlx::{sqlite::SqlitePoolOptions, SqlitePool};
 
-const NOW: i64 = 1_800_000_000;
-
-fn snapshot() -> AuthoritySnapshot {
+fn snapshot(version: u64) -> AuthoritySnapshot {
     AuthoritySnapshot {
         storage_available: true,
-        work_item_id: "WI-PERSIST-1".into(),
-        state_version: 11,
+        work_item_id: "WI-CAS-1".into(),
+        state_version: version,
         current_worker_id: "worker-A".into(),
         current_fencing_token: 23,
-        lease_expires_at: NOW + 600,
+        lease_expires_at: 1_900_000_000,
         work_item_state: ProcessingState::Eligible,
         base_sha: "base-sha-1".into(),
         head_sha: "head-sha-1".into(),
-        prompt_digest: "sha256-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            .into(),
+        prompt_digest: "prompt-digest".into(),
         owner_approved: true,
-        allowed_paths: vec!["src".into(), "tests".into()],
-        allowed_actions: vec![PublishAction::Push, PublishAction::UpdatePullRequest],
-        last_seen_time: NOW - 1,
-    }
-}
-
-fn request(key: &str) -> PublishRequest {
-    PublishRequest {
-        idempotency_key: key.into(),
-        work_item_id: "WI-PERSIST-1".into(),
-        worker_id: "worker-A".into(),
-        fencing_token: 23,
-        expected_state_version: 11,
-        action: PublishAction::Push,
-        base_sha: "base-sha-1".into(),
-        head_sha: "head-sha-1".into(),
-        work_item_state: ProcessingState::Eligible,
-        prompt_digest: "sha256-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            .into(),
-        owner_approved: true,
-        changed_paths: vec!["src/lib.rs".into()],
+        allowed_paths: vec!["src".into()],
+        allowed_actions: vec![PublishAction::Push],
+        last_seen_time: 1_800_000_000,
     }
 }
 
@@ -50,283 +27,136 @@ async fn setup() -> (SqlitePool, BrokerStore) {
         .max_connections(1)
         .connect("sqlite::memory:")
         .await
-        .expect("in-memory SQLite pool");
-
-    let mut connection = pool.acquire().await.expect("connection");
+        .unwrap();
+    let mut connection = pool.acquire().await.unwrap();
     sqlx::query("BEGIN IMMEDIATE")
         .execute(&mut *connection)
         .await
-        .expect("begin schema transaction");
+        .unwrap();
     BrokerStore::initialize_schema_in_transaction(&mut connection)
         .await
-        .expect("broker schema");
+        .unwrap();
     sqlx::query("COMMIT")
         .execute(&mut *connection)
         .await
-        .expect("commit schema");
+        .unwrap();
     drop(connection);
+    (pool.clone(), BrokerStore::new(pool))
+}
 
-    let store = BrokerStore::new(pool.clone());
+#[tokio::test]
+async fn same_version_snapshot_replacement_fails_with_concurrent_modification() {
+    let (_pool, store) = setup().await;
     store
-        .put_authority_snapshot(&snapshot())
+        .put_authority_cache_snapshot(&snapshot(4))
         .await
-        .expect("seed authority snapshot");
-    (pool, store)
-}
-
-#[tokio::test]
-async fn threat_01_authorization_and_outbox_are_committed_together() {
-    let (_pool, store) = setup().await;
-    let decision = store
-        .authorize_publish(&request("publish:threat-01"), NOW)
-        .await
-        .expect("authorization transaction");
-
-    assert!(matches!(decision, PublishDecision::Approved(_)));
-
-    let record = store
-        .get_outbox("publish:threat-01")
-        .await
-        .expect("durable outbox record");
-    assert_eq!(record.state, OutboxState::Authorized);
-    assert_eq!(record.plan.expected_state_version, 11);
-}
-
-#[tokio::test]
-async fn threat_02_duplicate_idempotency_key_cannot_create_second_plan() {
-    let (_pool, store) = setup().await;
-    let key = "publish:threat-02";
-
+        .unwrap();
     assert!(matches!(
-        store.authorize_publish(&request(key), NOW).await.unwrap(),
-        PublishDecision::Approved(_)
+        store.put_authority_cache_snapshot(&snapshot(4)).await,
+        Err(BrokerStoreError::ConcurrentModification)
     ));
-    assert_eq!(
-        store.authorize_publish(&request(key), NOW).await.unwrap(),
-        PublishDecision::Rejected(BrokerErrorCode::IdempotencyDuplicate)
-    );
 }
 
 #[tokio::test]
-async fn threat_03_stale_state_version_is_rejected() {
+async fn stale_snapshot_replacement_fails_with_concurrent_modification() {
     let (_pool, store) = setup().await;
-    let mut stale = request("publish:threat-03");
-    stale.expected_state_version = 10;
-
-    assert_eq!(
-        store.authorize_publish(&stale, NOW).await.unwrap(),
-        PublishDecision::Rejected(BrokerErrorCode::StateVersionMismatch)
-    );
+    store
+        .put_authority_cache_snapshot(&snapshot(4))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.put_authority_cache_snapshot(&snapshot(3)).await,
+        Err(BrokerStoreError::ConcurrentModification)
+    ));
 }
 
 #[tokio::test]
-async fn threat_04_superseded_fencing_token_is_rejected() {
+async fn strictly_newer_snapshot_can_be_installed() {
     let (_pool, store) = setup().await;
-    let mut stale = request("publish:threat-04");
-    stale.fencing_token = 22;
-
-    assert_eq!(
-        store.authorize_publish(&stale, NOW).await.unwrap(),
-        PublishDecision::Rejected(BrokerErrorCode::FencingSuperseded)
-    );
+    store
+        .put_authority_cache_snapshot(&snapshot(4))
+        .await
+        .unwrap();
+    store
+        .put_authority_cache_snapshot(&snapshot(5))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
-async fn threat_05_base_sha_drift_is_rejected() {
+async fn unsigned_integer_overflow_fails_cleanly() {
     let (_pool, store) = setup().await;
-    let mut stale = request("publish:threat-05");
-    stale.base_sha = "base-sha-old".into();
-
-    assert_eq!(
-        store.authorize_publish(&stale, NOW).await.unwrap(),
-        PublishDecision::Rejected(BrokerErrorCode::BaseShaMismatch)
-    );
-}
-
-#[tokio::test]
-async fn threat_06_head_sha_drift_is_rejected() {
-    let (_pool, store) = setup().await;
-    let mut stale = request("publish:threat-06");
-    stale.head_sha = "head-sha-old".into();
-
-    assert_eq!(
-        store.authorize_publish(&stale, NOW).await.unwrap(),
-        PublishDecision::Rejected(BrokerErrorCode::HeadShaMismatch)
-    );
-}
-
-#[tokio::test]
-async fn threat_07_expired_lease_is_rejected() {
-    let (_pool, store) = setup().await;
-
-    assert_eq!(
+    assert!(matches!(
         store
-            .authorize_publish(&request("publish:threat-07"), NOW + 600)
-            .await
-            .unwrap(),
-        PublishDecision::Rejected(BrokerErrorCode::LeaseExpired)
-    );
+            .put_authority_cache_snapshot(&snapshot(u64::MAX))
+            .await,
+        Err(BrokerStoreError::FencingTokenExhausted)
+    ));
 }
 
 #[tokio::test]
-async fn threat_08_clock_rollback_is_rejected() {
-    let (_pool, store) = setup().await;
-
+async fn legacy_outbox_migration_quarantines_unverified_confirmations() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE publish_outbox (
+            idempotency_key TEXT PRIMARY KEY NOT NULL,
+            work_item_id TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN (
+                'AUTHORIZED', 'SUBMISSION_ATTEMPTED', 'OUTCOME_UNKNOWN',
+                'RECONCILING', 'CONFIRMED', 'REJECTED'
+            )),
+            plan_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (key, state) in [
+        ("legacy-auth", "AUTHORIZED"),
+        ("legacy-confirmed", "CONFIRMED"),
+    ] {
+        sqlx::query(
+            "INSERT INTO publish_outbox
+             (idempotency_key, work_item_id, state, plan_json, created_at, updated_at)
+             VALUES (?, 'WI-LEGACY', ?, '{}', 1, 1)",
+        )
+        .bind(key)
+        .bind(state)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let mut connection = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    BrokerStore::initialize_schema_in_transaction(&mut connection)
+        .await
+        .unwrap();
+    sqlx::query("COMMIT")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    drop(connection);
+    let migrated: Vec<(String, String)> = sqlx::query_as(
+        "SELECT idempotency_key, state FROM publish_outbox ORDER BY idempotency_key",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
     assert_eq!(
-        store
-            .authorize_publish(&request("publish:threat-08"), NOW - 2)
-            .await
-            .unwrap(),
-        PublishDecision::Rejected(BrokerErrorCode::ClockRollback)
+        migrated[0],
+        ("legacy-auth".into(), "INTENT_RECORDED".into())
     );
-}
-
-#[tokio::test]
-async fn threat_09_outbox_rejects_invalid_state_transitions() {
-    let (_pool, store) = setup().await;
-    store
-        .authorize_publish(&request("publish:threat-09"), NOW)
-        .await
-        .unwrap();
-
-    let error = store
-        .transition_outbox(
-            "publish:threat-09",
-            OutboxState::Authorized,
-            OutboxState::Confirmed,
-        )
-        .await
-        .expect_err("AUTHORIZED cannot jump directly to CONFIRMED");
-
-    assert!(matches!(error, BrokerStoreError::InvalidOutboxTransition));
-}
-
-#[tokio::test]
-async fn threat_10_unknown_outcome_is_reconcilable_but_not_resubmittable() {
-    let (_pool, store) = setup().await;
-    let key = "publish:threat-10";
-
-    store.authorize_publish(&request(key), NOW).await.unwrap();
-    store
-        .transition_outbox(
-            key,
-            OutboxState::Authorized,
-            OutboxState::SubmissionAttempted,
-        )
-        .await
-        .unwrap();
-    store
-        .transition_outbox(
-            key,
-            OutboxState::SubmissionAttempted,
-            OutboxState::OutcomeUnknown,
-        )
-        .await
-        .unwrap();
-
-    let retry = store.authorize_publish(&request(key), NOW).await.unwrap();
     assert_eq!(
-        retry,
-        PublishDecision::Rejected(BrokerErrorCode::IdempotencyDuplicate)
+        migrated[1],
+        ("legacy-confirmed".into(), "RECONCILIATION_BLOCKED".into())
     );
-
-    let record = store.get_outbox(key).await.unwrap();
-    assert_eq!(record.state, OutboxState::OutcomeUnknown);
-}
-
-#[tokio::test]
-async fn threat_11_unresolved_outbox_is_exposed_for_reconciliation_only() {
-    let (_pool, store) = setup().await;
-    let key = "publish:threat-11";
-
-    store.authorize_publish(&request(key), NOW).await.unwrap();
-    store
-        .transition_outbox(
-            key,
-            OutboxState::Authorized,
-            OutboxState::SubmissionAttempted,
-        )
-        .await
-        .unwrap();
-    store
-        .transition_outbox(
-            key,
-            OutboxState::SubmissionAttempted,
-            OutboxState::OutcomeUnknown,
-        )
-        .await
-        .unwrap();
-
-    let unresolved = store.unresolved_outbox().await.unwrap();
-    assert_eq!(unresolved.len(), 1);
-    assert_eq!(unresolved[0].idempotency_key, key);
-    assert_eq!(unresolved[0].state, OutboxState::OutcomeUnknown);
-
-    store
-        .transition_outbox(key, OutboxState::OutcomeUnknown, OutboxState::Reconciling)
-        .await
-        .unwrap();
-    store
-        .transition_outbox(key, OutboxState::Reconciling, OutboxState::Confirmed)
-        .await
-        .unwrap();
-
-    assert!(store.unresolved_outbox().await.unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn threat_12_concurrent_duplicate_authorization_has_one_winner() {
-    let (_pool, store) = setup().await;
-    let first_store = store.clone();
-    let second_store = store.clone();
-    let first_request = request("publish:threat-12");
-    let second_request = request("publish:threat-12");
-
-    let (first, second) = tokio::join!(
-        first_store.authorize_publish(&first_request, NOW),
-        second_store.authorize_publish(&second_request, NOW)
-    );
-
-    let first = first.expect("first authorization result");
-    let second = second.expect("second authorization result");
-    let approved = usize::from(matches!(first, PublishDecision::Approved(_)))
-        + usize::from(matches!(second, PublishDecision::Approved(_)));
-    let duplicates =
-        usize::from(first == PublishDecision::Rejected(BrokerErrorCode::IdempotencyDuplicate))
-            + usize::from(
-                second == PublishDecision::Rejected(BrokerErrorCode::IdempotencyDuplicate),
-            );
-
-    assert_eq!(approved, 1);
-    assert_eq!(duplicates, 1);
-
-    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM publish_outbox")
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(rows, 1);
-}
-
-#[test]
-fn broker_error_code_closed_set_contains_all_rejections() {
-    let codes = [
-        BrokerErrorCode::StorageUnavailable,
-        BrokerErrorCode::ClockRollback,
-        BrokerErrorCode::IdempotencyDuplicate,
-        BrokerErrorCode::WorkItemMismatch,
-        BrokerErrorCode::LeaseMissing,
-        BrokerErrorCode::FencingSuperseded,
-        BrokerErrorCode::LeaseExpired,
-        BrokerErrorCode::WorkItemNotEligible,
-        BrokerErrorCode::OwnerApprovalMissing,
-        BrokerErrorCode::PromptDigestMismatch,
-        BrokerErrorCode::StateVersionMismatch,
-        BrokerErrorCode::BaseShaMismatch,
-        BrokerErrorCode::HeadShaMismatch,
-        BrokerErrorCode::PathNotAllowed,
-        BrokerErrorCode::PathInvalid,
-        BrokerErrorCode::ActionNotAllowed,
-    ];
-
-    assert_eq!(codes.len(), 16);
 }

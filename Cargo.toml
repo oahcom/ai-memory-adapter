@@ -22,6 +22,9 @@ hmac = "0.12"
 
 faiss = { version = "0.12", optional = true }
 qdrant-client = { version = "1.12", optional = true }
+ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
+serde_jcs = "0.4.0"
+base64 = "0.22.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

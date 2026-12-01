@@ -1,4 +1,18 @@
 {
-  "schema_version": 1,
-  "items": []
+  "items": [
+    {
+      "depends_on": [],
+      "id": "AID-2026-002",
+      "paths": [
+        "scripts/workitem_scheduler.py",
+        "scripts/test_workitem_scheduler.py",
+        "scripts/loop_status.py",
+        "scripts/test_loop_status.py"
+      ],
+      "pull_request_number": 122,
+      "repository": "oahcom/ai-memory-adapter",
+      "status": "MERGED"
+    }
+  ],
+  "schema_version": 1
 }

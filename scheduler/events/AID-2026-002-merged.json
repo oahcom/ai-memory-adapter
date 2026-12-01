@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "event_id": "evt-bd1d92f81c83b2222aa0489dd5e41901daae578c41bf1090ed9454f844646ec0",
+  "event_type": "WORK_ITEM_MERGED",
+  "occurred_at": "2026-12-01T00:46:56+00:00",
+  "work_item_id": "AID-2026-002",
+  "payload": {
+    "merge_sha": "bd8e7e1578e6ef70cc49f49bc888861dc9244bbd"
+  }
+}

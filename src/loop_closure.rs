@@ -31,9 +31,8 @@
 use crate::loop_driver::ProcessingState;
 use crate::loop_driver::Role;
 use crate::sandbox_broker::{
-    plan_with_ports, record_approved_plan, AuthoritySnapshot, BrokerErrorCode, BrokerPortError,
-    MemoryGitHubPort, MemoryWorkItemPort, PublishAction, PublishDecision, PublishPlan,
-    PublishRequest,
+    plan_with_ports, AuthoritySnapshot, BrokerErrorCode, BrokerPortError, MemoryGitHubPort,
+    MemoryWorkItemPort, PublishAction, PublishDecision, PublishPlan, PublishRequest,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -201,6 +200,9 @@ pub enum LoopError {
 
     #[error("broker rejected publication plan: {0:?}")]
     BrokerRejected(BrokerErrorCode),
+
+    #[error("SO-MCP publication authority receipt is required")]
+    AuthorityGrantRequired,
 
     #[error("broker port operation failed")]
     BrokerPortFailure,
@@ -491,11 +493,11 @@ impl LoopRun {
     ///
     /// This means publication was authorized, not that publication
     /// actually happened.
+    /// True only after an independently validated external merge receipt has
+    /// been observed. A local precheck plan is never authorization.
     pub fn merge_gate_authorized(&self) -> bool {
-        matches!(
-            self.terminal_state,
-            LoopState::MergeGated | LoopState::Merged
-        ) && self.broker_plan.is_some()
+        self.terminal_state == LoopState::Merged
+            && self.merge_receipt.is_some()
             && self.failure.is_none()
     }
 
@@ -785,15 +787,11 @@ pub fn run_dry_run(
     let mut work_items = MemoryWorkItemPort::default();
     work_items.insert(snapshot);
 
-    let mut github = MemoryGitHubPort::default();
+    let github = MemoryGitHubPort::default();
 
     let decision = match plan_with_ports(&request, &work_items, &github, input.now) {
         Ok(decision) => decision,
-        Err(
-            BrokerPortError::StorageUnavailable
-            | BrokerPortError::NotFound
-            | BrokerPortError::FencingTokenExhausted,
-        ) => {
+        Err(BrokerPortError::StorageUnavailable | BrokerPortError::NotFound) => {
             return Ok(blocked(
                 input,
                 artifacts,
@@ -815,27 +813,11 @@ pub fn run_dry_run(
         }
     };
 
-    if record_approved_plan(&PublishDecision::Approved(plan.clone()), &mut github).is_err() {
-        return Ok(blocked(
-            input,
-            artifacts,
-            LoopState::MergeGated,
-            LoopError::BrokerPortFailure,
-        ));
-    }
-
-    // The fake remote is deliberately not invoked. A plan is not a
-    // publication operation.
-    let _ = remote;
-
-    artifacts.push(artifact(
-        input,
-        6,
-        ArtifactKind::BrokerPlanApproved,
-        LoopState::MergeGated,
-        "broker_fencing_plan_approved_inert",
-    ));
-
+    // A local precheck plan is advisory only. MA cannot authorize or dispatch
+    // publication; the SO-MCP receipt consumer is the only authority boundary.
+    // Keep the loop merge-gated without manufacturing a failure: a later,
+    // independently verified publication receipt may still be reconciled.
+    let _ = (plan, github, remote);
     Ok(LoopRun {
         work_item_id: input.work_item_id.clone(),
         target_revision: input.target_revision.clone(),
@@ -846,7 +828,7 @@ pub fn run_dry_run(
         terminal_state: LoopState::MergeGated,
         failure: None,
         artifacts,
-        broker_plan: Some(plan),
+        broker_plan: None,
         autonomous_publication: false,
         merge_receipt: None,
     })
@@ -876,10 +858,7 @@ pub fn observe_merge_receipt(run: &LoopRun, receipt: &MergeReceipt) -> LoopRun {
         result.merge_receipt = None;
     };
 
-    if run.terminal_state != LoopState::MergeGated
-        || run.broker_plan.is_none()
-        || run.failure.is_some()
-    {
+    if run.terminal_state != LoopState::MergeGated || run.failure.is_some() {
         fail(&mut result, LoopError::MergeReceiptMissing);
         return result;
     }
@@ -927,9 +906,7 @@ pub fn observe_merge_receipt(run: &LoopRun, receipt: &MergeReceipt) -> LoopRun {
         return result;
     }
 
-    if receipt.observed_head_sha != run.head_sha
-        || receipt.observed_head_sha != run.broker_plan.as_ref().unwrap().expected_head_sha
-    {
+    if receipt.observed_head_sha != run.head_sha {
         fail(&mut result, LoopError::MergeHeadDrift);
         return result;
     }
@@ -1101,10 +1078,10 @@ pub fn run_dry_run_with_read_side<P: SessionOpsReadPort>(
     // transition logic is introduced here.
     let run = run_dry_run(input, authority, remote)?;
 
-    if run.terminal_state != LoopState::MergeGated
-        || run.broker_plan.is_none()
-        || run.failure.is_some()
-    {
+    // A MergeGated result still requires read-side merge receipt validation.
+    // The absence of a broker plan is not evidence of a completed merge and
+    // must not bypass the fail-closed receipt checks below.
+    if run.terminal_state != LoopState::MergeGated || run.failure.is_some() {
         return Ok(run);
     }
 

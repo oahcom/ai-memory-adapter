@@ -4,9 +4,9 @@ use ai_memory_adapter::loop_driver::{
     EventEnvelope, LoopDriver, ProcessingState, Role, StatePacket,
 };
 use ai_memory_adapter::sandbox_broker::{
-    evaluate_publish, plan_with_ports, record_approved_plan, AuthoritySnapshot, BrokerErrorCode,
-    GitHubPort, MemoryGitHubPort, MemoryWorkItemPort, PublishAction, PublishDecision,
-    PublishRequest, WorkItemPort,
+    evaluate_publish, plan_with_ports, record_advisory_precheck_plan, AuthoritySnapshot,
+    BrokerErrorCode, GitHubPort, MemoryGitHubPort, MemoryWorkItemPort, PublishAction,
+    PublishDecision, PublishRequest, WorkItemPort,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
@@ -243,7 +243,7 @@ fn decision_request_enforces_deadline_and_receipt_binding() {
 }
 
 #[test]
-fn broker_approves_only_a_fully_fenced_request() {
+fn local_precheck_accepts_only_a_fully_fenced_snapshot() {
     let request = request();
     let snapshot = snapshot();
 
@@ -254,7 +254,7 @@ fn broker_approves_only_a_fully_fenced_request() {
 }
 
 #[test]
-fn broker_fail_closed_matrix_covers_all_rejection_conditions() {
+fn local_precheck_fails_closed_for_all_rejection_conditions() {
     let now = timestamp().timestamp();
 
     let mut state = snapshot();
@@ -370,29 +370,11 @@ fn broker_fail_closed_matrix_covers_all_rejection_conditions() {
 }
 
 #[test]
-fn broker_ports_issue_monotonic_tokens_and_preserve_old_token_fencing() {
+fn memory_work_item_port_only_reads_preexisting_authority_evidence() {
     let mut work_items = MemoryWorkItemPort::default();
-    work_items.insert(snapshot());
-
-    let first = work_items
-        .issue_token("WI-001", "worker-1", timestamp().timestamp() + 600)
-        .expect("first token");
-    let second = work_items
-        .issue_token("WI-001", "worker-2", timestamp().timestamp() + 900)
-        .expect("second token");
-
-    assert_eq!(first.value, 6);
-    assert_eq!(second.value, 7);
-
-    let current = work_items.snapshot("WI-001").expect("current snapshot");
-    let mut old_request = request();
-    old_request.fencing_token = first.value;
-    assert_rejected(
-        &old_request,
-        &current,
-        timestamp().timestamp(),
-        BrokerErrorCode::FencingSuperseded,
-    );
+    let seeded = snapshot();
+    work_items.insert(seeded.clone());
+    assert_eq!(work_items.snapshot("WI-001").unwrap(), seeded);
 }
 
 #[test]
@@ -402,14 +384,14 @@ fn approved_plan_recording_is_inert_and_idempotent() {
     let mut github = MemoryGitHubPort::default();
 
     assert_eq!(github.plan_count(), 0);
-    assert!(record_approved_plan(&decision, &mut github).is_ok());
+    assert!(record_advisory_precheck_plan(&decision, &mut github).is_ok());
     assert_eq!(github.plan_count(), 1);
 
-    let duplicate = record_approved_plan(&decision, &mut github);
+    let duplicate = record_advisory_precheck_plan(&decision, &mut github);
     assert!(duplicate.is_err());
     assert_eq!(github.plan_count(), 1);
 
     let rejected = PublishDecision::Rejected(BrokerErrorCode::LeaseExpired);
-    assert!(record_approved_plan(&rejected, &mut github).is_ok());
+    assert!(record_advisory_precheck_plan(&rejected, &mut github).is_ok());
     assert_eq!(github.plan_count(), 1);
 }
