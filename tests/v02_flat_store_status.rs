@@ -103,22 +103,22 @@ fn flat_v02_store_status_persisted_not_found_and_restart_replay() {
         "work_item_id": wid, "session_id": sid,
         "idempotency_key": "unknown", "payload_digest": dig
     }));
-    assert_eq!(missing["data"]["status"], "NOT_FOUND");
+    assert_eq!(missing["result"]["status"], "NOT_FOUND");
 
     let first = store(&db.0, &wid, &sid, content, &prov, Some(&key), Some(&dig));
     assert_eq!(first["ok"], true);
-    let id = first["data"]["memory_id"].as_str().unwrap();
+    let id = first["result"]["memory_id"].as_str().unwrap();
 
     let status = request(&db.0, "get_store_status", json!({
         "work_item_id": wid, "session_id": sid,
         "idempotency_key": key, "payload_digest": dig
     }));
-    assert_eq!(status["data"]["status"], "PERSISTED");
-    assert_eq!(status["data"]["memory_id"], id);
-    assert_eq!(status["data"]["payload_digest"], dig);
+    assert_eq!(status["result"]["status"], "PERSISTED");
+    assert_eq!(status["result"]["memory_id"], id);
+    assert_eq!(status["result"]["payload_digest"], dig);
 
     let replay = store(&db.0, &wid, &sid, content, &prov, Some(&key), Some(&dig));
-    assert_eq!(replay["data"]["memory_id"], id);
+    assert_eq!(replay["result"]["memory_id"], id);
 }
 
 #[test]
@@ -143,7 +143,7 @@ fn flat_v02_idempotency_conflict_on_store_and_status() {
         "idempotency_key": key, "payload_digest": db_digest
     }));
     assert_eq!(status["ok"], true);
-    assert_eq!(status["data"]["status"], "IDEMPOTENCY_CONFLICT");
+    assert_eq!(status["result"]["status"], "IDEMPOTENCY_CONFLICT");
 }
 
 #[test]
@@ -159,7 +159,7 @@ fn flat_v02_store_without_idempotency_and_retrieve() {
     }));
     assert_eq!(result["ok"], true);
     assert!(
-        result["data"]["entries"]
+        result["result"]["entries"]
             .as_array()
             .unwrap()
             .iter()
@@ -185,5 +185,5 @@ fn flat_v02_scope_isolation_for_idempotency_key() {
     );
     assert_eq!(first["ok"], true);
     assert_eq!(second["ok"], true);
-    assert_ne!(first["data"]["memory_id"], second["data"]["memory_id"]);
+    assert_ne!(first["result"]["memory_id"], second["result"]["memory_id"]);
 }

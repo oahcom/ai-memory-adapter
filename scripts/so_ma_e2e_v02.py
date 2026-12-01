@@ -82,20 +82,20 @@ def run(binary, db, so_repo):
     w, s, p = context()
     c, key = "E2E persisted content", str(uuid.uuid4())
     d = digest(w, s, c, p, {})
-    assert status(binary, db, w, s, "unknown", d)["data"]["status"] == "NOT_FOUND"
+    assert status(binary, db, w, s, "unknown", d)["result"]["status"] == "NOT_FOUND"
     print("PASS T02")
 
     first = call_ma(binary, db, "store", payload(w, s, c, p, key, d))
-    assert first["ok"] and first["data"]["memory_id"]
-    mid = first["data"]["memory_id"]
+    assert first["ok"] and first["result"]["memory_id"]
+    mid = first["result"]["memory_id"]
     st = status(binary, db, w, s, key, d)
-    assert st["data"]["status"] == "PERSISTED"
-    assert st["data"]["memory_id"] == mid and st["data"]["payload_digest"] == d
+    assert st["result"]["status"] == "PERSISTED"
+    assert st["result"]["memory_id"] == mid and st["result"]["payload_digest"] == d
     print("PASS T03")
 
     replay = call_ma(binary, db, "store", payload(w, s, c, p, key, d))
-    assert replay["data"]["memory_id"] == mid
-    assert status(binary, db, w, s, key, d)["data"]["status"] == "PERSISTED"
+    assert replay["result"]["memory_id"] == mid
+    assert status(binary, db, w, s, key, d)["result"]["status"] == "PERSISTED"
     print("PASS T04")
 
     other = "different content"
@@ -103,22 +103,22 @@ def run(binary, db, so_repo):
     conflict = call_ma(binary, db, "store", payload(w, s, other, p, key, od))
     assert not conflict["ok"] and conflict["error"]["code"] == "IDEMPOTENCY_CONFLICT"
     st = status(binary, db, w, s, key, od)
-    assert st["ok"] and st["data"]["status"] == "IDEMPOTENCY_CONFLICT"
+    assert st["ok"] and st["result"]["status"] == "IDEMPOTENCY_CONFLICT"
     print("PASS T05")
 
     w2 = "wi_" + str(uuid.uuid4())
     d2 = digest(w2, s, c, p, {})
     second = call_ma(binary, db, "store", payload(w2, s, c, p, key, d2))
-    assert second["ok"] and second["data"]["memory_id"] != mid
+    assert second["ok"] and second["result"]["memory_id"] != mid
     print("PASS T06")
 
     found = call_ma(binary, db, "retrieve", {
         "work_item_id": w, "session_id": s, "query": c, "limit": 5})
-    assert any(x.get("content") == c for x in found["data"]["entries"])
+    assert any(x.get("content") == c for x in found["result"]["entries"])
     w3 = "wi_" + str(uuid.uuid4())
     absent = call_ma(binary, db, "retrieve", {
         "work_item_id": w3, "session_id": s, "query": c, "limit": 5})
-    assert not any(x.get("content") == c for x in absent["data"]["entries"])
+    assert not any(x.get("content") == c for x in absent["result"]["entries"])
     print("PASS T07")
 
     if so_repo:
@@ -155,7 +155,7 @@ def run(binary, db, so_repo):
         assert saved["ok"]
         entries = call_ma(binary, db, "retrieve", {
             "work_item_id": cw, "session_id": cs, "query": cc, "limit": 5})
-        assert any(x.get("content") == cc for x in entries["data"]["entries"])
+        assert any(x.get("content") == cc for x in entries["result"]["entries"])
     print("PASS T08")
 
 

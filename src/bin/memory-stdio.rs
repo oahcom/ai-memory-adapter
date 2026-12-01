@@ -777,7 +777,8 @@ fn is_typed_v2_request(operation: &str, payload: &Map<String, Value>) -> bool {
     match operation {
         "store" => payload.contains_key("scope") || payload.contains_key("memory"),
         "retrieve" => {
-            payload.contains_key("scope")
+            !payload.contains_key("work_item_id")
+                || payload.contains_key("scope")
                 || payload.contains_key("filter")
                 || payload.contains_key("receipt_request_id")
                 || payload.contains_key("memory_id")
