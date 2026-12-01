@@ -75,6 +75,15 @@
       "allowed_roles": [
         "FOLLOWUP"
       ]
+    },
+    "WI03-AUTHORITY-LIFECYCLE": {
+      "description": "WI-03 OpenFinding lifecycle event parsing, evidence validation, and deterministic state derivation; owner-authority persistence enforcement is explicitly deferred.",
+      "status": "ACTIVE",
+      "canonical_pr": 156,
+      "protocol_parent": null,
+      "allowed_roles": [
+        "CANONICAL"
+      ]
     }
   },
   "retired_candidates": [

@@ -4,6 +4,7 @@
 //! boundaries. They do not perform network or model operations.
 
 pub mod adapter;
+pub mod authority;
 pub mod broker_store;
 pub mod capability;
 pub mod context;
