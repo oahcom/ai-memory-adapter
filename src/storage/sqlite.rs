@@ -14,10 +14,7 @@ use uuid::Uuid;
 use super::sqlite_permissions::{prepare_database_path, secure_database_artifacts};
 use crate::adapter::{AdapterError, AdapterResult, MemoryAdapter, MemoryEntry, Query};
 use crate::context::injector::escape_context_content;
-use crate::{
-    adapter::typed::TypedStoreResult,
-    storage::receipts::{ReceiptWrite, CREATE_STORE_RECEIPTS, CREATE_TYPED_MEMORIES},
-};
+use crate::{adapter::typed::TypedStoreResult, storage::receipts::ReceiptWrite};
 
 /// SQLite implementation of MemoryAdapter.
 /// Maximum number of candidate records fetched from the database for scoring.
@@ -834,17 +831,9 @@ async fn initialize_schema(
             .await
             .map_err(|error| AdapterError::Storage(error.to_string()))?;
 
-        // v0.2 typed Store is independent of legacy and engineering memories.
-        // Create the referenced memory table before the receipt table.
-        sqlx::query(CREATE_TYPED_MEMORIES)
-            .execute(&mut *connection)
-            .await
-            .map_err(storage_error)?;
-
-        sqlx::query(CREATE_STORE_RECEIPTS)
-            .execute(&mut *connection)
-            .await
-            .map_err(storage_error)?;
+        // v0.2 typed-memory and receipt tables are created by the canonical
+        // schema DDL. Executing a second definition here would be silently
+        // skipped by IF NOT EXISTS and would desynchronise writer and schema.
 
         Ok::<(), AdapterError>(())
     }
@@ -948,6 +937,8 @@ impl SqliteStorage {
             .map_err(storage_error)?;
 
         let outcome: AdapterResult<TypedStoreResult> = async {
+            use sqlx::Row;
+
             let existing = sqlx::query(
                 "SELECT r.request_digest, r.scope_key, r.memory_id, m.content_hash
                  FROM store_receipts r
@@ -960,8 +951,6 @@ impl SqliteStorage {
             .map_err(storage_error)?;
 
             if let Some(row) = existing {
-                use sqlx::Row;
-
                 let old_digest: String = row.try_get("request_digest").map_err(storage_error)?;
                 let old_scope: String = row.try_get("scope_key").map_err(storage_error)?;
                 let old_memory_id: String = row.try_get("memory_id").map_err(storage_error)?;
@@ -984,26 +973,86 @@ impl SqliteStorage {
                 });
             }
 
-            let envelope_json = serde_json::to_string(&write.envelope)?;
             let created_at = &write.envelope.created_at;
 
-            sqlx::query(
-                "INSERT INTO typed_memories
-                 (memory_id, work_item_id, repository, kind, schema_version,
-                  content_hash, created_at, envelope_json)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            let kind = crate::storage::typed_memory::TypedMemoryKind::parse(
+                write.envelope.kind.as_str(),
             )
-            .bind(&write.envelope.memory_id)
+            .map_err(|e| AdapterError::Storage(e.to_string()))?;
+
+            let identity =
+                crate::storage::typed_memory::identity_key(kind, &write.envelope.payload)
+                    .map_err(|e| AdapterError::Storage(e.to_string()))?;
+
+            let verification_status = write
+                .envelope
+                .verification_status
+                .as_str()
+                .filter(|status| matches!(*status, "unverified" | "verified" | "rejected"))
+                .ok_or_else(|| {
+                    AdapterError::Storage(format!(
+                        "INVALID_VERIFICATION_STATUS: {:?}",
+                        write.envelope.verification_status
+                    ))
+                })?;
+
+            let existing_identity = sqlx::query(
+                "SELECT memory_id, content_hash
+                 FROM typed_memories
+                 WHERE work_item_id = ? AND repository = ? AND kind = ? AND identity_key = ?",
+            )
             .bind(&write.envelope.work_item_id)
             .bind(&write.repository)
             .bind(write.envelope.kind.as_str())
-            .bind(i64::from(write.envelope.schema_version))
-            .bind(&write.envelope.content_hash)
-            .bind(created_at)
-            .bind(envelope_json)
-            .execute(&mut *connection)
+            .bind(&identity)
+            .fetch_optional(&mut *connection)
             .await
             .map_err(storage_error)?;
+
+            let memory_id = if let Some(row) = existing_identity {
+                let existing_memory_id: String =
+                    row.try_get("memory_id").map_err(storage_error)?;
+                let existing_content_hash: String =
+                    row.try_get("content_hash").map_err(storage_error)?;
+
+                if existing_content_hash != write.envelope.content_hash {
+                    return Err(AdapterError::Storage(
+                        "IDENTITY_CONFLICT: logical identity already exists with a different content_hash"
+                            .into(),
+                    ));
+                }
+
+                existing_memory_id
+            } else {
+                let created_by_json = serde_json::to_string(&write.envelope.created_by)?;
+                let provenance_json = serde_json::to_string(&write.envelope.provenance)?;
+                let payload_json = serde_json::to_string(&write.envelope.payload)?;
+
+                sqlx::query(
+                    "INSERT INTO typed_memories (
+                        memory_id, work_item_id, repository, kind, identity_key,
+                        schema_version, content_hash, created_at, created_by_json,
+                        provenance_json, verification_status, payload_json
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&write.envelope.memory_id)
+                .bind(&write.envelope.work_item_id)
+                .bind(&write.repository)
+                .bind(write.envelope.kind.as_str())
+                .bind(&identity)
+                .bind(i64::from(write.envelope.schema_version))
+                .bind(&write.envelope.content_hash)
+                .bind(created_at)
+                .bind(created_by_json)
+                .bind(provenance_json)
+                .bind(verification_status)
+                .bind(payload_json)
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+                write.envelope.memory_id.clone()
+            };
 
             sqlx::query(
                 "INSERT INTO store_receipts
@@ -1013,14 +1062,14 @@ impl SqliteStorage {
             .bind(&write.request_id)
             .bind(&write.request_digest)
             .bind(&write.scope_key)
-            .bind(&write.envelope.memory_id)
+            .bind(&memory_id)
             .bind(created_at)
             .execute(&mut *connection)
             .await
             .map_err(storage_error)?;
 
             Ok(TypedStoreResult {
-                memory_id: write.envelope.memory_id.clone(),
+                memory_id,
                 request_id: write.request_id.clone(),
                 request_digest: write.request_digest.clone(),
                 scope_key: write.scope_key.clone(),

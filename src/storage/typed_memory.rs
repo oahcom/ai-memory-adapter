@@ -58,7 +58,7 @@ impl TypedMemoryKind {
         }
     }
 
-    fn parse(value: &str) -> Result<Self, TypedMemoryError> {
+    pub(crate) fn parse(value: &str) -> Result<Self, TypedMemoryError> {
         match value {
             "invariant" => Ok(Self::Invariant),
             "ruling" => Ok(Self::Ruling),
@@ -883,7 +883,10 @@ fn exact_anchor_id(payload: &Map<String, Value>) -> Result<String, TypedMemoryEr
     Ok(sha256(&restricted_jcs(&Value::Object(input))?))
 }
 
-fn identity_key(kind: TypedMemoryKind, payload: &Value) -> Result<String, TypedMemoryError> {
+pub(crate) fn identity_key(
+    kind: TypedMemoryKind,
+    payload: &Value,
+) -> Result<String, TypedMemoryError> {
     let p = object(payload, "payload")?;
     let single = match kind {
         TypedMemoryKind::Invariant => Some("invariant_id"),

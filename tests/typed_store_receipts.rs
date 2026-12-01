@@ -12,7 +12,11 @@ fn envelope(work_item_id: &str, content_hash: &str, logical_id: &str) -> TypedEn
         work_item_id: work_item_id.into(),
         kind: MemoryKind::OpenFinding,
         schema_version: 1,
-        content_hash: content_hash.into(),
+        content_hash: {
+            use sha2::{Digest, Sha256};
+
+            hex::encode(Sha256::digest(content_hash.as_bytes()))
+        },
         created_at: Utc::now().to_rfc3339(),
         created_by: json!({
             "session_id": "session-test",
@@ -29,8 +33,16 @@ fn write(request_id: &str, digest: &str, scope_key: &str, item: TypedEnvelope) -
         envelope: item,
         repository: "oahcom/ai-memory-adapter".into(),
         request_id: request_id.into(),
-        request_digest: digest.into(),
-        scope_key: scope_key.into(),
+        request_digest: {
+            use sha2::{Digest, Sha256};
+
+            hex::encode(Sha256::digest(digest.as_bytes()))
+        },
+        scope_key: {
+            use sha2::{Digest, Sha256};
+
+            hex::encode(Sha256::digest(scope_key.as_bytes()))
+        },
     }
 }
 
@@ -144,7 +156,7 @@ async fn cross_scope_request_id_reuse_is_rejected() {
 }
 
 #[tokio::test]
-async fn same_content_with_different_request_ids_is_saved_twice() {
+async fn same_logical_identity_with_different_request_ids_reuses_memory_and_saves_receipts() {
     let (db, _) = db().await;
     let a = db
         .store_with_receipt(write(
@@ -173,7 +185,21 @@ async fn same_content_with_different_request_ids_is_saved_twice() {
         .await
         .unwrap();
 
-    assert_ne!(a.memory_id, b.memory_id);
+    assert_eq!(a.memory_id, b.memory_id);
+
+    let receipt_a = db
+        .get_store_receipt("req-content-a")
+        .await
+        .unwrap()
+        .expect("first request receipt must exist");
+    let receipt_b = db
+        .get_store_receipt("req-content-b")
+        .await
+        .unwrap()
+        .expect("second request receipt must exist");
+
+    assert_ne!(receipt_a.request_id, receipt_b.request_id);
+    assert_eq!(receipt_a.memory_id, receipt_b.memory_id);
 }
 
 #[tokio::test]
