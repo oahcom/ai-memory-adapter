@@ -125,6 +125,101 @@ pub enum ProcessingState {
     Failed,
 }
 
+/// Explicit evidence required to authorize a ProcessingState transition.
+///
+/// These variants are evidence declarations, not cryptographic proofs. The
+/// caller remains responsible for verifying the underlying authority artifact.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProcessingStateGuard {
+    WorkItemValidated,
+    DagDependenciesSatisfied,
+    AuthoritativeLeaseIssued,
+    FencingValid,
+    ExecutionEvidenceSubmitted,
+    EvidenceVerified,
+    RetryableFailureCircuitClosed,
+    BackoffElapsedTokenUpdated,
+    BlockingConditionEstablished,
+    RevisionSuperseded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ProcessingStateTransitionError {
+    #[error("terminal processing state cannot transition")]
+    TerminalState,
+    #[error("processing state transition is not permitted")]
+    InvalidTransition,
+    #[error("processing state transition guard is not satisfied")]
+    GuardNotSatisfied,
+}
+
+impl ProcessingState {
+    /// Returns whether this state is terminal and cannot transition further.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed
+                | Self::Blocked
+                | Self::DeadLetter
+                | Self::Cancelled
+                | Self::Superseded
+                | Self::Failed
+        )
+    }
+
+    /// Validates one explicit state transition and returns the target state.
+    ///
+    /// This method does not mutate the source state or verify external evidence.
+    /// Callers must verify the authority artifact represented by `guard` before
+    /// requesting the transition.
+    pub fn transition(
+        &self,
+        to: Self,
+        guard: ProcessingStateGuard,
+    ) -> Result<Self, ProcessingStateTransitionError> {
+        if self.is_terminal() {
+            return Err(ProcessingStateTransitionError::TerminalState);
+        }
+
+        let required_guard = match (self, &to) {
+            (Self::Discovered, Self::Eligible) => {
+                ProcessingStateGuard::WorkItemValidated
+            }
+            (Self::Eligible, Self::Queued) => {
+                ProcessingStateGuard::DagDependenciesSatisfied
+            }
+            (Self::Queued, Self::Leased) => {
+                ProcessingStateGuard::AuthoritativeLeaseIssued
+            }
+            (Self::Leased, Self::Running) => ProcessingStateGuard::FencingValid,
+            (Self::Running, Self::EvidencePending) => {
+                ProcessingStateGuard::ExecutionEvidenceSubmitted
+            }
+            (Self::EvidencePending, Self::Completed) => {
+                ProcessingStateGuard::EvidenceVerified
+            }
+            (Self::Running, Self::RetryWait) => {
+                ProcessingStateGuard::RetryableFailureCircuitClosed
+            }
+            (Self::RetryWait, Self::Queued) => {
+                ProcessingStateGuard::BackoffElapsedTokenUpdated
+            }
+            (_, Self::Blocked) => {
+                ProcessingStateGuard::BlockingConditionEstablished
+            }
+            (_, Self::Superseded) => ProcessingStateGuard::RevisionSuperseded,
+            _ => return Err(ProcessingStateTransitionError::InvalidTransition),
+        };
+
+        if guard != required_guard {
+            return Err(ProcessingStateTransitionError::GuardNotSatisfied);
+        }
+
+        Ok(to)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedEvent {
     pub event_type: EventType,
