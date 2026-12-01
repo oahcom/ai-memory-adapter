@@ -389,6 +389,7 @@ fn authorize_request_inner(
             ));
         }
         "store" | "retrieve" => {}
+        "get_store_status" if !typed => {}
         _ => {
             return Err(CapabilityFailure::new(
                 "CAPABILITY_OPERATION_DENIED",
@@ -496,8 +497,8 @@ fn authorize_request_inner(
     }
 
     match (capability.role.as_str(), operation) {
-        ("Worker", "store" | "retrieve") => {}
-        ("Reviewer", "retrieve") => {}
+        ("Worker", "store" | "retrieve" | "get_store_status") => {}
+        ("Reviewer", "retrieve" | "get_store_status") => {}
         ("System", "store" | "retrieve") => {}
         _ => {
             return Err(CapabilityFailure::new(

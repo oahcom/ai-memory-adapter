@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use std::{collections::HashSet, path::Path, time::Duration};
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use sha2::Digest;
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
     Row, SqlitePool,
@@ -14,6 +15,86 @@ use uuid::Uuid;
 use super::sqlite_permissions::{prepare_database_path, secure_database_artifacts};
 use crate::adapter::{AdapterError, AdapterResult, MemoryAdapter, MemoryEntry, Query};
 use crate::context::injector::escape_context_content;
+
+/// Result of looking up a flat v0.2 store idempotency receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlatStoreStatus {
+    Persisted {
+        memory_id: Uuid,
+        operation_type: String,
+        payload_digest: String,
+    },
+    NotFound,
+    IdempotencyConflict,
+}
+
+/// Compute the SO-compatible canonical digest for a flat v0.2 store payload.
+///
+/// Object keys are recursively sorted by their UTF-8 bytes. JSON is compact,
+/// contains raw UTF-8, and has no BOM or trailing newline.
+pub fn compute_flat_v02_payload_digest(
+    work_item_id: &str,
+    session_id: &str,
+    content: &str,
+    provenance: &serde_json::Value,
+    metadata: &serde_json::Map<String, serde_json::Value>,
+) -> AdapterResult<String> {
+    let canonical_metadata = metadata
+        .iter()
+        .filter(|(key, _)| key.as_str() != "_so_contract")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<serde_json::Map<_, _>>();
+
+    let canonical_payload = serde_json::json!({
+        "content": content,
+        "metadata": canonical_metadata,
+        "provenance": {
+            "captured_at": provenance.get("captured_at").cloned().unwrap_or(serde_json::Value::Null),
+            "source_id": provenance.get("source_id").cloned().unwrap_or(serde_json::Value::Null),
+            "source_type": provenance.get("source_type").cloned().unwrap_or(serde_json::Value::Null),
+        },
+        "session_id": session_id,
+        "work_item_id": work_item_id,
+    });
+
+    let mut canonical_bytes = Vec::new();
+    write_canonical_json(&canonical_payload, &mut canonical_bytes)?;
+    Ok(hex::encode(sha2::Sha256::digest(&canonical_bytes)))
+}
+
+fn write_canonical_json(
+    value: &serde_json::Value,
+    output: &mut Vec<u8>,
+) -> Result<(), serde_json::Error> {
+    match value {
+        serde_json::Value::Object(object) => {
+            output.push(b'{');
+            let mut keys = object.keys().collect::<Vec<_>>();
+            keys.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+            for (index, key) in keys.into_iter().enumerate() {
+                if index != 0 {
+                    output.push(b',');
+                }
+                serde_json::to_writer(&mut *output, key)?;
+                output.push(b':');
+                write_canonical_json(&object[key], output)?;
+            }
+            output.push(b'}');
+        }
+        serde_json::Value::Array(items) => {
+            output.push(b'[');
+            for (index, item) in items.iter().enumerate() {
+                if index != 0 {
+                    output.push(b',');
+                }
+                write_canonical_json(item, output)?;
+            }
+            output.push(b']');
+        }
+        _ => serde_json::to_writer(output, value)?,
+    }
+    Ok(())
+}
 
 /// SQLite implementation of MemoryAdapter.
 /// Maximum number of candidate records fetched from the database for scoring.
@@ -299,6 +380,25 @@ async fn initialize_schema(
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_memories_last_accessed_id
              ON memories(last_accessed DESC, id DESC)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        // Flat v0.2 receipts are deliberately independent of the v0.1
+        // memory_idempotency request-receipt table.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS flat_store_idempotency (
+                scope TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                payload_digest TEXT NOT NULL,
+                operation_type TEXT NOT NULL DEFAULT 'store',
+                memory_id TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (scope, idempotency_key, payload_digest),
+                UNIQUE (scope, idempotency_key),
+                FOREIGN KEY(memory_id) REFERENCES memories(id) ON DELETE CASCADE
+            )",
         )
         .execute(&mut *connection)
         .await
@@ -1293,6 +1393,182 @@ impl SqliteStorage {
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// Persist a flat v0.2 memory and its scope-scoped idempotency receipt.
+    ///
+    /// The scope is the unambiguous JSON encoding of
+    /// `(work_item_id, session_id)`. This receipt mechanism is independent of
+    /// the v0.1 `memory_idempotency` table.
+    pub async fn store_flat_v02_idempotent(
+        &self,
+        entry: MemoryEntry,
+        idempotency_key: &str,
+        payload_digest: &str,
+    ) -> AdapterResult<Uuid> {
+        entry.validate()?;
+        let work_item_id = entry.work_item_id.as_deref().ok_or_else(|| {
+            AdapterError::Validation("idempotent store requires work_item_id".into())
+        })?;
+
+        if idempotency_key.trim().is_empty() || idempotency_key.len() > 128 {
+            return Err(AdapterError::Validation(
+                "idempotency_key must be non-empty and at most 128 bytes".into(),
+            ));
+        }
+        if !is_canonical_sha256_digest(payload_digest) {
+            return Err(AdapterError::Validation(
+                "payload_digest must be exactly 64 lowercase hexadecimal characters".into(),
+            ));
+        }
+
+        let scope = serde_json::to_string(&(work_item_id, entry.session_id.as_str()))?;
+        let mut connection = self.pool.acquire().await.map_err(storage_error)?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+        let operation = async {
+            let prior = sqlx::query(
+                "SELECT payload_digest, memory_id
+                 FROM flat_store_idempotency
+                 WHERE scope = ? AND idempotency_key = ?",
+            )
+            .bind(&scope)
+            .bind(idempotency_key)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            if let Some(row) = prior {
+                let prior_digest: String = row.try_get("payload_digest").map_err(storage_error)?;
+                if !is_canonical_sha256_digest(&prior_digest) || prior_digest != payload_digest {
+                    return Err(AdapterError::Validation("IDEMPOTENCY_CONFLICT".into()));
+                }
+                let memory_id: String = row.try_get("memory_id").map_err(storage_error)?;
+                return Uuid::parse_str(&memory_id).map_err(|error| {
+                    AdapterError::Storage(format!("invalid flat receipt UUID: {error}"))
+                });
+            }
+
+            let embedding_json = entry
+                .embedding
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let metadata_json = serde_json::to_string(&entry.metadata)?;
+            let content_hash = crate::storage::content_hash::content_hash(&entry.content);
+
+            sqlx::query(
+                "INSERT INTO memories
+                    (id, session_id, work_item_id, content, content_hash,
+                     embedding_json, metadata_json, created_at, access_count,
+                     last_accessed)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(entry.id.to_string())
+            .bind(&entry.session_id)
+            .bind(&entry.work_item_id)
+            .bind(&entry.content)
+            .bind(content_hash)
+            .bind(embedding_json)
+            .bind(metadata_json)
+            .bind(entry.created_at.to_rfc3339_opts(SecondsFormat::Nanos, true))
+            .bind(entry.access_count)
+            .bind(
+                entry
+                    .last_accessed
+                    .to_rfc3339_opts(SecondsFormat::Nanos, true),
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            sqlx::query(
+                "INSERT INTO flat_store_idempotency
+                    (scope, idempotency_key, payload_digest, operation_type,
+                     memory_id, created_at)
+                 VALUES (?, ?, ?, 'store', ?, ?)",
+            )
+            .bind(&scope)
+            .bind(idempotency_key)
+            .bind(payload_digest)
+            .bind(entry.id.to_string())
+            .bind(Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true))
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            Ok(entry.id)
+        }
+        .await;
+
+        match operation {
+            Ok(memory_id) => {
+                sqlx::query("COMMIT")
+                    .execute(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+                Ok(memory_id)
+            }
+            Err(error) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Look up a flat v0.2 store receipt without exposing a memory ID on
+    /// conflicts.
+    pub async fn get_flat_store_status(
+        &self,
+        work_item_id: &str,
+        session_id: &str,
+        idempotency_key: &str,
+        payload_digest: &str,
+    ) -> AdapterResult<FlatStoreStatus> {
+        if work_item_id.trim().is_empty()
+            || session_id.trim().is_empty()
+            || idempotency_key.trim().is_empty()
+        {
+            return Err(AdapterError::Validation(
+                "work_item_id, session_id, and idempotency_key must be non-empty".into(),
+            ));
+        }
+
+        let scope = serde_json::to_string(&(work_item_id, session_id))?;
+        let row = sqlx::query(
+            "SELECT payload_digest, operation_type, memory_id
+             FROM flat_store_idempotency
+             WHERE scope = ? AND idempotency_key = ?",
+        )
+        .bind(scope)
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_error)?;
+
+        let Some(row) = row else {
+            return Ok(FlatStoreStatus::NotFound);
+        };
+
+        let stored_digest: String = row.try_get("payload_digest").map_err(storage_error)?;
+        if !is_canonical_sha256_digest(payload_digest) || stored_digest != payload_digest {
+            return Ok(FlatStoreStatus::IdempotencyConflict);
+        }
+
+        let operation_type: String = row.try_get("operation_type").map_err(storage_error)?;
+        let memory_id: String = row.try_get("memory_id").map_err(storage_error)?;
+        let memory_id = Uuid::parse_str(&memory_id).map_err(|error| {
+            AdapterError::Storage(format!("invalid flat receipt UUID: {error}"))
+        })?;
+
+        Ok(FlatStoreStatus::Persisted {
+            memory_id,
+            operation_type,
+            payload_digest: stored_digest,
+        })
     }
 
     /// Persist a v0.1 memory and its request receipt atomically.

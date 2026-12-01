@@ -12,7 +12,7 @@ pub use convergence::{
     AnchorReference, ConvergenceHistory, ConvergenceSnapshot, ConvergenceStore, DefectVector,
     FingerprintOccurrence, FingerprintSummary, FixRoundRecord, FuseEvent, FuseStateSnapshot,
 };
-pub use sqlite::SqliteStorage;
+pub use sqlite::{compute_flat_v02_payload_digest, FlatStoreStatus, SqliteStorage};
 pub use structured::{
     MemoryRole, PrincipalAuthenticator, StructuredMemory, StructuredMemoryStore,
     StructuredPrincipal, MAX_STRUCTURED_RECORDS, REVIEWER_POLICY_VERSION,
