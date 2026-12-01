@@ -91,6 +91,12 @@ impl<'a> ContextCompiler<'a> {
             return Err(AdapterError::Storage("work_item_id is required".to_owned()));
         }
 
+        if !request.include_metadata {
+            return Err(AdapterError::Storage(
+                "include_metadata=false is not supported".to_owned(),
+            ));
+        }
+
         let max_chars = if request.max_chars == 0 {
             DEFAULT_TYPED_CONTEXT_MAX_CHARS
         } else {
