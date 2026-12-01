@@ -1,8 +1,9 @@
 use ai_memory_adapter::review_context::{
-    compile_context, independent_identity, verify_context_hash, Anchor, AnchorKind, AuthorRole,
-    CompileOptions, ContextRecord, DeterministicCheck, EvidenceDocument, EvidenceSource,
-    FindingState, IsolationAttestation, RecordKind, ReviewContextError, ReviewContextInput,
-    ReviewIdentity, REVIEWER_POLICY_VERSION,
+    compile_context, independent_identity, recompute_session_attestation_hash, verify_context_hash,
+    verify_reviewer_session_attestation, Anchor, AnchorKind, AuthorRole, CompileOptions,
+    ContextRecord, DeterministicCheck, EvidenceDocument, EvidenceSource, FindingState,
+    IsolationAttestation, RecordKind, ReviewContextError, ReviewContextInput, ReviewIdentity,
+    ReviewerSessionAttestation, REVIEWER_POLICY_VERSION,
 };
 
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -28,6 +29,40 @@ fn isolation() -> IsolationAttestation {
         source_provenance_complete: true,
         filter_completed: true,
         result_complete: true,
+    }
+}
+
+fn attestation_for_head(head: &str) -> ReviewerSessionAttestation {
+    let mut attestation = ReviewerSessionAttestation {
+        reviewer_session_id: "reviewer-session".into(),
+        implementer_session_id: "implementer-session".into(),
+        reviewer_account_id: "reviewer-account".into(),
+        implementer_account_id: "implementer-account".into(),
+        new_session_requested: true,
+        session_created_by_new: true,
+        conversation_id: "reviewer-conversation".into(),
+        implementer_conversation_id: "implementer-conversation".into(),
+        reviewed_head_sha: head.into(),
+        context_hash: "context-binding-for-this-review".into(),
+        attestation_hash: String::new(),
+    };
+
+    attestation.attestation_hash =
+        recompute_session_attestation_hash(&attestation).expect("test attestation serializes");
+    attestation
+}
+
+fn attestation() -> ReviewerSessionAttestation {
+    attestation_for_head(HEAD)
+}
+
+fn repo_context_for_head(head: &str) -> EvidenceDocument {
+    EvidenceDocument {
+        content: "Read-only repository context at the reviewed commit".into(),
+        source: EvidenceSource::RepoContext,
+        source_ref: "git-show/HEAD/04-repo-context.md".into(),
+        base_sha: None,
+        head_sha: Some(head.into()),
     }
 }
 
@@ -67,6 +102,8 @@ fn input() -> ReviewContextInput {
             base_sha: Some(BASE.into()),
             head_sha: Some(HEAD.into()),
         },
+        repo_context: Some(repo_context_for_head(HEAD)),
+        session_attestation: Some(attestation()),
         checks: vec![DeterministicCheck {
             check_id: "ci-001".into(),
             kind: ai_memory_adapter::review_context::CheckKind::Ci,
@@ -404,4 +441,139 @@ fn independent_identity_requires_both_independent_bindings() {
     value.independent_session_created = false;
 
     assert!(!independent_identity(&value));
+}
+
+#[test]
+fn missing_repo_context_is_incomplete() {
+    let mut value = input();
+    value.repo_context = None;
+
+    assert_eq!(
+        compile(value).unwrap_err(),
+        ReviewContextError::MissingRepoContext
+    );
+}
+
+#[test]
+fn repo_context_head_mismatch_is_rejected() {
+    let mut value = input();
+    value.repo_context.as_mut().unwrap().head_sha = Some(BASE.into());
+
+    assert_eq!(
+        compile(value).unwrap_err(),
+        ReviewContextError::HeadShaMismatch
+    );
+}
+
+#[test]
+fn repo_context_counts_against_mandatory_budget() {
+    let baseline = compile(input()).unwrap();
+    assert!(baseline.findings.is_empty());
+
+    // The compiled mandatory budget includes the repository-context document.
+    // Reduce it by one character: no findings can be dropped to make it fit.
+    let max_chars = baseline.budget.used_chars.saturating_sub(1);
+    assert!(max_chars > 0);
+
+    let result = compile_context(
+        input(),
+        CompileOptions {
+            max_chars,
+            findings_open_only: false,
+            include_attempts: false,
+        },
+    );
+
+    assert_eq!(result.unwrap_err(), ReviewContextError::ContextTooLarge);
+}
+
+#[test]
+fn reviewer_sharing_context_with_implementer_is_not_independent() {
+    let mut shared_session = input();
+    shared_session
+        .session_attestation
+        .as_mut()
+        .unwrap()
+        .reviewer_session_id = "implementer-session".into();
+    let attestation = shared_session.session_attestation.as_mut().unwrap();
+    attestation.attestation_hash =
+        recompute_session_attestation_hash(attestation).expect("test attestation serializes");
+
+    assert_eq!(
+        compile(shared_session).unwrap_err(),
+        ReviewContextError::SharedSession
+    );
+
+    let mut shared_account = input();
+    shared_account
+        .session_attestation
+        .as_mut()
+        .unwrap()
+        .reviewer_account_id = "implementer-account".into();
+    let attestation = shared_account.session_attestation.as_mut().unwrap();
+    attestation.attestation_hash =
+        recompute_session_attestation_hash(attestation).expect("test attestation serializes");
+
+    assert_eq!(
+        compile(shared_account).unwrap_err(),
+        ReviewContextError::SharedAccount
+    );
+
+    let mut cross_mismatch = input();
+    cross_mismatch
+        .session_attestation
+        .as_mut()
+        .unwrap()
+        .reviewer_session_id = "different-reviewer-session".into();
+    let attestation = cross_mismatch.session_attestation.as_mut().unwrap();
+    attestation.attestation_hash =
+        recompute_session_attestation_hash(attestation).expect("test attestation serializes");
+
+    assert_eq!(
+        compile(cross_mismatch).unwrap_err(),
+        ReviewContextError::UnverifiedSessionCreation
+    );
+}
+
+#[test]
+fn attestation_rebound_to_new_head_required() {
+    let mut value = input();
+    value.session_attestation = Some(attestation_for_head(BASE));
+
+    assert_eq!(
+        compile(value).unwrap_err(),
+        ReviewContextError::HeadShaMismatch
+    );
+}
+
+#[test]
+fn repo_context_is_covered_by_context_hash() {
+    let context = compile(input()).unwrap();
+    assert_eq!(verify_context_hash(&context), Ok(()));
+
+    let mut tampered = context;
+    tampered.repo_context.content.push_str(" tampered");
+
+    assert_eq!(
+        verify_context_hash(&tampered),
+        Err(ReviewContextError::ContextHashMismatch)
+    );
+}
+
+#[test]
+fn session_attestation_hash_is_recomputed() {
+    let original = attestation();
+    assert_eq!(verify_reviewer_session_attestation(&original, HEAD), Ok(()));
+
+    let mut changed = original.clone();
+    changed.context_hash.push_str("-changed");
+
+    let recomputed =
+        recompute_session_attestation_hash(&changed).expect("test attestation serializes");
+
+    assert_ne!(original.attestation_hash, recomputed);
+    assert_eq!(
+        verify_reviewer_session_attestation(&changed, HEAD),
+        Err(ReviewContextError::ContextHashMismatch)
+    );
 }
