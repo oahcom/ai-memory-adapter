@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""End-to-end flat v0.2 memory-stdio contract tests."""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import uuid
+
+
+def digest(w, s, c, p, m):
+    value = {"work_item_id": w, "session_id": s, "content": c,
+             "provenance": p, "metadata": m}
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"),
+                     ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def call_ma(binary, db, op, payload):
+    req = {"contract_version": "0.2", "request_id": str(uuid.uuid4()),
+           "operation": op, "payload": payload}
+    env = os.environ.copy()
+    env.pop("MA_REQUIRE_CAPABILITY", None)
+    env.pop("MA_CAPABILITY_KEY_FILE", None)
+    result = subprocess.run(
+        [binary, "--db", db], input=json.dumps(req, ensure_ascii=False) + "\n",
+        text=True, capture_output=True, env=env, check=False)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.splitlines()[0])
+
+
+def context():
+    return ("wi_" + str(uuid.uuid4()), "session-" + str(uuid.uuid4()),
+            {"source_type": "execution_result", "source_id": "run-e2e",
+             "captured_at": "2026-11-30T12:00:00Z"})
+
+
+def payload(w, s, c, p, key=None, d=None):
+    result = {"work_item_id": w, "session_id": s, "content": c,
+              "provenance": p}
+    if key is not None:
+        result["idempotency_key"] = key
+    if d is not None:
+        result["payload_digest"] = d
+    return result
+
+
+def status(binary, db, w, s, key, d):
+    return call_ma(binary, db, "get_store_status", {
+        "work_item_id": w, "session_id": s,
+        "idempotency_key": key, "payload_digest": d})
+
+
+def run(binary, db, so_repo):
+    vectors = [
+        ("wi-001", "session-ascii-001", "Deploy completed successfully.",
+         {"source_type": "execution_result", "source_id": "run-001",
+          "captured_at": "2026-11-30T10:00:00Z"},
+         {"attempt": 1, "environment": "staging"},
+         "7a43a89b412497df045058a9f8dced8617514d63ad6580f06f9b350793a18aca"),
+        ("wi-中文-002", "session-zh-002", "已完成跨仓同步与验证。",
+         {"source_type": "user_instruction", "source_id": "指令-002",
+          "captured_at": "2026-11-30T10:01:00Z"},
+         {"说明": "确保 UTF-8 编码", "语言": "简体中文"},
+         "f7c4be01611aad49c59a8bb1234299ab04cfd4d364b56bf3f499735e80df0f23"),
+        ("wi-nested-003", "session-nested-003",
+         "Nested metadata canonicalization test.",
+         {"source_type": "external_reference", "source_id": "spec-003",
+          "captured_at": "2026-11-30T10:02:00Z"},
+         {"checks": [{"name": "digest", "passed": True},
+                     {"name": "receipt", "passed": False}],
+          "labels": ["storage", "consistency", "v0.2"],
+          "retry": {"count": 2, "enabled": True}},
+         "8fdc0ffa0934e17daa81a074d0eb013e85e549183961bc56eb208f33c5eb1160"),
+    ]
+    for w, s, c, p, m, expected in vectors:
+        assert digest(w, s, c, p, m) == expected
+    print("PASS T01")
+
+    w, s, p = context()
+    c, key = "E2E persisted content", str(uuid.uuid4())
+    d = digest(w, s, c, p, {})
+    assert status(binary, db, w, s, "unknown", d)["data"]["status"] == "NOT_FOUND"
+    print("PASS T02")
+
+    first = call_ma(binary, db, "store", payload(w, s, c, p, key, d))
+    assert first["ok"] and first["data"]["memory_id"]
+    mid = first["data"]["memory_id"]
+    st = status(binary, db, w, s, key, d)
+    assert st["data"]["status"] == "PERSISTED"
+    assert st["data"]["memory_id"] == mid and st["data"]["payload_digest"] == d
+    print("PASS T03")
+
+    replay = call_ma(binary, db, "store", payload(w, s, c, p, key, d))
+    assert replay["data"]["memory_id"] == mid
+    assert status(binary, db, w, s, key, d)["data"]["status"] == "PERSISTED"
+    print("PASS T04")
+
+    other = "different content"
+    od = digest(w, s, other, p, {})
+    conflict = call_ma(binary, db, "store", payload(w, s, other, p, key, od))
+    assert not conflict["ok"] and conflict["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+    st = status(binary, db, w, s, key, od)
+    assert st["ok"] and st["data"]["status"] == "IDEMPOTENCY_CONFLICT"
+    print("PASS T05")
+
+    w2 = "wi_" + str(uuid.uuid4())
+    d2 = digest(w2, s, c, p, {})
+    second = call_ma(binary, db, "store", payload(w2, s, c, p, key, d2))
+    assert second["ok"] and second["data"]["memory_id"] != mid
+    print("PASS T06")
+
+    found = call_ma(binary, db, "retrieve", {
+        "work_item_id": w, "session_id": s, "query": c, "limit": 5})
+    assert any(x.get("content") == c for x in found["data"]["entries"])
+    w3 = "wi_" + str(uuid.uuid4())
+    absent = call_ma(binary, db, "retrieve", {
+        "work_item_id": w3, "session_id": s, "query": c, "limit": 5})
+    assert not any(x.get("content") == c for x in absent["data"]["entries"])
+    print("PASS T07")
+
+    if so_repo:
+        sys.path.insert(0, so_repo)
+        from src.session_ops.memory_adapter_client import (
+            MemoryAdapterClient, MemoryProvenance)
+        client = MemoryAdapterClient(
+            [binary, "--db", db], contract_version="0.2",
+            timeout_seconds=20)
+        prov = MemoryProvenance(
+            source_type="execution_result", source_id="e2e-client",
+            captured_at="2026-11-30T12:00:00Z")
+        result = client.store(
+            work_item_id=w, session_id=s, content="client integration",
+            provenance=prov, idempotency_key="client-e2e")
+        client_status = client.get_store_status(
+            work_item_id=w, session_id=s, idempotency_key="client-e2e",
+            payload_digest=digest(
+                w, s, "client integration",
+                {"source_type": "execution_result", "source_id": "e2e-client",
+                 "captured_at": "2026-11-30T12:00:00Z"}, {}))
+        assert client_status.status == "PERSISTED"
+        assert client_status.memory_id == result.memory_id
+        entries = client.retrieve(
+            work_item_id=w, session_id=s, query="client integration", limit=5)
+        assert any(getattr(x, "content", None) == "client integration"
+                   for x in entries.entries)
+    else:
+        cw, cs, cp = context()
+        cc = "UTF-8 集成验证"
+        cd = digest(cw, cs, cc, cp, {})
+        saved = call_ma(binary, db, "store", payload(cw, cs, cc, cp,
+                                                       "utf8-e2e", cd))
+        assert saved["ok"]
+        entries = call_ma(binary, db, "retrieve", {
+            "work_item_id": cw, "session_id": cs, "query": cc, "limit": 5})
+        assert any(x.get("content") == cc for x in entries["data"]["entries"])
+    print("PASS T08")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", default="target/debug/memory-stdio")
+    parser.add_argument("--so-repo")
+    args = parser.parse_args()
+    binary = os.path.abspath(args.binary)
+    assert os.path.isfile(binary), binary
+    with tempfile.TemporaryDirectory(prefix="so-ma-v02-") as directory:
+        run(binary, os.path.join(directory, "e2e.sqlite3"), args.so_repo)
+
+
+if __name__ == "__main__":
+    main()
