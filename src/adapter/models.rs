@@ -926,59 +926,6 @@ impl TypedMemoryRecord {
     }
 }
 
-/// Request to store one typed memory record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoreTypedRequest {
-    pub work_item_id: String,
-    pub kind: TypedMemoryKind,
-    pub content_hash: String,
-    pub fields: TypedMemoryFields,
-    #[serde(default)]
-    pub idempotency_key: Option<String>,
-}
-
-impl StoreTypedRequest {
-    pub fn validate(&self) -> AdapterResult<()> {
-        if self.work_item_id.trim().is_empty() || self.work_item_id.len() > 128 {
-            return Err(AdapterError::Validation(
-                "work_item_id must be non-empty and at most 128 bytes".into(),
-            ));
-        }
-
-        if self.kind != self.fields.kind() {
-            return Err(AdapterError::Validation(
-                "kind does not match typed fields".into(),
-            ));
-        }
-
-        let hash = self.content_hash.strip_prefix("sha256:").ok_or_else(|| {
-            AdapterError::Validation("content_hash must use sha256: prefix".into())
-        })?;
-
-        if hash.len() != 64
-            || !hash
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        {
-            return Err(AdapterError::Validation(
-                "content_hash must contain a lowercase SHA-256 digest".into(),
-            ));
-        }
-
-        if self
-            .idempotency_key
-            .as_ref()
-            .is_some_and(|key| key.trim().is_empty() || key.len() > 256)
-        {
-            return Err(AdapterError::Validation(
-                "idempotency_key must be non-empty and at most 256 bytes".into(),
-            ));
-        }
-
-        self.fields.validate()
-    }
-}
-
 /// Result of storing a typed memory record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreTypedResponse {
@@ -1026,73 +973,6 @@ impl QueryTypedForCompileRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryTypedForCompileResponse {
     pub records: Vec<TypedMemoryRecord>,
-}
-
-/// Request for an anchor-bound finding lifecycle transition.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TransitionFindingRequest {
-    pub work_item_id: String,
-    pub finding_id: String,
-    pub expected_state: FindingState,
-    pub new_state: FindingState,
-    pub anchor_sha: String,
-    pub transition_id: String,
-    pub evidence_refs: Vec<String>,
-}
-
-impl TransitionFindingRequest {
-    pub fn validate(&self) -> AdapterResult<()> {
-        if self.work_item_id.trim().is_empty() || self.work_item_id.len() > 128 {
-            return Err(AdapterError::Validation(
-                "work_item_id must be non-empty and at most 128 bytes".into(),
-            ));
-        }
-
-        if self.finding_id.trim().is_empty() || self.finding_id.len() > 128 {
-            return Err(AdapterError::Validation(
-                "finding_id must be non-empty and at most 128 bytes".into(),
-            ));
-        }
-
-        if self.transition_id.trim().is_empty() || self.transition_id.len() > 256 {
-            return Err(AdapterError::Validation(
-                "transition_id must be non-empty and at most 256 bytes".into(),
-            ));
-        }
-
-        if !self.expected_state.permits_transition_to(self.new_state) {
-            return Err(AdapterError::Validation(format!(
-                "invalid Finding transition: {} -> {}",
-                self.expected_state.as_str(),
-                self.new_state.as_str()
-            )));
-        }
-
-        if !matches!(self.anchor_sha.len(), 40 | 64)
-            || !self
-                .anchor_sha
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        {
-            return Err(AdapterError::Validation(
-                "anchor_sha must be a canonical lowercase Git SHA".into(),
-            ));
-        }
-
-        if self.evidence_refs.is_empty()
-            || self.evidence_refs.len() > 64
-            || self
-                .evidence_refs
-                .iter()
-                .any(|value| value.trim().is_empty() || value.len() > 2048)
-        {
-            return Err(AdapterError::Validation(
-                "evidence_refs must contain between 1 and 64 non-empty references".into(),
-            ));
-        }
-
-        Ok(())
-    }
 }
 
 /// Result of an anchor-bound finding lifecycle transition.
@@ -1986,5 +1866,143 @@ impl MissingItem {
             self.reason.sort_order(),
             self.requirement.as_bytes().to_vec(),
         )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreTypedRequest {
+    pub work_item_id: String,
+    pub kind: TypedMemoryKind,
+    pub content_hash: String,
+    pub fields: TypedMemoryFields,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub memory_id: Option<String>,
+    #[serde(default = "default_typed_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub status: Option<MemoryStatus>,
+}
+
+fn default_typed_schema_version() -> u32 {
+    1
+}
+
+impl StoreTypedRequest {
+    pub fn validate(&self) -> AdapterResult<()> {
+        if self.work_item_id.trim().is_empty() || self.work_item_id.len() > 128 {
+            return Err(AdapterError::Validation(
+                "work_item_id must be non-empty and at most 128 bytes".into(),
+            ));
+        }
+        if self.kind != self.fields.kind() {
+            return Err(AdapterError::Validation(
+                "kind does not match typed fields".into(),
+            ));
+        }
+        if self.schema_version != 1 {
+            return Err(AdapterError::Validation(
+                "unsupported typed memory schema_version".into(),
+            ));
+        }
+        if self
+            .memory_id
+            .as_ref()
+            .is_some_and(|id| id.trim().is_empty() || id.len() > 128)
+        {
+            return Err(AdapterError::Validation(
+                "memory_id must be non-empty and at most 128 bytes".into(),
+            ));
+        }
+        let hash = self.content_hash.strip_prefix("sha256:").ok_or_else(|| {
+            AdapterError::Validation("content_hash must use sha256: prefix".into())
+        })?;
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(AdapterError::Validation(
+                "content_hash must contain a lowercase SHA-256 digest".into(),
+            ));
+        }
+        if self
+            .idempotency_key
+            .as_ref()
+            .is_some_and(|key| key.trim().is_empty() || key.len() > 256)
+        {
+            return Err(AdapterError::Validation(
+                "idempotency_key must be non-empty and at most 256 bytes".into(),
+            ));
+        }
+        self.fields.validate()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransitionFindingRequest {
+    pub work_item_id: String,
+    pub finding_id: String,
+    pub expected_state: FindingState,
+    pub new_state: FindingState,
+    pub anchor_sha: String,
+    pub transition_id: String,
+    pub evidence_refs: Vec<String>,
+    #[serde(default)]
+    pub expected_revision: i64,
+}
+
+impl TransitionFindingRequest {
+    pub fn validate(&self) -> AdapterResult<()> {
+        if self.work_item_id.trim().is_empty() || self.work_item_id.len() > 128 {
+            return Err(AdapterError::Validation(
+                "work_item_id must be non-empty and at most 128 bytes".into(),
+            ));
+        }
+        if self.finding_id.trim().is_empty() || self.finding_id.len() > 128 {
+            return Err(AdapterError::Validation(
+                "finding_id must be non-empty and at most 128 bytes".into(),
+            ));
+        }
+        if self.transition_id.trim().is_empty() || self.transition_id.len() > 256 {
+            return Err(AdapterError::Validation(
+                "transition_id must be non-empty and at most 256 bytes".into(),
+            ));
+        }
+        if self.expected_revision < 0 {
+            return Err(AdapterError::Validation(
+                "expected_revision must not be negative".into(),
+            ));
+        }
+        if !self.expected_state.permits_transition_to(self.new_state) {
+            return Err(AdapterError::Validation(format!(
+                "invalid Finding transition: {} -> {}",
+                self.expected_state.as_str(),
+                self.new_state.as_str()
+            )));
+        }
+        if !matches!(self.anchor_sha.len(), 40 | 64)
+            || !self
+                .anchor_sha
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(AdapterError::Validation(
+                "anchor_sha must be a canonical lowercase Git SHA".into(),
+            ));
+        }
+        if self.evidence_refs.is_empty()
+            || self.evidence_refs.len() > 64
+            || self
+                .evidence_refs
+                .iter()
+                .any(|value| value.trim().is_empty() || value.len() > 2048)
+        {
+            return Err(AdapterError::Validation(
+                "evidence_refs must contain between 1 and 64 non-empty references".into(),
+            ));
+        }
+        Ok(())
     }
 }

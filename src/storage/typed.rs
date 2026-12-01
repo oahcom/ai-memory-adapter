@@ -4,18 +4,17 @@
 // table. Compilation depends on `TypedMemoryStore`, not on `SqliteStorage`.
 
 use async_trait::async_trait;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::Serialize;
 use sqlx::{Row, SqlitePool};
+use uuid::Uuid;
 
-use crate::adapter::models::{
-    CheckArtifactFields, CompiledItem, DeterministicCheckResult, DiffArtifactFields, FindingState,
-    MemoryStatus, MissingItem, MissingReason, QueryTypedForCompileRequest,
+use crate::adapter::{
+    AdapterError, AdapterResult, CheckArtifactFields, CompileRole, DeterministicCheckResult,
+    DiffArtifactFields, FindingState, MemoryStatus, QueryTypedForCompileRequest,
     QueryTypedForCompileResponse, StoreTypedRequest, StoreTypedResponse, TransitionFindingRequest,
     TransitionFindingResponse, TypedMemoryFields, TypedMemoryKind, TypedMemoryRecord,
 };
-use crate::adapter::AdapterError;
-
-pub type AdapterResult<T> = Result<T, AdapterError>;
+use crate::context::compiler::TypedMemoryStore;
 
 const TYPED_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS typed_memories (
@@ -73,26 +72,6 @@ CREATE INDEX IF NOT EXISTS idx_typed_finding_transitions_finding_revision
     ON typed_finding_transitions(finding_id, revision);
 "#;
 
-/// Storage boundary used by the context compiler.
-///
-/// The compiler must accept this trait (or `dyn TypedMemoryStore`) rather than
-/// depending on `SqliteStorage`, allowing deterministic tests to provide an
-/// in-memory or fixture-backed implementation.
-#[async_trait]
-pub trait TypedMemoryStore: Send + Sync {
-    async fn store_typed(&self, request: StoreTypedRequest) -> AdapterResult<StoreTypedResponse>;
-
-    async fn query_typed_for_compile(
-        &self,
-        request: QueryTypedForCompileRequest,
-    ) -> AdapterResult<QueryTypedForCompileResponse>;
-
-    async fn transition_finding(
-        &self,
-        request: TransitionFindingRequest,
-    ) -> AdapterResult<TransitionFindingResponse>;
-}
-
 /// Ensure the additive typed-memory schema exists.
 ///
 /// Call this from the SQLite storage initialization path. The legacy schema is
@@ -109,399 +88,6 @@ pub async fn initialize_typed_schema(pool: &SqlitePool) -> AdapterResult<()> {
             .map_err(storage_error)?;
     }
     Ok(())
-}
-
-/// SQLite-backed typed-memory operations.
-///
-/// This implementation is deliberately separate from the compiler. The
-/// compiler sees only `TypedMemoryStore`.
-#[async_trait]
-impl TypedMemoryStore for super::SqliteStorage {
-    async fn store_typed(&self, request: StoreTypedRequest) -> AdapterResult<StoreTypedResponse> {
-        let request_json = serde_json::to_value(&request)?;
-        let record_value = request_json.get("record").cloned().ok_or_else(|| {
-            AdapterError::Validation("StoreTypedRequest.record is required".into())
-        })?;
-
-        let record: TypedMemoryRecord = serde_json::from_value(record_value)?;
-        validate_record(&record)?;
-
-        let canonical_json = canonical_json(&record)?;
-        let idempotency_key = optional_string(&request_json, "idempotency_key");
-        let content_hash = record.content_hash.clone();
-
-        let mut tx = self.pool().begin().await.map_err(storage_error)?;
-
-        if let Some(key) = idempotency_key.as_deref() {
-            if key.trim().is_empty() {
-                return Err(AdapterError::Validation(
-                    "idempotency_key must not be empty".into(),
-                ));
-            }
-
-            if let Some(row) = sqlx::query(
-                "SELECT content_hash, response_json
-                 FROM typed_memory_idempotency
-                 WHERE idempotency_key = ?",
-            )
-            .bind(key)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(storage_error)?
-            {
-                let previous_hash: String = row.try_get("content_hash").map_err(storage_error)?;
-                if previous_hash != content_hash {
-                    return Err(AdapterError::Conflict(
-                        "idempotency key was already used with different typed content".into(),
-                    ));
-                }
-
-                let response_json: String = row.try_get("response_json").map_err(storage_error)?;
-                let response = serde_json::from_str(&response_json)?;
-                tx.commit().await.map_err(storage_error)?;
-                return Ok(response);
-            }
-        }
-
-        if let Some(row) = sqlx::query(
-            "SELECT canonical_json
-             FROM typed_memories
-             WHERE memory_id = ? OR content_hash = ?
-             LIMIT 1",
-        )
-        .bind(&record.memory_id)
-        .bind(&content_hash)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage_error)?
-        {
-            let existing: String = row.try_get("canonical_json").map_err(storage_error)?;
-            if existing != canonical_json {
-                return Err(AdapterError::Conflict(
-                    "typed memory identity or content hash conflicts with different canonical content"
-                        .into(),
-                ));
-            }
-        } else {
-            sqlx::query(
-                "INSERT INTO typed_memories
-                 (memory_id, work_item_id, memory_type, schema_version,
-                  content_json, status_json, content_hash, canonical_json)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&record.memory_id)
-            .bind(&record.work_item_id)
-            .bind(serde_json::to_string(&record.memory_type)?)
-            .bind(i64::from(record.schema_version))
-            .bind(serde_json::to_string(&record.content)?)
-            .bind(serde_json::to_string(&record.status)?)
-            .bind(&record.content_hash)
-            .bind(&canonical_json)
-            .execute(&mut *tx)
-            .await
-            .map_err(storage_error)?;
-        }
-
-        let response_value = serde_json::json!({
-            "record": record,
-            "inserted": true,
-            "replayed": false
-        });
-        let response: StoreTypedResponse =
-            serde_json::from_value(response_value.clone()).map_err(|error| {
-                AdapterError::Internal(format!("StoreTypedResponse contract mismatch: {error}"))
-            })?;
-
-        if let Some(key) = idempotency_key.as_deref() {
-            sqlx::query(
-                "INSERT INTO typed_memory_idempotency
-                 (idempotency_key, memory_id, content_hash, response_json)
-                 VALUES (?, ?, ?, ?)",
-            )
-            .bind(key)
-            .bind(&record.memory_id)
-            .bind(&content_hash)
-            .bind(serde_json::to_string(&response_value)?)
-            .execute(&mut *tx)
-            .await
-            .map_err(storage_error)?;
-        }
-
-        tx.commit().await.map_err(storage_error)?;
-        Ok(response)
-    }
-
-    async fn query_typed_for_compile(
-        &self,
-        request: QueryTypedForCompileRequest,
-    ) -> AdapterResult<QueryTypedForCompileResponse> {
-        let request_value = serde_json::to_value(&request)?;
-        let work_item_id = required_string(&request_value, "work_item_id")?;
-        let role = required_string(&request_value, "role")?;
-        let anchor_sha = optional_string(&request_value, "anchor_sha");
-        let include_types = request_value
-            .get("include_types")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-
-        if work_item_id.trim().is_empty() {
-            return Err(AdapterError::Validation(
-                "work_item_id must not be empty".into(),
-            ));
-        }
-
-        let rows = sqlx::query(
-            "SELECT memory_id, work_item_id, memory_type, schema_version,
-                    content_json, status_json, content_hash, canonical_json
-             FROM typed_memories
-             WHERE work_item_id = ?
-             ORDER BY memory_type ASC, content_hash ASC, memory_id ASC",
-        )
-        .bind(&work_item_id)
-        .fetch_all(self.pool())
-        .await
-        .map_err(storage_error)?;
-
-        let mut records = Vec::with_capacity(rows.len());
-
-        for row in rows {
-            let memory_id: String = row.try_get("memory_id").map_err(storage_error)?;
-            let row_work_item_id: String = row.try_get("work_item_id").map_err(storage_error)?;
-            let memory_type_json: String = row.try_get("memory_type").map_err(storage_error)?;
-            let schema_version: i64 = row.try_get("schema_version").map_err(storage_error)?;
-            let content_json: String = row.try_get("content_json").map_err(storage_error)?;
-            let status_json: String = row.try_get("status_json").map_err(storage_error)?;
-            let content_hash: String = row.try_get("content_hash").map_err(storage_error)?;
-
-            let memory_type: TypedMemoryKind = serde_json::from_str(&memory_type_json)?;
-            if !type_is_requested(&include_types, &memory_type)? {
-                continue;
-            }
-
-            let content: TypedMemoryFields = serde_json::from_str(&content_json)?;
-            let status: MemoryStatus = serde_json::from_str(&status_json)?;
-
-            let record_value = serde_json::json!({
-                "memory_id": memory_id,
-                "work_item_id": row_work_item_id,
-                "memory_type": memory_type,
-                "schema_version": u32::try_from(schema_version).map_err(|_| {
-                    AdapterError::Storage("invalid stored schema_version".into())
-                })?,
-                "content": content,
-                "status": status,
-                "content_hash": content_hash
-            });
-
-            let record: TypedMemoryRecord = serde_json::from_value(record_value)?;
-            validate_record(&record)?;
-
-            if !role_allows_record(&role, &record) {
-                continue;
-            }
-
-            if let Some(expected_anchor) = anchor_sha.as_deref() {
-                if !record_matches_anchor(&record, expected_anchor)? {
-                    continue;
-                }
-            }
-
-            records.push(record);
-        }
-
-        records.sort_by(|left, right| {
-            kind_order(&left.memory_type)
-                .cmp(&kind_order(&right.memory_type))
-                .then_with(|| {
-                    left.content_hash
-                        .as_bytes()
-                        .cmp(right.content_hash.as_bytes())
-                })
-                .then_with(|| left.memory_id.as_bytes().cmp(right.memory_id.as_bytes()))
-        });
-
-        let compiled_items: Vec<CompiledItem> = records
-            .iter()
-            .map(|record| {
-                let value = serde_json::json!({
-                    "memory_id": record.memory_id,
-                    "memory_type": record.memory_type,
-                    "schema_version": record.schema_version,
-                    "content": record.content,
-                    "content_hash": record.content_hash
-                });
-                serde_json::from_value(value).map_err(|error| {
-                    AdapterError::Internal(format!("CompiledItem contract mismatch: {error}"))
-                })
-            })
-            .collect::<AdapterResult<Vec<_>>>()?;
-
-        let missing_items = calculate_missing_items(&records, &request_value)?;
-        let complete = missing_items.is_empty();
-
-        let context_value = serde_json::json!({
-            "work_item_id": work_item_id,
-            "role": role,
-            "items": compiled_items,
-            "complete": complete,
-            "missing_items": missing_items
-        });
-
-        let response_value = serde_json::json!({
-            "context": context_value,
-            "items": compiled_items,
-            "missing_items": missing_items,
-            "complete": complete
-        });
-
-        serde_json::from_value(response_value).map_err(|error| {
-            AdapterError::Internal(format!(
-                "QueryTypedForCompileResponse contract mismatch: {error}"
-            ))
-        })
-    }
-
-    async fn transition_finding(
-        &self,
-        request: TransitionFindingRequest,
-    ) -> AdapterResult<TransitionFindingResponse> {
-        let value = serde_json::to_value(&request)?;
-        let finding_id = required_string(&value, "finding_id")?;
-        let transition_id = required_string(&value, "transition_id")?;
-        let work_item_id = required_string(&value, "work_item_id")?;
-        let expected_revision = required_i64(&value, "expected_revision")?;
-        let expected_state: FindingState = deserialize_field(&value, "expected_state")?;
-        let new_state: FindingState = deserialize_field(&value, "new_state")?;
-        let evidence_refs = value
-            .get("evidence_refs")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!([]));
-
-        if finding_id.trim().is_empty()
-            || transition_id.trim().is_empty()
-            || work_item_id.trim().is_empty()
-            || expected_revision < 0
-        {
-            return Err(AdapterError::Validation(
-                "finding transition identifiers and revision are invalid".into(),
-            ));
-        }
-
-        validate_finding_transition(&expected_state, &new_state, &evidence_refs)?;
-
-        let mut tx = self.pool().begin().await.map_err(storage_error)?;
-
-        if let Some(row) = sqlx::query(
-            "SELECT response_json FROM typed_finding_transitions
-             WHERE transition_id = ?",
-        )
-        .bind(&transition_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage_error)?
-        {
-            let response_json: String = row.try_get("response_json").map_err(storage_error)?;
-            let response = serde_json::from_str(&response_json)?;
-            tx.commit().await.map_err(storage_error)?;
-            return Ok(response);
-        }
-
-        let state_row = sqlx::query(
-            "SELECT work_item_id, state_json, revision
-             FROM typed_finding_state
-             WHERE finding_id = ?",
-        )
-        .bind(&finding_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage_error)?
-        .ok_or_else(|| AdapterError::NotFound(format!("finding state not found: {finding_id}")))?;
-
-        let stored_work_item: String = state_row.try_get("work_item_id").map_err(storage_error)?;
-        let stored_state_json: String = state_row.try_get("state_json").map_err(storage_error)?;
-        let stored_revision: i64 = state_row.try_get("revision").map_err(storage_error)?;
-        let stored_state: FindingState = serde_json::from_str(&stored_state_json)?;
-
-        if stored_work_item != work_item_id
-            || stored_state != expected_state
-            || stored_revision != expected_revision
-        {
-            return Err(AdapterError::Conflict(
-                "finding state or revision changed before transition".into(),
-            ));
-        }
-
-        verify_transition_evidence(
-            &mut tx,
-            &finding_id,
-            &work_item_id,
-            &new_state,
-            &evidence_refs,
-        )
-        .await?;
-
-        let next_revision = expected_revision
-            .checked_add(1)
-            .ok_or_else(|| AdapterError::Storage("finding revision overflow".into()))?;
-
-        let changed = sqlx::query(
-            "UPDATE typed_finding_state
-             SET state_json = ?, revision = ?, updated_at = CURRENT_TIMESTAMP
-             WHERE finding_id = ? AND work_item_id = ?
-               AND state_json = ? AND revision = ?",
-        )
-        .bind(serde_json::to_string(&new_state)?)
-        .bind(next_revision)
-        .bind(&finding_id)
-        .bind(&work_item_id)
-        .bind(&stored_state_json)
-        .bind(expected_revision)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage_error)?
-        .rows_affected();
-
-        if changed != 1 {
-            return Err(AdapterError::Conflict(
-                "finding compare-and-swap transition lost".into(),
-            ));
-        }
-
-        let response_value = serde_json::json!({
-            "finding_id": finding_id,
-            "state": new_state,
-            "revision": next_revision,
-            "transition_id": transition_id,
-            "replayed": false
-        });
-
-        let response: TransitionFindingResponse = serde_json::from_value(response_value.clone())
-            .map_err(|error| {
-                AdapterError::Internal(format!(
-                    "TransitionFindingResponse contract mismatch: {error}"
-                ))
-            })?;
-
-        sqlx::query(
-            "INSERT INTO typed_finding_transitions
-             (transition_id, finding_id, from_state, to_state,
-              revision, evidence_json, response_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&transition_id)
-        .bind(&finding_id)
-        .bind(stored_state_json)
-        .bind(serde_json::to_string(&new_state)?)
-        .bind(next_revision)
-        .bind(serde_json::to_string(&evidence_refs)?)
-        .bind(serde_json::to_string(&response_value)?)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage_error)?;
-
-        tx.commit().await.map_err(storage_error)?;
-        Ok(response)
-    }
 }
 
 fn validate_record(record: &TypedMemoryRecord) -> AdapterResult<()> {
@@ -853,4 +439,340 @@ fn validate_finding_transition(
     }
 
     Ok(())
+}
+
+#[async_trait]
+impl TypedMemoryStore for super::SqliteStorage {
+    async fn store_typed(&self, request: StoreTypedRequest) -> AdapterResult<StoreTypedResponse> {
+        request.validate()?;
+
+        let status = request.status.unwrap_or_else(|| match request.kind {
+            TypedMemoryKind::OpenFinding => MemoryStatus::Open,
+            TypedMemoryKind::Attempt => MemoryStatus::Started,
+            TypedMemoryKind::ExactAnchor
+            | TypedMemoryKind::DiffArtifact
+            | TypedMemoryKind::CheckArtifact => MemoryStatus::Current,
+            _ => MemoryStatus::Active,
+        });
+
+        let record = TypedMemoryRecord {
+            memory_id: request
+                .memory_id
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            work_item_id: request.work_item_id,
+            memory_type: request.kind,
+            schema_version: request.schema_version,
+            content: request.fields,
+            status,
+            content_hash: request.content_hash,
+        };
+        record.validate()?;
+        if record.stable_content_hash()? != record.content_hash {
+            return Err(AdapterError::Validation(
+                "content_hash does not match canonical typed content".into(),
+            ));
+        }
+
+        let canonical_json = canonical_json(&record)?;
+        let idempotency_key = request.idempotency_key;
+        let content_hash = record.content_hash.clone();
+        let mut tx = self.pool().begin().await.map_err(storage_error)?;
+
+        if let Some(key) = idempotency_key.as_deref() {
+            if let Some(row) = sqlx::query(
+                "SELECT content_hash, response_json
+                 FROM typed_memory_idempotency
+                 WHERE idempotency_key = ?",
+            )
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage_error)?
+            {
+                let previous_hash: String = row.try_get("content_hash").map_err(storage_error)?;
+                if previous_hash != content_hash {
+                    return Err(AdapterError::Conflict(
+                        "idempotency key was already used with different typed content".into(),
+                    ));
+                }
+                let response_json: String = row.try_get("response_json").map_err(storage_error)?;
+                let response = serde_json::from_str(&response_json)?;
+                tx.commit().await.map_err(storage_error)?;
+                return Ok(response);
+            }
+        }
+
+        let existing = sqlx::query(
+            "SELECT rowid AS record_id, canonical_json
+             FROM typed_memories
+             WHERE memory_id = ? OR content_hash = ?
+             LIMIT 1",
+        )
+        .bind(&record.memory_id)
+        .bind(&content_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+
+        let (record_id, inserted) = if let Some(row) = existing {
+            let existing_json: String = row.try_get("canonical_json").map_err(storage_error)?;
+            if existing_json != canonical_json {
+                return Err(AdapterError::Conflict(
+                    "typed memory identity or content hash conflicts with different canonical content"
+                        .into(),
+                ));
+            }
+            (row.try_get("record_id").map_err(storage_error)?, false)
+        } else {
+            let result = sqlx::query(
+                "INSERT INTO typed_memories
+                 (memory_id, work_item_id, memory_type, schema_version,
+                  content_json, status_json, content_hash, canonical_json)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&record.memory_id)
+            .bind(&record.work_item_id)
+            .bind(serde_json::to_string(&record.memory_type)?)
+            .bind(i64::from(record.schema_version))
+            .bind(serde_json::to_string(&record.content)?)
+            .bind(serde_json::to_string(&record.status)?)
+            .bind(&record.content_hash)
+            .bind(&canonical_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+            (result.last_insert_rowid(), true)
+        };
+
+        let response = StoreTypedResponse {
+            record_id,
+            work_item_id: record.work_item_id.clone(),
+            kind: record.memory_type,
+            content_hash: record.content_hash.clone(),
+            inserted,
+        };
+
+        if let Some(key) = idempotency_key.as_deref() {
+            sqlx::query(
+                "INSERT INTO typed_memory_idempotency
+                 (idempotency_key, memory_id, content_hash, response_json)
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(key)
+            .bind(&record.memory_id)
+            .bind(&content_hash)
+            .bind(serde_json::to_string(&response)?)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        }
+
+        tx.commit().await.map_err(storage_error)?;
+        Ok(response)
+    }
+
+    async fn query_typed_for_compile(
+        &self,
+        request: QueryTypedForCompileRequest,
+    ) -> AdapterResult<QueryTypedForCompileResponse> {
+        request.validate()?;
+
+        let rows = sqlx::query(
+            "SELECT memory_id, work_item_id, memory_type, schema_version,
+                    content_json, status_json, content_hash
+             FROM typed_memories
+             WHERE work_item_id = ?
+             ORDER BY memory_type ASC, content_hash ASC, memory_id ASC",
+        )
+        .bind(&request.work_item_id)
+        .fetch_all(self.pool())
+        .await
+        .map_err(storage_error)?;
+
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            let memory_id: String = row.try_get("memory_id").map_err(storage_error)?;
+            let work_item_id: String = row.try_get("work_item_id").map_err(storage_error)?;
+            let memory_type_json: String = row.try_get("memory_type").map_err(storage_error)?;
+            let schema_version: i64 = row.try_get("schema_version").map_err(storage_error)?;
+            let content_json: String = row.try_get("content_json").map_err(storage_error)?;
+            let status_json: String = row.try_get("status_json").map_err(storage_error)?;
+            let content_hash: String = row.try_get("content_hash").map_err(storage_error)?;
+
+            let memory_type: TypedMemoryKind = serde_json::from_str(&memory_type_json)?;
+            let content: TypedMemoryFields = serde_json::from_str(&content_json)?;
+            let status: MemoryStatus = serde_json::from_str(&status_json)?;
+            let record = TypedMemoryRecord {
+                memory_id,
+                work_item_id,
+                memory_type,
+                schema_version: u32::try_from(schema_version)
+                    .map_err(|_| AdapterError::Storage("invalid stored schema_version".into()))?,
+                content,
+                status,
+                content_hash,
+            };
+            record.validate()?;
+
+            let role_allows = match request.role {
+                CompileRole::Reviewer => matches!(
+                    record.memory_type,
+                    TypedMemoryKind::Invariant
+                        | TypedMemoryKind::Ruling
+                        | TypedMemoryKind::ExactAnchor
+                        | TypedMemoryKind::DiffArtifact
+                        | TypedMemoryKind::CheckArtifact
+                ),
+                CompileRole::Implementer => {
+                    !matches!(record.memory_type, TypedMemoryKind::AntiPattern)
+                }
+                CompileRole::Coordinator => true,
+            };
+            if !role_allows {
+                continue;
+            }
+
+            if let Some(anchor_sha) = request.anchor_sha.as_deref() {
+                if !record_matches_anchor(&record, anchor_sha)? {
+                    continue;
+                }
+            }
+            records.push(record);
+        }
+
+        records.sort_by(|left, right| {
+            kind_order(&left.memory_type)
+                .cmp(&kind_order(&right.memory_type))
+                .then_with(|| {
+                    left.content_hash
+                        .as_bytes()
+                        .cmp(right.content_hash.as_bytes())
+                })
+                .then_with(|| left.memory_id.as_bytes().cmp(right.memory_id.as_bytes()))
+        });
+
+        Ok(QueryTypedForCompileResponse { records })
+    }
+
+    async fn transition_finding(
+        &self,
+        request: TransitionFindingRequest,
+    ) -> AdapterResult<TransitionFindingResponse> {
+        request.validate()?;
+        let finding_id = request.finding_id;
+        let transition_id = request.transition_id;
+        let work_item_id = request.work_item_id;
+        let expected_revision = request.expected_revision;
+        let expected_state = request.expected_state;
+        let new_state = request.new_state;
+        let evidence_refs = serde_json::json!(request.evidence_refs);
+
+        validate_finding_transition(&expected_state, &new_state, &evidence_refs)?;
+
+        let mut tx = self.pool().begin().await.map_err(storage_error)?;
+
+        if let Some(row) = sqlx::query(
+            "SELECT response_json FROM typed_finding_transitions
+             WHERE transition_id = ?",
+        )
+        .bind(&transition_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_error)?
+        {
+            let response_json: String = row.try_get("response_json").map_err(storage_error)?;
+            let response = serde_json::from_str(&response_json)?;
+            tx.commit().await.map_err(storage_error)?;
+            return Ok(response);
+        }
+
+        let state_row = sqlx::query(
+            "SELECT work_item_id, state_json, revision
+             FROM typed_finding_state
+             WHERE finding_id = ?",
+        )
+        .bind(&finding_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(|| AdapterError::NotFound(format!("finding state not found: {finding_id}")))?;
+
+        let stored_work_item: String = state_row.try_get("work_item_id").map_err(storage_error)?;
+        let stored_state_json: String = state_row.try_get("state_json").map_err(storage_error)?;
+        let stored_revision: i64 = state_row.try_get("revision").map_err(storage_error)?;
+        let stored_state: FindingState = serde_json::from_str(&stored_state_json)?;
+
+        if stored_work_item != work_item_id
+            || stored_state != expected_state
+            || stored_revision != expected_revision
+        {
+            return Err(AdapterError::Conflict(
+                "finding state or revision changed before transition".into(),
+            ));
+        }
+
+        verify_transition_evidence(
+            &mut tx,
+            &finding_id,
+            &work_item_id,
+            &new_state,
+            &evidence_refs,
+        )
+        .await?;
+
+        let next_revision = expected_revision
+            .checked_add(1)
+            .ok_or_else(|| AdapterError::Storage("finding revision overflow".into()))?;
+
+        let changed = sqlx::query(
+            "UPDATE typed_finding_state
+             SET state_json = ?, revision = ?, updated_at = CURRENT_TIMESTAMP
+             WHERE finding_id = ? AND work_item_id = ?
+               AND state_json = ? AND revision = ?",
+        )
+        .bind(serde_json::to_string(&new_state)?)
+        .bind(next_revision)
+        .bind(&finding_id)
+        .bind(&work_item_id)
+        .bind(&stored_state_json)
+        .bind(expected_revision)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_error)?
+        .rows_affected();
+
+        if changed != 1 {
+            return Err(AdapterError::Conflict(
+                "finding compare-and-swap transition lost".into(),
+            ));
+        }
+
+        let response = TransitionFindingResponse {
+            finding_id: finding_id.clone(),
+            previous_state: stored_state,
+            current_state: new_state,
+            changed: true,
+        };
+
+        let response_json = serde_json::to_string(&response)?;
+        sqlx::query(
+            "INSERT INTO typed_finding_transitions
+             (transition_id, finding_id, from_state, to_state,
+              revision, evidence_json, response_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&transition_id)
+        .bind(&finding_id)
+        .bind(serde_json::to_string(&expected_state)?)
+        .bind(serde_json::to_string(&new_state)?)
+        .bind(next_revision)
+        .bind(serde_json::to_string(&evidence_refs)?)
+        .bind(response_json)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+
+        tx.commit().await.map_err(storage_error)?;
+        Ok(response)
+    }
 }

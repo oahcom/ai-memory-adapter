@@ -12,34 +12,9 @@ use chrono::DateTime;
 use crate::adapter::{
     AdapterError, AdapterResult, CheckArtifactFields, CompileRole, CompiledContext, CompiledItem,
     DiffArtifactFields, ExactAnchorFields, MemoryStatus, MissingItem, MissingReason,
-    OpenFindingFields, TypedMemoryFields, TypedMemoryKind, TypedMemoryRecord,
+    OpenFindingFields, QueryTypedForCompileRequest, QueryTypedForCompileResponse,
+    TypedMemoryFields, TypedMemoryKind, TypedMemoryRecord,
 };
-
-/// The storage query used by the compiler.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueryTypedForCompileRequest {
-    pub work_item_id: String,
-    pub role: CompileRole,
-    pub anchor_sha: Option<String>,
-}
-
-/// The storage query result.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueryTypedForCompileResponse {
-    pub records: Vec<TypedMemoryRecord>,
-}
-
-/// Storage abstraction required by the compiler.
-///
-/// Implementations must scope results to `work_item_id`. The compiler checks
-/// that scope again and never relies on a concrete storage backend.
-#[async_trait]
-pub trait TypedMemoryStore: Send + Sync {
-    async fn query_typed_for_compile(
-        &self,
-        request: QueryTypedForCompileRequest,
-    ) -> AdapterResult<QueryTypedForCompileResponse>;
-}
 
 #[derive(Debug, Clone)]
 struct Candidate {
@@ -550,4 +525,24 @@ fn is_valid_check_shape(fields: &CheckArtifactFields) -> bool {
         && !fields.generated_by.trim().is_empty()
         && generated_at_is_utc
         && result_name == "passed"
+}
+
+/// The single storage abstraction consumed by the compiler and implemented by
+/// concrete storage backends. All methods share adapter::models DTOs.
+#[async_trait]
+pub trait TypedMemoryStore: Send + Sync {
+    async fn store_typed(
+        &self,
+        request: crate::adapter::StoreTypedRequest,
+    ) -> AdapterResult<crate::adapter::StoreTypedResponse>;
+
+    async fn query_typed_for_compile(
+        &self,
+        request: QueryTypedForCompileRequest,
+    ) -> AdapterResult<QueryTypedForCompileResponse>;
+
+    async fn transition_finding(
+        &self,
+        request: crate::adapter::TransitionFindingRequest,
+    ) -> AdapterResult<crate::adapter::TransitionFindingResponse>;
 }
