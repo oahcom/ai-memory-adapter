@@ -83,200 +83,9 @@ pub async fn compile(
     compile_at_anchor(store, work_item_id, role, None, budget_chars).await
 }
 
-/// Compile against an explicitly selected immutable anchor.
-pub async fn compile_at_anchor(
-    store: &dyn TypedMemoryStore,
-    work_item_id: &str,
-    role: CompileRole,
-    requested_anchor_sha: Option<&str>,
-    budget_chars: usize,
-) -> AdapterResult<CompiledContext> {
-    if work_item_id.trim().is_empty() {
-        return Err(AdapterError::Validation(
-            "work_item_id must not be empty".into(),
-        ));
-    }
-
-    if let Some(anchor) = requested_anchor_sha {
-        if !is_git_sha(anchor) {
-            return Err(AdapterError::Validation(
-                "anchor_sha must be a canonical lowercase Git SHA".into(),
-            ));
-        }
-    }
-
-    let response = store
-        .query_typed_for_compile(QueryTypedForCompileRequest {
-            work_item_id: work_item_id.to_owned(),
-            role,
-            anchor_sha: requested_anchor_sha.map(str::to_owned),
-        })
-        .await?;
-
-    let mut records = response.records;
-    if records
-        .iter()
-        .any(|record| record.work_item_id != work_item_id)
-    {
-        return Err(AdapterError::Storage(
-            "typed-memory store returned a record outside the requested work item".into(),
-        ));
-    }
-
-    records.retain(is_active_record);
-
-    // Establish the anchor before projecting any role-specific content.
-    let exact_anchors: Vec<(String, ExactAnchorFields)> = records
-        .iter()
-        .filter_map(|record| match &record.content {
-            TypedMemoryFields::ExactAnchor(fields) => {
-                Some((record.memory_id.clone(), fields.clone()))
-            }
-            _ => None,
-        })
-        .filter(|(_, fields)| {
-            requested_anchor_sha.map_or(true, |requested| fields.anchor_sha == requested)
-        })
-        .collect();
-
-    let selected_anchor = select_anchor(&exact_anchors, requested_anchor_sha);
-    let anchor_sha = selected_anchor
-        .as_ref()
-        .map(|(_, fields)| fields.anchor_sha.clone());
-
-    let mut missing_items = Vec::new();
-
-    if selected_anchor.is_none() {
-        missing_items.push(MissingItem {
-            memory_type: TypedMemoryKind::ExactAnchor,
-            item_id: None,
-            requirement: "A valid exact anchor for this work item is required".into(),
-            reason: if requested_anchor_sha.is_some() {
-                MissingReason::AnchorMismatch
-            } else {
-                MissingReason::NotFound
-            },
-        });
-    }
-
-    // Reviewer projection is applied to typed records before serialization.
-    // No Attempt or AntiPattern payload can enter this candidate set.
-    let mut projected: Vec<TypedMemoryRecord> = records
-        .into_iter()
-        .filter(|record| role_allows(role, record.memory_type))
-        .filter(|record| {
-            if record.memory_type == TypedMemoryKind::ExactAnchor {
-                return selected_anchor
-                    .as_ref()
-                    .map_or(false, |(id, _)| record.memory_id == *id);
-            }
-            true
-        })
-        .collect();
-
-    if role == CompileRole::Reviewer {
-        validate_reviewer_evidence(
-            &projected,
-            selected_anchor.as_ref().map(|(_, fields)| fields),
-            &mut missing_items,
-        );
-        projected.retain(|record| {
-            reviewer_record_is_valid(
-                record,
-                selected_anchor.as_ref().map(|(_, fields)| fields),
-            )
-        });
-    } else {
-        validate_requested_anchor_evidence(
-            &projected,
-            selected_anchor.as_ref().map(|(_, fields)| fields),
-            &mut missing_items,
-        );
-    }
-
-    // Sorting is stable and independent of storage return order. The N80
-    // record shape has no created_at or authority_class fields, so the
-    // deterministic available tie-breakers are kind, content hash and ID.
-    projected.sort_by(|left, right| {
-        kind_rank(left.memory_type)
-            .cmp(&kind_rank(right.memory_type))
-            .then_with(|| left.content_hash.cmp(&right.content_hash))
-            .then_with(|| left.memory_id.cmp(&right.memory_id))
-    });
-
-    let mut candidates = projected
-        .into_iter()
-        .map(Candidate::new)
-        .collect::<AdapterResult<Vec<_>>>()?;
-
-    candidates.sort_by(|left, right| {
-        kind_rank(left.item.memory_type)
-            .cmp(&kind_rank(right.item.memory_type))
-            .then_with(|| left.item.content_hash.cmp(&right.item.content_hash))
-            .then_with(|| left.item.memory_id.cmp(&right.item.memory_id))
-    });
-
-    let mut items = Vec::new();
-    let mut included_chars = 0usize;
-
-    for candidate in candidates {
-        let required = candidate.chars();
-        if required > budget_chars.saturating_sub(included_chars) {
-            missing_items.push(MissingItem {
-                memory_type: candidate.item.memory_type,
-                item_id: Some(candidate.item.memory_id.clone()),
-                requirement: "The complete serialized memory must fit the context budget"
-                    .into(),
-                reason: MissingReason::BudgetExceeded,
-            });
-            continue;
-        }
-
-        included_chars = included_chars.saturating_add(required);
-        items.push(candidate.item);
-    }
-
-    // An exact anchor excluded by the budget cannot be treated as available.
-    if selected_anchor.is_some()
-        && !items.iter().any(|item| {
-            item.memory_type == TypedMemoryKind::ExactAnchor
-                && anchor_sha.as_deref().map_or(false, |sha| {
-                    matches!(&item.content, TypedMemoryFields::ExactAnchor(fields)
-                        if fields.anchor_sha == sha)
-                })
-        })
-    {
-        missing_items.push(MissingItem {
-            memory_type: TypedMemoryKind::ExactAnchor,
-            item_id: selected_anchor.as_ref().map(|(id, _)| id.clone()),
-            requirement: "The selected exact anchor must be included in the compiled context"
-                .into(),
-            reason: MissingReason::BudgetExceeded,
-        });
-    }
-
-    sort_missing_items(&mut missing_items);
-    missing_items.dedup();
-
-    let complete = missing_items.is_empty();
-
-    Ok(CompiledContext {
-        work_item_id: work_item_id.to_owned(),
-        role,
-        anchor_sha,
-        items,
-        complete,
-        missing_items,
-        included_chars,
-        budget_chars,
-    })
-}
 
 fn is_active_record(record: &TypedMemoryRecord) -> bool {
-    serde_json::to_value(&record.status)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .map_or(false, |status| status == "active")
+    record.status.as_str() == "active"
 }
 
 fn role_allows(role: CompileRole, kind: TypedMemoryKind) -> bool {
@@ -305,7 +114,7 @@ fn select_anchor(
             is_git_sha(&fields.anchor_sha)
                 && is_git_sha(&fields.base_sha)
                 && is_git_sha(&fields.head_sha)
-                && requested.map_or(true, |sha| fields.anchor_sha == sha)
+                && requested.is_none_or(|sha| fields.anchor_sha == sha)
         })
         .cloned()
         .collect();
@@ -442,7 +251,7 @@ fn finding_is_open(fields: &OpenFindingFields) -> bool {
         && fields
             .resolution
             .as_ref()
-            .map_or(true, |resolution| resolution.trim().is_empty())
+            .is_none_or(|resolution| resolution.trim().is_empty())
 }
 
 
@@ -501,10 +310,10 @@ fn reviewer_record_is_valid(
         TypedMemoryFields::Invariant(_) | TypedMemoryFields::Ruling(_) => true,
         TypedMemoryFields::OpenFinding(fields) => finding_is_open(fields),
         TypedMemoryFields::ExactAnchor(fields) => {
-            anchor.map_or(false, |selected| fields.anchor_sha == selected.anchor_sha)
+            anchor.is_some_and(|selected| fields.anchor_sha == selected.anchor_sha)
         }
         TypedMemoryFields::DiffArtifact(fields) => {
-            anchor.map_or(false, |selected| valid_diff(fields, &selected.anchor_sha))
+            anchor.is_some_and(|selected| valid_diff(fields, &selected.anchor_sha))
         }
         TypedMemoryFields::CheckArtifact(fields) => {
             let Some(selected) = anchor else {
@@ -539,9 +348,7 @@ fn valid_diff(fields: &DiffArtifactFields, anchor_sha: &str) -> bool {
 }
 
 fn is_valid_check_shape(fields: &CheckArtifactFields) -> bool {
-    let result_name = serde_json::to_value(&fields.result)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned));
+    let result_name = fields.result.as_str();
 
     let exit_matches = match result_name.as_deref() {
         Some("passed") => fields.exit_code == 0,
@@ -570,5 +377,194 @@ fn is_valid_check_shape(fields: &CheckArtifactFields) -> bool {
 }
 
 fn sort_missing_items(items: &mut [MissingItem]) {
-    items.sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
+    items.sort_by_key(MissingItem::sort_key);
+}
+
+/// Compile against an explicitly selected immutable anchor.
+pub async fn compile_at_anchor(
+    store: &dyn TypedMemoryStore,
+    work_item_id: &str,
+    role: CompileRole,
+    requested_anchor_sha: Option<&str>,
+    budget_chars: usize,
+) -> AdapterResult<CompiledContext> {
+    if work_item_id.trim().is_empty() {
+        return Err(AdapterError::Validation(
+            "work_item_id must not be empty".into(),
+        ));
+    }
+
+    if let Some(anchor) = requested_anchor_sha {
+        if !is_git_sha(anchor) {
+            return Err(AdapterError::Validation(
+                "anchor_sha must be a canonical lowercase Git SHA".into(),
+            ));
+        }
+    }
+
+    let response = store
+        .query_typed_for_compile(QueryTypedForCompileRequest {
+            work_item_id: work_item_id.to_owned(),
+            role,
+            anchor_sha: requested_anchor_sha.map(str::to_owned),
+        })
+        .await?;
+
+    let mut records = response.records;
+    if records
+        .iter()
+        .any(|record| record.work_item_id != work_item_id)
+    {
+        return Err(AdapterError::Storage(
+            "typed-memory store returned a record outside the requested work item".into(),
+        ));
+    }
+
+    records.retain(is_active_record);
+
+    // Establish the anchor before projecting any role-specific content.
+    let exact_anchors: Vec<(String, ExactAnchorFields)> = records
+        .iter()
+        .filter_map(|record| match &record.content {
+            TypedMemoryFields::ExactAnchor(fields) => {
+                Some((record.memory_id.clone(), fields.clone()))
+            }
+            _ => None,
+        })
+        .filter(|(_, fields)| {
+            requested_anchor_sha.is_none_or(|requested| fields.anchor_sha == requested)
+        })
+        .collect();
+
+    let selected_anchor = select_anchor(&exact_anchors, requested_anchor_sha);
+    let anchor_sha = selected_anchor
+        .as_ref()
+        .map(|(_, fields)| fields.anchor_sha.clone());
+
+    let mut missing_items = Vec::new();
+
+    if selected_anchor.is_none() {
+        missing_items.push(MissingItem {
+            memory_type: TypedMemoryKind::ExactAnchor,
+            item_id: None,
+            requirement: "A valid exact anchor for this work item is required".into(),
+            reason: if requested_anchor_sha.is_some() {
+                MissingReason::AnchorMismatch
+            } else {
+                MissingReason::NotFound
+            },
+        });
+    }
+
+    // Reviewer projection is applied to typed records before serialization.
+    // No Attempt or AntiPattern payload can enter this candidate set.
+    let mut projected: Vec<TypedMemoryRecord> = records
+        .into_iter()
+        .filter(|record| role_allows(role, record.memory_type))
+        .filter(|record| {
+            if record.memory_type == TypedMemoryKind::ExactAnchor {
+                return selected_anchor
+                    .as_ref()
+                    .is_some_and(|(id, _)| record.memory_id == *id);
+            }
+            true
+        })
+        .collect();
+
+    if role == CompileRole::Reviewer {
+        validate_reviewer_evidence(
+            &projected,
+            selected_anchor.as_ref().map(|(_, fields)| fields),
+            &mut missing_items,
+        );
+        projected.retain(|record| {
+            reviewer_record_is_valid(
+                record,
+                selected_anchor.as_ref().map(|(_, fields)| fields),
+            )
+        });
+    } else {
+        validate_requested_anchor_evidence(
+            &projected,
+            selected_anchor.as_ref().map(|(_, fields)| fields),
+            &mut missing_items,
+        );
+    }
+
+    // Sorting is stable and independent of storage return order. The N80
+    // record shape has no created_at or authority_class fields, so the
+    // deterministic available tie-breakers are kind, content hash and ID.
+    projected.sort_by(|left, right| {
+        kind_rank(left.memory_type)
+            .cmp(&kind_rank(right.memory_type))
+            .then_with(|| left.content_hash.cmp(&right.content_hash))
+            .then_with(|| left.memory_id.cmp(&right.memory_id))
+    });
+
+    let mut candidates = projected
+        .into_iter()
+        .map(Candidate::new)
+        .collect::<AdapterResult<Vec<_>>>()?;
+
+    candidates.sort_by(|left, right| {
+        kind_rank(left.item.memory_type)
+            .cmp(&kind_rank(right.item.memory_type))
+            .then_with(|| left.item.content_hash.cmp(&right.item.content_hash))
+            .then_with(|| left.item.memory_id.cmp(&right.item.memory_id))
+    });
+
+    let mut items = Vec::new();
+    let mut included_chars = 0usize;
+
+    for candidate in candidates {
+        let required = candidate.chars();
+        if required > budget_chars.saturating_sub(included_chars) {
+            missing_items.push(MissingItem {
+                memory_type: candidate.item.memory_type,
+                item_id: Some(candidate.item.memory_id.clone()),
+                requirement: "The complete serialized memory must fit the context budget"
+                    .into(),
+                reason: MissingReason::BudgetExceeded,
+            });
+            continue;
+        }
+
+        included_chars = included_chars.saturating_add(required);
+        items.push(candidate.item);
+    }
+
+    // An exact anchor excluded by the budget cannot be treated as available.
+    if selected_anchor.is_some()
+        && !items.iter().any(|item| {
+            item.memory_type == TypedMemoryKind::ExactAnchor
+                && anchor_sha.as_deref().is_some_and(|sha| {
+                    matches!(&item.content, TypedMemoryFields::ExactAnchor(fields)
+                        if fields.anchor_sha == sha)
+                })
+        })
+    {
+        missing_items.push(MissingItem {
+            memory_type: TypedMemoryKind::ExactAnchor,
+            item_id: selected_anchor.as_ref().map(|(id, _)| id.clone()),
+            requirement: "The selected exact anchor must be included in the compiled context"
+                .into(),
+            reason: MissingReason::BudgetExceeded,
+        });
+    }
+
+    sort_missing_items(&mut missing_items);
+    missing_items.dedup();
+
+    let complete = missing_items.is_empty();
+
+    Ok(CompiledContext {
+        work_item_id: work_item_id.to_owned(),
+        role,
+        anchor_sha,
+        items,
+        complete,
+        missing_items,
+        included_chars,
+        budget_chars,
+    })
 }

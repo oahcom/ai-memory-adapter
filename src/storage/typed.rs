@@ -673,41 +673,6 @@ fn kind_order(kind: &TypedMemoryKind) -> u8 {
 }
 
 
-fn validate_finding_transition(
-    from: &FindingState,
-    to: &FindingState,
-    evidence_refs: &serde_json::Value,
-) -> AdapterResult<()> {
-    let edge_allowed = match (state_name(from).as_str(), state_name(to).as_str()) {
-        ("open", "acknowledged")
-        | ("open", "fixed")
-        | ("open", "rejected")
-        | ("open", "superseded")
-        | ("acknowledged", "fixed")
-        | ("acknowledged", "rejected")
-        | ("acknowledged", "superseded")
-        | ("fixed", "verified")
-        | ("verified", "reopened") => true,
-        _ => false,
-    };
-
-    if !edge_allowed {
-        return Err(AdapterError::Validation(
-            "finding transition edge is not permitted".into(),
-        ));
-    }
-
-    if matches!(state_name(to).as_str(), "fixed" | "verified" | "reopened") {
-        let refs = evidence_refs.as_array().map(Vec::as_slice).unwrap_or(&[]);
-        if refs.is_empty() {
-            return Err(AdapterError::Validation(
-                "finding transition requires evidence_refs".into(),
-            ));
-        }
-    }
-
-    Ok(())
-}
 
 fn state_name(state: &FindingState) -> String {
     serde_json::to_value(state)
@@ -871,7 +836,7 @@ fn calculate_missing_items(
         }
     }
 
-    missing.sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
+    missing.sort_by_key(MissingItem::sort_key);
     missing.dedup_by(|left, right| {
         left.memory_type == right.memory_type
             && left.item_id == right.item_id
@@ -880,4 +845,40 @@ fn calculate_missing_items(
     });
 
     Ok(missing)
+}
+
+fn validate_finding_transition(
+    from: &FindingState,
+    to: &FindingState,
+    evidence_refs: &serde_json::Value,
+) -> AdapterResult<()> {
+    let edge_allowed = matches!(
+        (state_name(from).as_str(), state_name(to).as_str()),
+        ("open", "acknowledged")
+            | ("open", "fixed")
+            | ("open", "rejected")
+            | ("open", "superseded")
+            | ("acknowledged", "fixed")
+            | ("acknowledged", "rejected")
+            | ("acknowledged", "superseded")
+            | ("fixed", "verified")
+            | ("verified", "reopened")
+    );
+
+    if !edge_allowed {
+        return Err(AdapterError::Validation(
+            "finding transition edge is not permitted".into(),
+        ));
+    }
+
+    if matches!(state_name(to).as_str(), "fixed" | "verified" | "reopened") {
+        let refs = evidence_refs.as_array().map(Vec::as_slice).unwrap_or(&[]);
+        if refs.is_empty() {
+            return Err(AdapterError::Validation(
+                "finding transition requires evidence_refs".into(),
+            ));
+        }
+    }
+
+    Ok(())
 }
