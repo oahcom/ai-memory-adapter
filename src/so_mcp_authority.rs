@@ -5,7 +5,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
+use std::{
+    collections::{BTreeSet, HashSet},
+    time::{SystemTime, UNIX_EPOCH},
+};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1689,4 +1692,177 @@ mod tests {
             Err(AuthorityError::Denied)
         );
     }
+}
+
+/// Signed non-publication evidence. The purpose is part of the JCS-signed payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PurposeEnvelope {
+    pub schema_version: String,
+    pub signature_domain: String,
+    pub issuer: String,
+    pub signer_identity: String,
+    pub key_id: String,
+    pub trust_root_version: u64,
+    pub signature_algorithm: String,
+    pub signature_purpose: String,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub audience: String,
+    pub claims: serde_json::Value,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPurposeEnvelope {
+    envelope: PurposeEnvelope,
+    digest: String,
+    verified_at: i64,
+}
+impl VerifiedPurposeEnvelope {
+    pub fn purpose(&self) -> &str {
+        &self.envelope.signature_purpose
+    }
+    pub fn issuer(&self) -> &str {
+        &self.envelope.issuer
+    }
+    pub fn signer_identity(&self) -> &str {
+        &self.envelope.signer_identity
+    }
+    pub fn audience(&self) -> &str {
+        &self.envelope.audience
+    }
+    pub fn claims(&self) -> &serde_json::Value {
+        &self.envelope.claims
+    }
+    pub fn expires_at(&self) -> i64 {
+        self.envelope.expires_at
+    }
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+    pub fn verified_at(&self) -> i64 {
+        self.verified_at
+    }
+    pub fn key_id(&self) -> &str {
+        &self.envelope.key_id
+    }
+}
+
+/// Verify an Ed25519 envelope for one exact purpose against an authenticated trust root.
+/// Publication receipt signatures cannot be replayed as principal or reviewer evidence.
+pub fn verify_purpose_envelope(
+    trust_root: &AuthenticatedTrustRoot,
+    envelope: PurposeEnvelope,
+    expected_purpose: &str,
+    expected_audience: &str,
+) -> Result<VerifiedPurposeEnvelope, AuthorityError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| AuthorityError::InvalidReceipt)?
+        .as_secs()
+        .try_into()
+        .map_err(|_| AuthorityError::InvalidReceipt)?;
+    verify_purpose_envelope_at(
+        trust_root,
+        envelope,
+        expected_purpose,
+        expected_audience,
+        now,
+    )
+}
+
+/// Deterministic verification seam for crate-internal tests and trusted internal callers.
+/// External callers must use `verify_purpose_envelope`, which reads the system clock.
+pub(crate) fn verify_purpose_envelope_at(
+    trust_root: &AuthenticatedTrustRoot,
+    envelope: PurposeEnvelope,
+    expected_purpose: &str,
+    expected_audience: &str,
+    now: i64,
+) -> Result<VerifiedPurposeEnvelope, AuthorityError> {
+    if !matches!(
+        expected_purpose,
+        "principal-assertion"
+            | "isolation-attestation"
+            | "reviewer-authorization"
+            | "provenance-attestation"
+    ) || envelope.signature_purpose != expected_purpose
+        || envelope.schema_version != "ma-purpose-envelope/v1"
+        || envelope.signature_domain != "MA-PURPOSE-ENVELOPE-V1"
+        || envelope.signature_algorithm != "Ed25519"
+        || envelope.trust_root_version != trust_root.version()
+        || envelope.audience != expected_audience
+        || envelope.issuer.trim().is_empty()
+        || envelope.signer_identity.trim().is_empty()
+        || envelope.issued_at > now
+        || envelope.expires_at <= now
+        || envelope.expires_at <= envelope.issued_at
+    {
+        return Err(AuthorityError::InvalidReceipt);
+    }
+    let root = trust_root.root();
+    let key = root
+        .keys
+        .iter()
+        .find(|key| {
+            key.issuer == envelope.issuer
+                && key.key_id == envelope.key_id
+                && key
+                    .purposes
+                    .iter()
+                    .any(|purpose| purpose == expected_purpose)
+        })
+        .ok_or(AuthorityError::InvalidReceipt)?;
+    if !root.issuers.contains(&envelope.issuer)
+        || envelope.issued_at < key.valid_from
+        || key
+            .valid_until
+            .is_some_and(|until| envelope.issued_at > until)
+        || key.revoked_at.is_some_and(|revoked| revoked <= now)
+        || key
+            .compromised_from
+            .is_some_and(|compromised| compromised <= envelope.issued_at)
+        || root.revocations.iter().any(|revocation| {
+            let effective = revocation
+                .compromise_effective_at
+                .unwrap_or(revocation.effective_time);
+            effective <= now
+                && ((revocation.identity_type == "KEY"
+                    && revocation.revoked_identity == envelope.key_id)
+                    || (revocation.identity_type == "PRINCIPAL"
+                        && revocation.revoked_identity == envelope.signer_identity))
+        })
+    {
+        return Err(AuthorityError::Denied);
+    }
+    let public_bytes = URL_SAFE_NO_PAD
+        .decode(&key.public_key)
+        .map_err(|_| AuthorityError::InvalidReceipt)?;
+    let public_array: [u8; 32] = public_bytes
+        .try_into()
+        .map_err(|_| AuthorityError::InvalidReceipt)?;
+    let verifying_key =
+        VerifyingKey::from_bytes(&public_array).map_err(|_| AuthorityError::InvalidReceipt)?;
+    let mut unsigned =
+        serde_json::to_value(&envelope).map_err(|_| AuthorityError::InvalidReceipt)?;
+    unsigned
+        .as_object_mut()
+        .ok_or(AuthorityError::InvalidReceipt)?
+        .remove("signature");
+    let bytes = serde_jcs::to_vec(&unsigned).map_err(|_| AuthorityError::InvalidReceipt)?;
+    let signature_bytes = URL_SAFE_NO_PAD
+        .decode(&envelope.signature)
+        .map_err(|_| AuthorityError::InvalidReceipt)?;
+    let signature =
+        Signature::from_slice(&signature_bytes).map_err(|_| AuthorityError::InvalidReceipt)?;
+    verifying_key
+        .verify(&bytes, &signature)
+        .map_err(|_| AuthorityError::InvalidReceipt)?;
+    let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(&bytes));
+    Ok(VerifiedPurposeEnvelope {
+        envelope,
+        digest,
+        verified_at: now,
+    })
 }

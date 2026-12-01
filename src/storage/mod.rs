@@ -14,8 +14,8 @@ pub use convergence::{
 };
 pub use sqlite::SqliteStorage;
 pub use structured::{
-    MemoryRole, StructuredMemory, StructuredMemoryStore, StructuredPrincipal,
-    MAX_STRUCTURED_RECORDS, REVIEWER_POLICY_VERSION,
+    MemoryRole, PrincipalAuthenticator, StructuredMemory, StructuredMemoryStore,
+    StructuredPrincipal, MAX_STRUCTURED_RECORDS, REVIEWER_POLICY_VERSION,
 };
 pub use typed_memory::{
     calculate_content_hash, StoreMemory, StoreReceipt, StoredTypedMemory, TypedMemoryEnvelope,

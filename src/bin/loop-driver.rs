@@ -16,11 +16,12 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 use ai_memory_adapter::{
+    capability::verify_typed_and_authenticate,
     context::compile::{CompileRequest, ContextCompiler},
     storage::{
         AuthorRole, ConvergenceSnapshot, ConvergenceStore, DefectVector, EngineeringMemory,
-        FuseStateSnapshot, MemoryTypeData, PullRequest, SourceType, SqliteStorage,
-        StructuredMemoryStore, StructuredPrincipal,
+        FuseStateSnapshot, MemoryTypeData, PrincipalAuthenticator, PullRequest, SourceType,
+        SqliteStorage, StructuredMemoryStore, StructuredPrincipal,
     },
 };
 
@@ -201,6 +202,40 @@ fn parse_args() -> Result<Config> {
 fn required_arg(args: &mut impl Iterator<Item = OsString>, option: &str) -> Result<OsString> {
     args.next()
         .with_context(|| format!("{option} requires a value"))
+}
+
+fn authenticate_structured_principal(
+    capability_value: &Value,
+    key: &[u8],
+    work_item_id: &str,
+    session_id: &str,
+    repository: &str,
+    expected_role: AuthorRole,
+    operation: &str,
+) -> Result<StructuredPrincipal> {
+    if session_id.trim().is_empty() || repository.trim().is_empty() {
+        bail!("independent event session and repository scope are required");
+    }
+    let request = json!({
+        "operation": operation,
+        "payload": { "scope": {
+            "work_item_id": work_item_id,
+            "session_id": session_id,
+            "repository": repository
+        } },
+        "capability": capability_value,
+    });
+    let verified = verify_typed_and_authenticate(&request, key)
+        .map_err(|failure| anyhow!("typed capability authentication failed: {}", failure.code))?;
+    let principal = PrincipalAuthenticator::from_verified_capability(&verified)
+        .map_err(|_| anyhow!("verified capability could not create principal"))?;
+    if principal.role() != expected_role
+        || !verified.permits_work_item(work_item_id)
+        || !verified.permits_session(session_id)
+    {
+        bail!("authenticated principal role or scope does not match requested operation");
+    }
+    Ok(principal)
 }
 
 fn role_for_event(event_type: &str) -> (AuthorRole, &'static str) {
@@ -563,7 +598,17 @@ async fn process(
 
     let work_result = async {
         let (role, _) = role_for_event(event.event_type.as_str());
-        let principal = StructuredPrincipal::new(role, true, true);
+        let capability_key = env::var("MA_CAPABILITY_HMAC_KEY")
+            .context("MA_CAPABILITY_HMAC_KEY is required; principal authentication fails closed")?;
+        let capability_name = if role == AuthorRole::Reviewer { "reviewer" } else { "worker" };
+        let capability_value = envelope.payload.get("capabilities")
+            .and_then(|value| value.get(capability_name))
+            .cloned()
+            .ok_or_else(|| anyhow!("signed {capability_name} capability is missing; principal authentication fails closed"))?;
+        let event_session_id = envelope.payload.get("session_id").and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow!("independent event session_id is required"))?;
+        let principal = authenticate_structured_principal(&capability_value, capability_key.as_bytes(), &event.common.work_item_id, event_session_id, &config.repo_name, role, "retrieve")?;
         let convergence_store = ConvergenceStore::new(&storage);
         let structured_store = StructuredMemoryStore::new(storage);
         let compiler = ContextCompiler::new(&structured_store);
@@ -654,7 +699,11 @@ async fn process(
             },
         };
 
-        let system_principal = StructuredPrincipal::new(AuthorRole::System, true, true);
+        let system_capability = envelope.payload.get("capabilities")
+            .and_then(|value| value.get("system"))
+            .cloned()
+            .ok_or_else(|| anyhow!("signed System capability is missing; system write fails closed"))?;
+        let system_principal = authenticate_structured_principal(&system_capability, capability_key.as_bytes(), &event.common.work_item_id, event_session_id, &config.repo_name, AuthorRole::System, "store")?;
         structured_store
             .insert(anchor, &system_principal)
             .await

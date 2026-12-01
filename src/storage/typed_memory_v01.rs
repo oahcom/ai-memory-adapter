@@ -847,35 +847,12 @@ impl SqliteStorage {
             }
 
             let existing = decode_memory(&row)?;
-            let receipt =
-                get_receipt_in_tx(&mut tx, &existing.work_item_id, &existing_hash).await?;
+            let receipt = get_receipt_by_memory_id_in_tx(&mut tx, &existing.memory_id).await?;
             tx.commit().await.map_err(storage_error)?;
 
             return Ok(StoredEngineeringMemory {
                 memory: existing,
                 content_hash: existing_hash,
-                superseded_by: None,
-                receipt,
-                duplicate: true,
-            });
-        }
-
-        if let Some(row) = sqlx::query(
-            "SELECT * FROM engineering_memories WHERE work_item_id = ? AND content_hash = ?",
-        )
-        .bind(&memory.work_item_id)
-        .bind(&hash)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage_error)?
-        {
-            let existing = decode_memory(&row)?;
-            let receipt = get_receipt_in_tx(&mut tx, &existing.work_item_id, &hash).await?;
-            tx.commit().await.map_err(storage_error)?;
-
-            return Ok(StoredEngineeringMemory {
-                memory: existing,
-                content_hash: hash,
                 superseded_by: None,
                 receipt,
                 duplicate: true,
@@ -1051,7 +1028,7 @@ impl SqliteStorage {
 
         let memory = decode_memory(&row)?;
         let content_hash: String = row.try_get("content_hash").map_err(storage_error)?;
-        let receipt = get_receipt(self.pool(), work_item_id, &content_hash).await?;
+        let receipt = get_receipt_by_memory_id(self.pool(), memory_id).await?;
 
         let superseded_by = sqlx::query_scalar::<_, String>(
             "SELECT memory_id FROM engineering_memories WHERE work_item_id = ? AND supersedes = ?",
@@ -1123,7 +1100,7 @@ impl SqliteStorage {
         for row in rows {
             let memory = decode_memory(&row)?;
             let content_hash: String = row.try_get("content_hash").map_err(storage_error)?;
-            let receipt = get_receipt(self.pool(), work_item_id, &content_hash).await?;
+            let receipt = get_receipt_by_memory_id(self.pool(), &memory.memory_id).await?;
 
             let superseded_by = sqlx::query_scalar::<_, String>(
                 "SELECT memory_id FROM engineering_memories WHERE work_item_id = ? AND supersedes = ?",
@@ -1174,21 +1151,33 @@ async fn get_receipt(
     row.map(decode_receipt).transpose()
 }
 
-async fn get_receipt_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    work_item_id: &str,
-    content_hash: &str,
+async fn get_receipt_by_memory_id(
+    pool: &SqlitePool,
+    memory_id: &str,
 ) -> Result<Option<EngineeringMemoryReceipt>, EngineeringMemoryError> {
     let row = sqlx::query(
         "SELECT receipt_id, work_item_id, memory_id, content_hash, write_status, created_at
-         FROM engineering_memory_receipts WHERE work_item_id = ? AND content_hash = ?",
+         FROM engineering_memory_receipts WHERE memory_id = ?",
     )
-    .bind(work_item_id)
-    .bind(content_hash)
+    .bind(memory_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(storage_error)?;
+    row.map(decode_receipt).transpose()
+}
+
+async fn get_receipt_by_memory_id_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    memory_id: &str,
+) -> Result<Option<EngineeringMemoryReceipt>, EngineeringMemoryError> {
+    let row = sqlx::query(
+        "SELECT receipt_id, work_item_id, memory_id, content_hash, write_status, created_at
+         FROM engineering_memory_receipts WHERE memory_id = ?",
+    )
+    .bind(memory_id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(storage_error)?;
-
     row.map(decode_receipt).transpose()
 }
 

@@ -7,11 +7,30 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::convergence::sha256;
+use crate::{
+    convergence::sha256,
+    so_mcp_authority::{
+        verify_purpose_envelope_at, AuthenticatedTrustRoot, PurposeEnvelope,
+        VerifiedPurposeEnvelope,
+    },
+};
 
 pub const REVIEWER_POLICY_VERSION: &str = "reviewer-isolation-v3";
 pub const REVIEW_CONTEXT_SCHEMA_VERSION: u64 = 3;
 pub const DEFAULT_MAX_CHARS: usize = 100_000;
+pub const NR_001_DISCLOSURE: &str = "This separation is conversation/context isolation only. It does not establish model independence, provider independence, runtime/environment independence, or statistical independence, and must not be represented as multi-model consensus.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateReviewBinding {
+    pub work_item_id: String,
+    pub candidate_id: String,
+    pub repository: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub tree_sha: String,
+    pub reviewer_session_id: String,
+    pub expires_at: i64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReviewIdentity {
@@ -388,6 +407,9 @@ impl IsolationAttestation {
 pub struct ReviewContextInput {
     pub identity: ReviewIdentity,
     pub repository_id: String,
+    pub work_item_id: String,
+    pub candidate_id: String,
+    pub tree_sha: String,
     pub handoff_target_repository_id: Option<String>,
     pub cross_repository_handoff_verified: bool,
     pub base_sha: String,
@@ -425,6 +447,7 @@ pub struct ReviewerContext {
     pub repository_id: String,
     pub reviewer_account_id: String,
     pub reviewer_session_id: String,
+    pub nr_001_disclosure: String,
     pub frozen_spec: EvidenceDocument,
     pub repo_context: EvidenceDocument,
     pub session_attestation: ReviewerSessionAttestation,
@@ -472,6 +495,8 @@ pub enum ReviewContextError {
     UnverifiedSessionCreation,
     #[error("reviewer isolation policy is missing or unsupported")]
     MissingIsolationPolicy,
+    #[error("authenticated candidate-bound reviewer authorization is invalid")]
+    CandidateAuthorizationInvalid,
     #[error("precompiled context contains mixed visibility")]
     MixedPrecompiledContext,
     #[error("reviewer isolation proof is missing")]
@@ -571,7 +596,252 @@ fn verify_attestation_identity(
     Ok(())
 }
 
-pub fn compile_context(
+/// Candidate-bound entry point. Both signatures are verified against the independently
+/// authenticated trust root before any evidence is compiled into Reviewer-visible context.
+pub fn compile_context_authenticated(
+    input: ReviewContextInput,
+    options: CompileOptions,
+    trust_root: &AuthenticatedTrustRoot,
+    isolation_envelope: PurposeEnvelope,
+    reviewer_authorization: PurposeEnvelope,
+    binding: &CandidateReviewBinding,
+) -> Result<ReviewerContext, ReviewContextError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ReviewContextError::CandidateAuthorizationInvalid)?
+        .as_secs()
+        .try_into()
+        .map_err(|_| ReviewContextError::CandidateAuthorizationInvalid)?;
+    compile_context_authenticated_at(
+        input,
+        options,
+        trust_root,
+        isolation_envelope,
+        reviewer_authorization,
+        binding,
+        now,
+    )
+}
+
+/// Internal deterministic seam; not part of the public caller-controlled API.
+pub(crate) fn compile_context_authenticated_at(
+    input: ReviewContextInput,
+    options: CompileOptions,
+    trust_root: &AuthenticatedTrustRoot,
+    isolation_envelope: PurposeEnvelope,
+    reviewer_authorization: PurposeEnvelope,
+    binding: &CandidateReviewBinding,
+    now: i64,
+) -> Result<ReviewerContext, ReviewContextError> {
+    if binding.work_item_id.trim().is_empty()
+        || binding.candidate_id.trim().is_empty()
+        || binding.repository != input.repository_id
+        || binding.work_item_id != input.work_item_id
+        || binding.candidate_id != input.candidate_id
+        || binding.tree_sha != input.tree_sha
+        || binding.base_sha != input.base_sha
+        || binding.head_sha != input.head_sha
+        || binding.reviewer_session_id != input.identity.reviewer_session_id
+        || !valid_git_sha(&binding.base_sha)
+        || !valid_git_sha(&binding.head_sha)
+        || !valid_git_sha(&binding.tree_sha)
+        || binding.expires_at <= now
+    {
+        return Err(ReviewContextError::CandidateAuthorizationInvalid);
+    }
+    let isolation = verify_purpose_envelope_at(
+        trust_root,
+        isolation_envelope,
+        "isolation-attestation",
+        "ma.reviewer-context",
+        now,
+    )
+    .map_err(|_| ReviewContextError::IsolationProofMissing)?;
+    let authorization = verify_purpose_envelope_at(
+        trust_root,
+        reviewer_authorization.clone(),
+        "reviewer-authorization",
+        "ma.reviewer-context",
+        now,
+    )
+    .map_err(|_| ReviewContextError::CandidateAuthorizationInvalid)?;
+    if isolation.signer_identity() == authorization.signer_identity()
+        || isolation.key_id() == authorization.key_id()
+    {
+        return Err(ReviewContextError::IsolationProofMissing);
+    }
+    verify_isolation_claims(&isolation, &input.isolation)?;
+    verify_candidate_authorization(&authorization, binding, &input)?;
+    compile_context_unverified(input, options)
+}
+
+fn verify_isolation_claims(
+    verified: &VerifiedPurposeEnvelope,
+    attestation: &IsolationAttestation,
+) -> Result<(), ReviewContextError> {
+    let claims = verified.claims();
+    let expected_policy = claims
+        .get("policy_version")
+        .and_then(serde_json::Value::as_str);
+    let disclosure = claims
+        .get("nr_001_disclosure")
+        .and_then(serde_json::Value::as_str);
+    let flags_match = claims
+        .get("isolation_proof_present")
+        .and_then(serde_json::Value::as_bool)
+        == Some(attestation.isolation_proof_present)
+        && claims
+            .get("precompiled")
+            .and_then(serde_json::Value::as_bool)
+            == Some(attestation.precompiled)
+        && claims
+            .get("precompiled_mixed_context")
+            .and_then(serde_json::Value::as_bool)
+            == Some(attestation.precompiled_mixed_context)
+        && claims
+            .get("source_provenance_complete")
+            .and_then(serde_json::Value::as_bool)
+            == Some(attestation.source_provenance_complete)
+        && claims
+            .get("filter_completed")
+            .and_then(serde_json::Value::as_bool)
+            == Some(attestation.filter_completed)
+        && claims
+            .get("result_complete")
+            .and_then(serde_json::Value::as_bool)
+            == Some(attestation.result_complete);
+    if expected_policy != Some(REVIEWER_POLICY_VERSION)
+        || attestation.policy_version.as_deref() != Some(REVIEWER_POLICY_VERSION)
+        || disclosure != Some(NR_001_DISCLOSURE)
+        || !flags_match
+    {
+        return Err(ReviewContextError::IsolationProofMissing);
+    }
+    // Once the signed claims are proven to match the caller-visible structure,
+    // preserve the policy's specific fail-closed diagnostics.
+    attestation.validate()
+}
+
+fn verify_candidate_authorization(
+    verified: &VerifiedPurposeEnvelope,
+    binding: &CandidateReviewBinding,
+    input: &ReviewContextInput,
+) -> Result<(), ReviewContextError> {
+    let claims = verified.claims();
+    let exact = [
+        ("work_item_id", binding.work_item_id.as_str()),
+        ("candidate_id", binding.candidate_id.as_str()),
+        ("repo", binding.repository.as_str()),
+        ("base_sha", binding.base_sha.as_str()),
+        ("head_sha", binding.head_sha.as_str()),
+        ("tree_sha", binding.tree_sha.as_str()),
+        ("reviewer_session_id", binding.reviewer_session_id.as_str()),
+    ]
+    .iter()
+    .all(|(key, value)| claims.get(*key).and_then(serde_json::Value::as_str) == Some(*value));
+    let artifact_types = claims
+        .get("artifact_types")
+        .and_then(serde_json::Value::as_array);
+    let artifacts_bound = artifact_types.is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item.as_str() == Some("CANDIDATE_SOURCE_TREE"))
+            && items
+                .iter()
+                .any(|item| item.as_str() == Some("CANDIDATE_UNIFIED_DIFF"))
+    });
+    // These top-level claims are part of the signed reviewer authorization,
+    // independently binding the actual candidate source-tree and diff bytes.
+    let source_tree_digest = claims
+        .get("source_tree_digest")
+        .and_then(serde_json::Value::as_str);
+    let unified_diff_digest = claims
+        .get("unified_diff_digest")
+        .and_then(serde_json::Value::as_str);
+    let valid_sha256 = |digest: &str| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    let repo_context = input
+        .repo_context
+        .as_ref()
+        .ok_or(ReviewContextError::MissingRepoContext)?;
+    let actual_source_tree_digest = crate::convergence::sha256(repo_context.content.as_bytes());
+    let actual_unified_diff_digest = crate::convergence::sha256(input.diff.content.as_bytes());
+    let artifact_digests_match = source_tree_digest.is_some_and(valid_sha256)
+        && unified_diff_digest.is_some_and(valid_sha256)
+        && Some(actual_source_tree_digest.as_str()) == source_tree_digest
+        && unified_diff_digest == Some(actual_unified_diff_digest.as_str());
+    let expires = claims.get("expires_at").and_then(serde_json::Value::as_i64);
+    if !exact
+        || !artifacts_bound
+        || !artifact_digests_match
+        || expires != Some(binding.expires_at)
+        || verified.expires_at() != binding.expires_at
+        || verified.signer_identity() != input.identity.reviewer_account_id
+        || verified.verified_at() >= binding.expires_at
+    {
+        return Err(ReviewContextError::CandidateAuthorizationInvalid);
+    }
+
+    let artifacts = claims
+        .get("artifacts")
+        .and_then(serde_json::Value::as_array)
+        .ok_or(ReviewContextError::CandidateAuthorizationInvalid)?;
+
+    let verify_artifact = |artifact_type: &str,
+                           artifact_id: &str,
+                           content: &[u8]|
+     -> Result<(), ReviewContextError> {
+        if artifact_id.is_empty() {
+            return Err(ReviewContextError::CandidateAuthorizationInvalid);
+        }
+        let mut matches = artifacts.iter().filter(|artifact| {
+            artifact
+                .get("artifact_type")
+                .and_then(serde_json::Value::as_str)
+                == Some(artifact_type)
+        });
+        let artifact = matches
+            .next()
+            .ok_or(ReviewContextError::CandidateAuthorizationInvalid)?;
+        if matches.next().is_some()
+            || artifact
+                .get("artifact_id")
+                .and_then(serde_json::Value::as_str)
+                != Some(artifact_id)
+            || artifact
+                .get("digest_algorithm")
+                .and_then(serde_json::Value::as_str)
+                != Some("SHA-256")
+            || artifact
+                .get("content_digest")
+                .and_then(serde_json::Value::as_str)
+                != Some(crate::convergence::sha256(content).as_str())
+        {
+            return Err(ReviewContextError::CandidateAuthorizationInvalid);
+        }
+        Ok(())
+    };
+
+    verify_artifact(
+        "CANDIDATE_UNIFIED_DIFF",
+        &input.diff.source_ref,
+        input.diff.content.as_bytes(),
+    )?;
+
+    verify_artifact(
+        "CANDIDATE_SOURCE_TREE",
+        &repo_context.source_ref,
+        repo_context.content.as_bytes(),
+    )?;
+
+    Ok(())
+}
+
+fn compile_context_unverified(
     input: ReviewContextInput,
     options: CompileOptions,
 ) -> Result<ReviewerContext, ReviewContextError> {
@@ -698,6 +968,7 @@ pub fn compile_context(
         repository_id: input.repository_id,
         reviewer_account_id: input.identity.reviewer_account_id,
         reviewer_session_id: input.identity.reviewer_session_id,
+        nr_001_disclosure: NR_001_DISCLOSURE.to_owned(),
         frozen_spec: input.frozen_spec,
         repo_context: repo_context.clone(),
         session_attestation: session_attestation.clone(),

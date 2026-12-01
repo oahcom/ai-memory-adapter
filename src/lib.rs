@@ -13,6 +13,7 @@ pub mod convergence_intake;
 pub mod loop_closure;
 pub mod loop_dispatch;
 pub mod loop_driver;
+pub mod provenance;
 pub mod review_context;
 pub mod review_verdict;
 pub mod rotate;

@@ -3,9 +3,14 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 use crate::{
     adapter::{AdapterError, AdapterResult},
+    provenance::{
+        EvidenceTrustClass, ProvenanceError, ProvenanceGraph, ProvenanceNode,
+        TransformationRegistry,
+    },
     storage::{
         structured::{
             MemoryRole, StructuredMemory, StructuredMemoryStore, StructuredPrincipal,
@@ -96,6 +101,89 @@ impl<'a> ContextCompiler<'a> {
             .store
             .load_for_role(&request.work_item_id, request.role, principal)
             .await?;
+
+        // Resolve the complete ancestry and recompute every object digest before
+        // filtering, ranking, budgeting or returning any record. Ancestor bytes
+        // must be present in this retrieval set; absent ancestors fail closed.
+        let mut graph = ProvenanceGraph::default();
+        let mut content_by_node = BTreeMap::new();
+        let mut node_by_object = BTreeMap::new();
+        for entry in &candidates {
+            let node_value = entry
+                .memory()
+                .metadata
+                .get("provenance_node")
+                .ok_or_else(|| AdapterError::Storage("PROVENANCE_MISSING".to_owned()))?;
+            let node: ProvenanceNode = serde_json::from_value(node_value.clone())
+                .map_err(|_| AdapterError::Storage("PROVENANCE_INVALID".to_owned()))?;
+            if node.object_id != entry.memory().memory_id {
+                return Err(AdapterError::Storage(
+                    "PROVENANCE_OBJECT_BINDING_MISMATCH".to_owned(),
+                ));
+            }
+            let canonical_digest = node.canonical_digest().map_err(|_| {
+                AdapterError::Storage("PROVENANCE_CANONICALIZATION_FAILED".to_owned())
+            })?;
+            if entry
+                .memory()
+                .metadata
+                .get("provenance_node_digest")
+                .and_then(serde_json::Value::as_str)
+                != Some(canonical_digest.as_str())
+            {
+                return Err(AdapterError::Storage(
+                    "PROVENANCE_CANONICAL_DIGEST_MISMATCH".to_owned(),
+                ));
+            }
+            if node_by_object
+                .insert(node.object_id.clone(), node.provenance_node_id.clone())
+                .is_some()
+            {
+                return Err(AdapterError::Storage(
+                    "PROVENANCE_OBJECT_AMBIGUOUS".to_owned(),
+                ));
+            }
+            content_by_node.insert(
+                node.provenance_node_id.clone(),
+                entry.memory().content.as_bytes().to_vec(),
+            );
+            graph
+                .insert(node)
+                .map_err(|_| AdapterError::Storage("PROVENANCE_GRAPH_INVALID".to_owned()))?;
+        }
+        let registry = TransformationRegistry::standard()
+            .map_err(|_| AdapterError::Storage("PROVENANCE_REGISTRY_INVALID".to_owned()))?;
+        for entry in &candidates {
+            let object_id = &entry.memory().memory_id;
+            let node_id = node_by_object
+                .get(object_id)
+                .ok_or_else(|| AdapterError::Storage("PROVENANCE_MISSING".to_owned()))?;
+            let (confidentiality, provenance) = graph
+                .verify_object_with_contents(node_id, &content_by_node, &registry)
+                .map_err(|error| match error {
+                    ProvenanceError::DigestMismatch => {
+                        AdapterError::Storage("PROVENANCE_DIGEST_MISMATCH".to_owned())
+                    }
+                    ProvenanceError::MissingNode => {
+                        AdapterError::Storage("PROVENANCE_ANCESTRY_MISSING".to_owned())
+                    }
+                    _ => AdapterError::Storage("PROVENANCE_GRAPH_INVALID".to_owned()),
+                })?;
+            if !provenance.evidence_trust_class.permits_reviewer_evidence()
+                || provenance.evidence_trust_class == EvidenceTrustClass::Untrusted
+            {
+                return Err(AdapterError::Storage(
+                    "EVIDENCE_TRUST_INSUFFICIENT".to_owned(),
+                ));
+            }
+            if !confidentiality.permits(
+                principal.principal_id(),
+                "memory.context.compile",
+                request.role.as_str(),
+            ) {
+                return Err(AdapterError::Storage("CONFIDENTIALITY_DENIED".to_owned()));
+            }
+        }
 
         candidates.retain(|entry| {
             let memory = entry.memory();
