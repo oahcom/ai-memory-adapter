@@ -742,7 +742,49 @@ V2-TM-72: The ExactAnchor anchor_id MUST be derived by the deterministic executi
 
 The object keys and string values MUST first be normalized to Unicode NFC. The `pr` member MUST retain its defined JSON type: a positive integer or null. The canonical UTF-8 bytes MUST contain no byte-order mark or trailing newline. The resulting anchor_id MUST be exactly 64 lowercase hexadecimal characters without a prefix.
 
-V2-TM-73: The ExactAnchor logical uniqueness key MUST be exactly `(work_item_id, repository, anchor_id)`. The `repository` component MUST equal the validated Store scope repository. The former §4.8 uniqueness key `(repo, pr, head_sha, tool_name, tool_output_digest)` is superseded and MUST NOT be used as an alternative database uniqueness key. Repeated submission of the same ExactAnchor identity and identical immutable content MUST resolve to the existing logical record and MUST NOT create a second typed-memory row. Reuse of the same identity with conflicting immutable content MUST fail closed with IDENTITY_CONFLICT.
+V2-TM-73: The ExactAnchor logical uniqueness key MUST be exactly
+`(work_item_id, repository, anchor_id)`. The `repository` component
+MUST equal the validated Store scope repository. The former §4.8
+uniqueness key `(repo, pr, head_sha, tool_name, tool_output_digest)`
+is superseded and MUST NOT be used as an alternative database
+uniqueness key.
+
+A repeated submission of the same ExactAnchor logical identity with
+the same request identity and the same request_digest MUST be handled
+as a replay and MUST return the original receipt and memory_id without
+creating a second typed-memory row or receipt.
+
+A submission targeting the same ExactAnchor logical identity with a
+different request identity MUST fail closed with IDENTITY_CONFLICT,
+even when its immutable content is identical. A submission using the
+same request identity with a different request_digest MUST fail
+closed with IDEMPOTENCY_CONFLICT.
+
+V2-TM-74: Typed-memory logical identity MUST be determined by
+(work_item_id, repository, kind, identity_key), where work_item_id and
+repository are the validated Store scope fields and identity_key is
+the canonical kind-specific identity value defined by V2-DEDUP-13 and
+the applicable kind-specific typed-memory requirements.
+
+Logical identity MUST NOT include request_id, request_digest,
+memory_id, or content_hash. request identity and logical record
+identity are distinct concepts and MUST be evaluated independently.
+
+A submission with an existing logical identity MUST NOT create a
+second typed-memory row. If it is a replay of the same request identity
+with the same request_digest, it MUST be handled under the request
+replay rules. If it has a different request identity, it MUST fail
+closed with IDENTITY_CONFLICT, regardless of whether its content_hash
+or immutable record content is equal to that of the existing record.
+
+A submission with the same request identity and a different
+request_digest MUST fail with IDEMPOTENCY_CONFLICT. A submission with
+a different logical identity MUST be evaluated as an independent
+typed-memory write, even when its content_hash is equal to that of an
+existing record.
+
+content_hash MUST NOT be used as a logical identity or as a
+write-deduplication key.
 
 ### 4.9 FrozenSpec
 
@@ -1180,48 +1222,93 @@ V2-DEDUP-10: Deduplication MUST NOT treat equal content hashes as proof of equal
 
 V2-DEDUP-11: A content-hash collision or conflicting identity MUST fail closed rather than overwrite an existing record.
 
-V2-DEDUP-05: Distinct logical record IDs MUST remain distinct even when their descriptions or content_hash values are identical. MA MUST NOT merge records solely because their content_hash values match.
-
-V2-DEDUP-06: Distinct AttemptRecord IDs MUST remain distinct even when their content_hash values are identical. Reuse of the same request_id MUST follow V2-DEDUP-02 and V2-DEDUP-04.
-
-V2-DEDUP-07: Multiple observations of one AntiPattern MUST update its append-only occurrence references rather than create indistinguishable duplicate pattern identities.
-
-V2-DEDUP-08: Anchor deduplication MUST use the ExactAnchor uniqueness key defined in §4.8.
-
-V2-DEDUP-09: Deduplication MUST NOT merge records across different WorkItems.
-
-V2-DEDUP-10: Deduplication MUST NOT treat equal content hashes as proof of equal authority.
-
-V2-DEDUP-11: A content-hash collision or conflicting identity MUST fail closed rather than overwrite an existing record.
-
 Amended by V2-TM-73 and V2-DEDUP-12 through V2-DEDUP-18.
 
 V2-DEDUP-12: The sole typed-record logical identity key MUST be `(work_item_id, repository, kind, identity_key)`. A database implementation MUST enforce this identity independently of content_hash and independently of request receipt identity. No content_hash-based uniqueness constraint may replace or supplement this logical identity key.
 
-V2-DEDUP-13: identity_key MUST be derived from the following type-specific identity fields:
+V2-DEDUP-13: The kind-specific logical identity fields MUST be exactly
+as follows. These fields define identity_key; they MUST be compared
+using their canonical normalized representations.
 
-| kind | identity fields |
+| kind | logical identity fields |
 |---|---|
 | invariant | invariant_id |
 | ruling | ruling_id |
 | open_finding | finding_id |
 | attempt_record | attempt_id |
-| anti_pattern | anti_pattern_id |
+| anti_pattern | pattern_key |
 | exact_anchor | anchor_id |
 | frozen_spec | spec_id, version |
-| deterministic_check_output | check_id |
+| deterministic_check_output | anchor_id, check_name, output_digest |
 
-For a single-field identity, identity_key MUST be the exact validated identity-field string. For a multi-field identity, identity_key MUST be the restricted canonical serialization of an object containing exactly the listed identity fields, in accordance with the applicable canonicalization rules. The identity fields MUST NOT be inferred from descriptions, content_hash, timestamps or provenance.
+The complete logical uniqueness key MUST additionally include
+work_item_id and repository, as required by V2-DEDUP-12 and
+V2-DEDUP-17.
+
+For exact_anchor, anchor_id MUST be derived and validated according
+to V2-TM-72. The derivation inputs include repo, pr, base_sha, head_sha,
+tool_name, and tool_output_digest. Those derivation inputs MUST NOT be
+substituted for anchor_id as the database logical identity key.
+
+For anti_pattern, pattern_key is the logical identity field. The
+anti_pattern_id field MUST NOT be substituted for pattern_key.
+
+For deterministic_check_output, the logical identity is the
+combination of anchor_id, check_name, and output_digest. check_id
+MUST NOT be substituted for that combination.
+
+For a single-field identity, identity_key MUST be the exact validated
+identity-field string. For a multi-field identity, identity_key MUST
+be the restricted canonical serialization of an object containing
+exactly the listed identity fields, in accordance with the applicable
+canonicalization rules. The identity fields MUST NOT be inferred from
+descriptions, content_hash, timestamps or provenance.
+
+request_id, request_digest, memory_id, and content_hash MUST NOT be
+included in identity_key.
 
 V2-DEDUP-14: For ExactAnchor, identity_key MUST equal anchor_id. Its logical identity key therefore MUST be exactly `(work_item_id, repository, anchor_id)`, as required by V2-TM-73.
 
-V2-DEDUP-15: A repeated submission with the same logical identity and identical immutable record content MUST resolve to the existing logical record and MUST NOT create a second typed-memory row. A repeated identity with conflicting immutable content MUST fail closed with IDENTITY_CONFLICT. The request receipt for each independently accepted request MUST still follow the request_id rules in V2-DEDUP-01 through V2-DEDUP-04 and V2-CANON-08 through V2-CANON-09.
+V2-DEDUP-15: A repeated submission with the same logical identity
+MUST resolve to the existing logical record and MUST NOT create a
+second typed-memory row.
+
+If the submission has the same request identity and the same
+request_digest as the request that created the existing record, it
+MUST be handled as a replay and MUST return the original receipt and
+memory_id without inserting another typed-memory row or receipt.
+
+If the submission has a different request identity, it MUST fail
+closed with IDENTITY_CONFLICT, even when its immutable record content
+and content_hash are identical to those of the existing logical
+record. It MUST NOT insert a second typed-memory row or a second
+receipt referencing the existing memory_id.
+
+If the submission has the same request identity but a different
+request_digest, it MUST fail closed with IDEMPOTENCY_CONFLICT.
+
+A successful typed Store transaction MUST preserve the one-to-one
+relationship between a typed-memory row and its store receipt, as
+required by §8, V2-DB-10, and V2-DB-22. A replay MUST return the
+original receipt; it MUST NOT create an additional receipt.
 
 V2-DEDUP-16: Multiple observations of one AntiPattern MUST retain the same anti_pattern_id and logical identity. New observations MUST be represented by append-only occurrence references under that identity; they MUST NOT create a second AntiPattern identity or overwrite historical occurrence references.
 
 V2-DEDUP-17: The logical identity key MUST include work_item_id and repository. Equal identity fields in different WorkItems or repositories MUST NOT cause records to be merged.
 
-V2-DEDUP-18: The request receipt identity and typed-record logical identity are independent. A request_id replay MUST return its original receipt under V2-DEDUP-02 through V2-DEDUP-04. A different request_id targeting an already existing logical record MUST NOT create a duplicate logical record. It MUST either resolve to the existing record under V2-DEDUP-15 or fail closed on an identity conflict.
+V2-DEDUP-18: The request receipt identity and typed-record logical
+identity are independent. A request_id replay MUST return its original
+receipt under V2-DEDUP-02 through V2-DEDUP-04.
+
+A different request identity targeting an already existing logical
+record MUST NOT create a duplicate logical record or a receipt
+referencing the existing memory_id. It MUST fail closed with
+IDENTITY_CONFLICT, as required by V2-DEDUP-15.
+
+A submission using the same request identity with a different
+request_digest MUST fail closed with IDEMPOTENCY_CONFLICT. The request
+identity and logical identity checks MUST NOT be bypassed by matching
+content_hash values.
 
 
 ### 7.3.1 Canonical request and scope binding
@@ -1699,7 +1786,32 @@ The following idempotency rules are mandatory:
 
 2. **Conflicting reuse of request_id:** If a request uses an existing `request_id` but has a different `request_digest` or a different `scope_key`, MA MUST reject it with `IDEMPOTENCY_CONFLICT`. This rejection MUST occur before any write to persistent storage. MA MUST NOT create, modify or partially persist a typed-memory record or receipt for the conflicting request.
 
-3. **Different request identity with identical content:** If two requests have different `request_id` values, they MUST be treated as independent write requests, even when their typed-memory content and `content_hash` are identical. Each successful request MUST create its own typed-memory record and its own receipt, with its own `memory_id`.
+3. **Different request identity with identical content:** Requests
+   with different request identities MUST be evaluated independently,
+   even when their typed-memory content and content_hash are identical.
+   content_hash MUST NOT be used as a write-deduplication key.
+
+   If the requests have different logical record identities, each
+   successful request MUST create its own typed-memory record and its
+   own receipt, with its own memory_id.
+
+   If a request has the same logical record identity as an existing
+   typed-memory record but a different request identity, the request
+   MUST fail closed with IDENTITY_CONFLICT. It MUST NOT create a
+   second typed-memory row or a receipt referencing the existing
+   memory_id, even when the immutable record content and content_hash
+   are identical.
+
+   If a request repeats the same request identity with the same
+   request_digest, it MUST be handled as a replay and MUST return the
+   original receipt and memory_id without creating another row or
+   receipt. If the same request identity is submitted with a different
+   request_digest, it MUST fail closed with IDEMPOTENCY_CONFLICT.
+
+   A successful typed Store transaction MUST create exactly one
+   typed-memory row and exactly one store receipt. The receipt MUST
+   reference that row's memory_id, and memory_id MUST remain globally
+   unique in store_receipts.
 
 4. **Content integrity separation:** `content_hash` MUST be used only as a content-integrity digest and MUST NOT be used as a write-idempotency key. MA MUST NOT impose a uniqueness constraint on `content_hash` that prevents independent records with identical content from being stored.
 
