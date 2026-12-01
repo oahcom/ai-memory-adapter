@@ -25,8 +25,9 @@ use thiserror::Error;
 
 use crate::broker_store::{BrokerStore, BrokerStoreError};
 use crate::loop_driver::{
-    build_decision_request, parse_event, AllowedAction, DecisionRequest, DriverError,
-    EventEnvelope, LoopDriver, Role, StatePacket,
+    build_decision_request, parse_event, AcceptResult, AllowedAction, DecisionRequest,
+    DriverError, EventEnvelope, EventStore, EventStoreError, ProcessingRecord, Role, StatePacket,
+    ValidatedEvent,
 };
 use crate::sandbox_broker::AuthoritySnapshot;
 
@@ -85,6 +86,9 @@ pub enum DispatchError {
 
     #[error("broker store error: {0}")]
     Broker(#[from] BrokerStoreError),
+
+    #[error("event store error: {0}")]
+    EventStore(#[from] EventStoreError),
 
     #[error("invalid dispatcher configuration: {0}")]
     Configuration(String),
@@ -197,9 +201,138 @@ struct PendingEvent {
 #[derive(Debug, Clone)]
 struct PreparedEvent {
     event_id: i64,
-    delivery_key: String,
-    work_key: String,
+    event: ValidatedEvent,
     request: DecisionRequest,
+}
+
+/// SQLite-backed durable event ledger.
+///
+/// The delivery key, work key, decision request and outbox state are committed
+/// in one transaction. The method returns only after that transaction commits.
+#[derive(Debug, Clone)]
+pub struct SqliteEventStore {
+    pool: SqlitePool,
+}
+
+impl SqliteEventStore {
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait::async_trait]
+impl EventStore for SqliteEventStore {
+    async fn accept_event(
+        &self,
+        event: &ValidatedEvent,
+        record: &ProcessingRecord,
+    ) -> Result<AcceptResult, EventStoreError> {
+        if record.request.event_delivery_id != event.common.delivery_id
+            || record.request.work_item_id != event.common.work_item_id
+        {
+            return Err(EventStoreError::RecordMismatch);
+        }
+
+        let request_json = serde_json::to_string(&record.request)?;
+        let mut tx = self.pool.begin().await?;
+
+        let delivery_insert = sqlx::query(
+            "INSERT INTO loop_delivery(delivery_key, event_id, created_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(delivery_key) DO NOTHING",
+        )
+        .bind(&event.delivery_key)
+        .bind(record.event_id)
+        .bind(record.created_at)
+        .execute(&mut *tx)
+        .await?;
+
+        if delivery_insert.rows_affected() == 0 {
+            let update = sqlx::query(
+                "UPDATE loop_event_outbox
+                 SET state = 'DUPLICATE',
+                     rejection_reason = NULL,
+                     updated_at = ?
+                 WHERE id = ? AND state = 'PENDING'",
+            )
+            .bind(record.created_at)
+            .bind(record.event_id)
+            .execute(&mut *tx)
+            .await?;
+
+            if update.rows_affected() != 1 {
+                return Err(EventStoreError::RecordMismatch);
+            }
+
+            tx.commit().await?;
+            return Ok(AcceptResult::DuplicateDelivery);
+        }
+
+        let work_insert = sqlx::query(
+            "INSERT INTO loop_work(work_key, delivery_key, created_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(work_key) DO NOTHING",
+        )
+        .bind(&event.work_key)
+        .bind(&event.delivery_key)
+        .bind(record.created_at)
+        .execute(&mut *tx)
+        .await?;
+
+        if work_insert.rows_affected() == 0 {
+            let update = sqlx::query(
+                "UPDATE loop_event_outbox
+                 SET state = 'DUPLICATE',
+                     rejection_reason = 'DuplicateWork',
+                     updated_at = ?
+                 WHERE id = ? AND state = 'PENDING'",
+            )
+            .bind(record.created_at)
+            .bind(record.event_id)
+            .execute(&mut *tx)
+            .await?;
+
+            if update.rows_affected() != 1 {
+                return Err(EventStoreError::RecordMismatch);
+            }
+
+            tx.commit().await?;
+            return Ok(AcceptResult::DuplicateWork);
+        }
+
+        sqlx::query(
+            "INSERT INTO loop_decision_request
+             (request_id, delivery_key, work_key, event_id, request_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&record.request.request_id)
+        .bind(&event.delivery_key)
+        .bind(&event.work_key)
+        .bind(record.event_id)
+        .bind(request_json)
+        .bind(record.created_at)
+        .execute(&mut *tx)
+        .await?;
+
+        let update = sqlx::query(
+            "UPDATE loop_event_outbox
+             SET state = 'DISPATCHED',
+                 rejection_reason = NULL,
+                 updated_at = ?
+             WHERE id = ? AND state = 'PENDING'",
+        )
+        .bind(record.created_at)
+        .bind(record.event_id)
+        .execute(&mut *tx)
+        .await?;
+
+        if update.rows_affected() != 1 {
+            return Err(EventStoreError::RecordMismatch);
+        }
+
+        tx.commit().await?;
+        Ok(AcceptResult::Accepted)
+    }
 }
 
 /// Opens the database and initializes both broker and dispatcher schemas.
@@ -385,8 +518,7 @@ fn prepare_event(
 
     Ok(PreparedEvent {
         event_id,
-        delivery_key: validated.delivery_key,
-        work_key: validated.work_key,
+        event: validated,
         request,
     })
 }
@@ -413,116 +545,22 @@ async fn prepare_pending(
 }
 
 async fn persist_prepared(
-    pool: &SqlitePool,
+    store: &SqliteEventStore,
     prepared: &PreparedEvent,
     now: i64,
 ) -> Result<EventState, DispatchError> {
-    let mut tx = pool.begin().await?;
+    let record = ProcessingRecord {
+        event_id: prepared.event_id,
+        request: prepared.request.clone(),
+        created_at: now,
+    };
 
-    // Atomic delivery deduplication. No SELECT-before-INSERT race.
-    let delivery_insert = sqlx::query(
-        "INSERT INTO loop_delivery(delivery_key, event_id, created_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(delivery_key) DO NOTHING",
-    )
-    .bind(&prepared.delivery_key)
-    .bind(prepared.event_id)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
-
-    if delivery_insert.rows_affected() == 0 {
-        sqlx::query(
-            "UPDATE loop_event_outbox
-             SET state = 'DUPLICATE',
-                 rejection_reason = NULL,
-                 updated_at = ?
-             WHERE id = ? AND state = 'PENDING'",
-        )
-        .bind(now)
-        .bind(prepared.event_id)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-        return Ok(EventState::Duplicate);
+    match store.accept_event(&prepared.event, &record).await? {
+        AcceptResult::Accepted => Ok(EventState::Dispatched),
+        AcceptResult::DuplicateDelivery | AcceptResult::DuplicateWork => {
+            Ok(EventState::Duplicate)
+        }
     }
-
-    // Atomic work-level deduplication.
-    let work_insert = sqlx::query(
-        "INSERT INTO loop_work(work_key, delivery_key, created_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(work_key) DO NOTHING",
-    )
-    .bind(&prepared.work_key)
-    .bind(&prepared.delivery_key)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
-
-    if work_insert.rows_affected() == 0 {
-        sqlx::query(
-            "UPDATE loop_event_outbox
-             SET state = 'DUPLICATE',
-                 rejection_reason = 'DuplicateWork',
-                 updated_at = ?
-             WHERE id = ? AND state = 'PENDING'",
-        )
-        .bind(now)
-        .bind(prepared.event_id)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-        return Ok(EventState::Duplicate);
-    }
-
-    let request_json = serde_json::to_string(&prepared.request)?;
-
-    let request_insert = sqlx::query(
-        "INSERT INTO loop_decision_request
-         (request_id, delivery_key, work_key, event_id, request_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(delivery_key) DO NOTHING",
-    )
-    .bind(&prepared.request.request_id)
-    .bind(&prepared.delivery_key)
-    .bind(&prepared.work_key)
-    .bind(prepared.event_id)
-    .bind(request_json)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
-
-    if request_insert.rows_affected() == 0 {
-        sqlx::query(
-            "UPDATE loop_event_outbox
-             SET state = 'DUPLICATE', updated_at = ?
-             WHERE id = ? AND state = 'PENDING'",
-        )
-        .bind(now)
-        .bind(prepared.event_id)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-        return Ok(EventState::Duplicate);
-    }
-
-    sqlx::query(
-        "UPDATE loop_event_outbox
-         SET state = 'DISPATCHED',
-             rejection_reason = NULL,
-             updated_at = ?
-         WHERE id = ? AND state = 'PENDING'",
-    )
-    .bind(now)
-    .bind(prepared.event_id)
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-    Ok(EventState::Dispatched)
 }
 
 async fn mark_rejected(
@@ -557,7 +595,7 @@ pub async fn dispatch_pending(
     };
 
     let now = config.now.timestamp();
-    let mut driver = LoopDriver::default();
+    let store = SqliteEventStore::new(pool.clone());
 
     for item in pending {
         let prepared = match prepare_pending(pool, &item, config).await {
@@ -571,30 +609,12 @@ pub async fn dispatch_pending(
             }
         };
 
-        let envelope: EventEnvelope = serde_json::from_str(&item.event_json)?;
-        let validated =
-            parse_event(&envelope).map_err(|error| DispatchError::Event(error.to_string()))?;
-
-        // LoopDriver remains part of the production acceptance path.
-        // SQLite uniqueness is authoritative for durable duplicate status.
-        match driver.accept(&validated) {
-            Ok(()) => {}
-            Err(DriverError::DuplicateDelivery | DriverError::DuplicateWork) => {}
-            Err(error) => {
-                if !config.dry_run {
-                    reject_event(pool, item.id, &error.to_string(), now).await?;
-                }
-                report.rejected += 1;
-                continue;
-            }
-        }
-
         if config.dry_run {
             report.planned += 1;
             continue;
         }
 
-        match persist_prepared(pool, &prepared, now).await? {
+        match persist_prepared(&store, &prepared, now).await? {
             EventState::Dispatched => report.dispatched += 1,
             EventState::Duplicate => report.duplicate += 1,
             EventState::Rejected => report.rejected += 1,

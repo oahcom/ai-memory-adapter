@@ -215,6 +215,41 @@ pub struct ValidatedEvent {
     pub work_key: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptResult {
+    Accepted,
+    DuplicateDelivery,
+    DuplicateWork,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessingRecord {
+    pub event_id: i64,
+    pub request: DecisionRequest,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Error)]
+pub enum EventStoreError {
+    #[error("event store database operation failed: {0}")]
+    Database(#[from] sqlx::Error),
+
+    #[error("event store serialization failed: {0}")]
+    Serialization(#[from] serde_json::Error),
+
+    #[error("processing record does not match validated event")]
+    RecordMismatch,
+}
+
+#[async_trait::async_trait]
+pub trait EventStore: Send + Sync {
+    async fn accept_event(
+        &self,
+        event: &ValidatedEvent,
+        record: &ProcessingRecord,
+    ) -> Result<AcceptResult, EventStoreError>;
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DriverError {
     #[error("unsupported contract version")]
@@ -501,8 +536,8 @@ pub fn parse_receipt(
     Ok(receipt)
 }
 
-/// In-memory delivery and work-level deduplication.
-/// The production implementation must persist these keys durably.
+/// In-memory delivery and work-level deduplication test adapter.
+/// Production dispatch must use an EventStore implementation.
 #[derive(Debug, Default)]
 pub struct LoopDriver {
     deliveries: HashSet<String>,

@@ -1,13 +1,14 @@
 use ai_memory_adapter::broker_store::BrokerStore;
 use ai_memory_adapter::loop_dispatch::{
-    connect_memory_database, decision_request_count, dispatch_pending, enqueue_event, event_state,
-    DispatchConfig, DispatchRole,
+    connect_database, connect_memory_database, decision_request_count, dispatch_pending,
+    enqueue_event, event_state, DispatchConfig, DispatchRole,
 };
 use ai_memory_adapter::loop_driver::{EventEnvelope, ProcessingState, Role};
 use ai_memory_adapter::sandbox_broker::{AuthoritySnapshot, PublishAction};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
+use uuid::Uuid;
 
 const PROMPT_DIGEST: &str =
     "sha256-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -97,7 +98,13 @@ async fn enqueue(pool: &SqlitePool, event: &EventEnvelope) -> i64 {
 
 #[tokio::test]
 async fn duplicate_delivery_does_not_create_second_request() {
-    let pool = database().await;
+    let database_path = std::env::temp_dir().join(format!(
+        "ai-memory-adapter-event-ledger-{}.sqlite",
+        Uuid::new_v4()
+    ));
+    let pool = connect_database(&database_path)
+        .await
+        .expect("file database initializes");
     insert_authority_snapshot(&pool).await;
 
     let first_id = enqueue(&pool, &envelope("delivery-1")).await;
@@ -135,19 +142,41 @@ async fn duplicate_delivery_does_not_create_second_request() {
         "DUPLICATE"
     );
 
-    let second_report = dispatch_pending(&pool, &config())
-        .await
-        .expect("second dispatch succeeds");
+    pool.close().await;
 
-    assert_eq!(second_report.examined, 0);
-    assert_eq!(second_report.dispatched, 0);
+    // Reopen the same durable database to simulate a process restart.
+    let reopened_pool = connect_database(&database_path)
+        .await
+        .expect("database reopens after restart");
+
+    let replay_id = enqueue(&reopened_pool, &envelope("delivery-1")).await;
+    let replay_report = dispatch_pending(&reopened_pool, &config())
+        .await
+        .expect("replayed delivery is handled after restart");
+
+    assert_eq!(replay_report.examined, 1);
+    assert_eq!(replay_report.dispatched, 0);
+    assert_eq!(replay_report.duplicate, 1);
+    assert_eq!(replay_report.rejected, 0);
 
     assert_eq!(
-        decision_request_count(&pool)
+        event_state(&reopened_pool, replay_id)
             .await
-            .expect("request count remains one"),
+            .expect("replay state")
+            .expect("replay event")
+            .0,
+        "DUPLICATE"
+    );
+
+    assert_eq!(
+        decision_request_count(&reopened_pool)
+            .await
+            .expect("request count remains one after restart"),
         1
     );
+
+    reopened_pool.close().await;
+    std::fs::remove_file(&database_path).expect("temporary database is removed");
 }
 
 #[tokio::test]
