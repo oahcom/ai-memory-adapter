@@ -1,0 +1,238 @@
+name: MA Scheduler
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Optional PR number for reconciliation evidence"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  actions: read
+
+concurrency:
+  group: ma-scheduler-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    name: MA Scheduler Tick
+    if: >
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.status == 'completed'
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Initialize evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/ma-scheduler-evidence.txt"
+          {
+            echo "MA SCHEDULER EVIDENCE"
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "repository=$GITHUB_REPOSITORY"
+            echo "event=$GITHUB_EVENT_NAME"
+            echo "sha=$GITHUB_SHA"
+            echo "started_at=$(date -u +%FT%TZ)"
+          } > "$evidence"
+          echo "MA_EVIDENCE_FILE=$evidence" >> "$GITHUB_ENV"
+          cat "$evidence"
+
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Capture scheduler state revision
+        id: before
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          revision="$(python - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path("scheduler/state.json")
+          if not path.exists():
+              print(0)
+          else:
+              state = json.loads(path.read_text(encoding="utf-8"))
+              print(state["revision"])
+          PY
+          )"
+
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "STEP state_before EXIT=0 revision=$revision" \
+            | tee -a "$MA_EVIDENCE_FILE"
+
+      - name: Audit MA loop status
+        id: audit
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          output="$RUNNER_TEMP/ma-loop-status.json"
+
+          set +e
+          python scripts/loop_status.py \
+            --root "$GITHUB_WORKSPACE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json > "$output"
+          rc=$?
+          set -e
+
+          echo "LOOP_STATUS_EXIT_CODE=$rc"
+          echo "STEP loop_status EXIT=$rc" | tee -a "$MA_EVIDENCE_FILE"
+
+          if (( rc < 0 || rc > 2 )); then
+            echo "MA LOOP AUDIT: FAIL rc=$rc" \
+              | tee -a "$MA_EVIDENCE_FILE"
+            exit "$rc"
+          fi
+
+          python - "$output" "$rc" <<'PY' | tee -a "$MA_EVIDENCE_FILE"
+          import json
+          import sys
+          from pathlib import Path
+
+          result = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          rc = int(sys.argv[2])
+
+          assert result["overall"] in ("OK", "DRIFT", "UNKNOWN")
+          assert result["summary"]["total"] == len(result["checks"])
+
+          expected = {"OK": 0, "DRIFT": 1, "UNKNOWN": 2}
+          assert rc == expected[result["overall"]]
+
+          print(f"MA LOOP STATUS: {result['overall']}")
+          print(
+              "Summary: "
+              f"total={result['summary']['total']} "
+              f"ok={result['summary']['ok']} "
+              f"drift={result['summary']['drift']} "
+              f"unknown={result['summary']['unknown']}"
+          )
+          print(f"MA LOOP AUDIT: PASS rc={rc}")
+          PY
+
+          echo "status_file=$output" >> "$GITHUB_OUTPUT"
+
+      - name: Run read-only MA scheduler tick
+        id: scheduler
+        shell: bash
+        env:
+          PR_NUMBER: ${{ inputs.pr || '' }}
+        run: |
+          set -euo pipefail
+
+          args=(
+            tick
+            --root "$GITHUB_WORKSPACE"
+            --status-file "${{ steps.audit.outputs.status_file }}"
+          )
+
+          if [[ -n "$PR_NUMBER" ]]; then
+            if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+              echo "MA SCHEDULER: ERROR: invalid PR number" \
+                | tee -a "$MA_EVIDENCE_FILE"
+              exit 2
+            fi
+            args+=(--pr "$PR_NUMBER")
+          fi
+
+          set +e
+          python scripts/ma_scheduler.py "${args[@]}" \
+            2>&1 | tee -a "$MA_EVIDENCE_FILE"
+          rc=${PIPESTATUS[0]}
+          set -e
+
+          echo "STEP scheduler EXIT=$rc" \
+            | tee -a "$MA_EVIDENCE_FILE"
+
+          exit "$rc"
+
+      - name: Verify scheduler state was not modified
+        id: after
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          before="${{ steps.before.outputs.revision }}"
+
+          after="$(python - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path("scheduler/state.json")
+          if not path.exists():
+              print(0)
+          else:
+              print(json.loads(path.read_text(encoding="utf-8"))["revision"])
+          PY
+          )"
+
+          {
+            echo "revision_before=$before"
+            echo "revision_after=$after"
+          } | tee -a "$MA_EVIDENCE_FILE"
+
+          if [[ "$before" != "$after" ]]; then
+            echo "MA SCHEDULER: FAIL: state revision changed" \
+              | tee -a "$MA_EVIDENCE_FILE"
+            exit 1
+          fi
+
+          echo "MA SCHEDULER: STATE IMMUTABLE" \
+            | tee -a "$MA_EVIDENCE_FILE"
+          echo "state_changed=false" \
+            | tee -a "$MA_EVIDENCE_FILE"
+
+      - name: Finalize evidence
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          if [[ -f "$MA_EVIDENCE_FILE" ]]; then
+            echo "finished_at=$(date -u +%FT%TZ)" \
+              | tee -a "$MA_EVIDENCE_FILE"
+            cat "$MA_EVIDENCE_FILE"
+          fi
+
+      - name: Upload scheduler evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ma-scheduler-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ma-loop-status.json
+            ${{ runner.temp }}/ma-scheduler-evidence.txt
+          if-no-files-found: warn
+          retention-days: 90
