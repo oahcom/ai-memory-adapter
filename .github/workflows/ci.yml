@@ -29,6 +29,8 @@ jobs:
       run: python scripts/test_workitem_scheduler.py
     - name: Test read-only MA scheduler
       run: python scripts/test_ma_scheduler.py
+    - name: Test cross-runner Git ref CAS contract
+      run: python scripts/test_ma_state_ref_probe.py
     - name: Test advisory PR write-path overlap
       run: python tests/test_write_overlap.py
     - name: Check PR write-path overlap (advisory)
