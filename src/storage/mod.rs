@@ -6,6 +6,7 @@ pub mod sqlite;
 mod sqlite_permissions;
 pub mod structured;
 pub mod typed_memory;
+pub mod typed_memory_v01;
 
 pub use convergence::{
     AnchorReference, ConvergenceHistory, ConvergenceSnapshot, ConvergenceStore, DefectVector,
@@ -17,6 +18,10 @@ pub use structured::{
     MAX_STRUCTURED_RECORDS, REVIEWER_POLICY_VERSION,
 };
 pub use typed_memory::{
+    calculate_content_hash, StoreMemory, StoreReceipt, StoredTypedMemory, TypedMemoryEnvelope,
+    TypedMemoryError, TypedMemoryFilter, TypedMemoryKind, TypedScope, TypedStoreRequest,
+};
+pub use typed_memory_v01::{
     AuthorRole, EngineeringMemory, EngineeringMemoryError, EngineeringMemoryFilter,
     EngineeringMemoryReceipt, MemoryType, MemoryTypeData, PullRequest, SourceType,
     StoredEngineeringMemory,

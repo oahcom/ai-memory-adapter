@@ -1,156 +1,145 @@
 use ai_memory_adapter::storage::{
-    AuthorRole, EngineeringMemory, EngineeringMemoryFilter, MemoryType, MemoryTypeData,
-    PullRequest, SourceType, SqliteStorage,
+    calculate_content_hash, SqliteStorage, StoreMemory, TypedMemoryFilter, TypedScope,
+    TypedStoreRequest,
 };
-use chrono::Utc;
-use serde_json::json;
-use sqlx::{sqlite::SqliteConnectOptions, Row};
-use std::{path::PathBuf, str::FromStr};
+use serde_json::{json, Value};
+use std::path::PathBuf;
 use uuid::Uuid;
 
 fn database_path(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
-        "ai-memory-adapter-typed-{label}-{}.sqlite3",
+        "ai-memory-adapter-v02-typed-{label}-{}.sqlite3",
         Uuid::new_v4()
     ))
 }
 
-fn timestamp() -> String {
-    Utc::now().to_rfc3339()
-}
-
-fn finding(id: &str, work_item: &str) -> EngineeringMemory {
-    EngineeringMemory {
-        memory_id: id.into(),
-        work_item_id: work_item.into(),
-        schema_version: 1,
-        content: "The retrieval path has a stale-anchor issue".into(),
-        status: "open".into(),
-        severity: Some("major".into()),
-        source_type: SourceType::ExternalReference,
-        source_id: "review-001".into(),
-        author_role: AuthorRole::Reviewer,
-        captured_at: timestamp(),
-        supersedes: None,
-        metadata: json!({}),
-        data: MemoryTypeData::Finding {
-            finding_code: "STALE_ANCHOR".into(),
-            related_anchors: vec![],
-            resolution: None,
-            resolved_by: None,
-            resolved_at: None,
-            rejection_evidence: None,
-        },
+fn scope() -> TypedScope {
+    TypedScope {
+        work_item_id: "wi_550e8400-e29b-41d4-a716-446655440000".into(),
+        repository: "oahcom/ai-memory-adapter".into(),
     }
 }
 
-fn blocker() -> EngineeringMemory {
-    let mut memory = finding("blk-001", "WI-001");
-    memory.content = "The tested PR head does not match the current head".into();
-    memory.severity = Some("blocker".into());
-    memory.status = "open".into();
-    memory.source_type = SourceType::ExecutionResult;
-    memory.author_role = AuthorRole::System;
-    memory.data = MemoryTypeData::Blocker {
-        finding_code: "TESTED_HEAD_MISMATCH".into(),
-        related_anchors: vec![],
-        resolved_by: None,
-        resolved_at: None,
-        rejection_evidence: None,
-    };
-    memory
-}
-
-fn invariant() -> EngineeringMemory {
-    let mut memory = finding("inv-001", "WI-001");
-    memory.content = "Reviewer context must remain isolated".into();
-    memory.status = "active".into();
-    memory.severity = None;
-    memory.source_type = SourceType::UserInstruction;
-    memory.author_role = AuthorRole::Coordinator;
-    memory.data = MemoryTypeData::Invariant {
-        invariant_code: "REVIEWER_ISOLATION".into(),
-        scope: "work_item".into(),
-        priority: "frozen".into(),
-        approved_by: "owner-decision-001".into(),
-        effective_at: "2026-11-30T06:00:00Z".into(),
-        revocation_reason: None,
-    };
-    memory
-}
-
-fn ruling() -> EngineeringMemory {
-    let mut memory = finding("rul-001", "WI-001");
-    memory.content = "Retain SQLite as the default backend".into();
-    memory.status = "active".into();
-    memory.severity = None;
-    memory.source_type = SourceType::UserInstruction;
-    memory.author_role = AuthorRole::Coordinator;
-    memory.data = MemoryTypeData::Ruling {
-        ruling_code: "DEFAULT_BACKEND".into(),
-        decision: "retain_sqlite".into(),
-        rationale: "No new runtime dependency in this phase".into(),
-        approved_by: "owner-decision-002".into(),
-        effective_at: "2026-11-30T06:00:00Z".into(),
-        revocation_reason: None,
-    };
-    memory
-}
-
-fn attempt() -> EngineeringMemory {
-    let mut memory = finding("att-001", "WI-001");
-    memory.content = "Ran the focused storage tests".into();
-    memory.status = "started".into();
-    memory.severity = None;
-    memory.source_type = SourceType::ExecutionResult;
-    memory.author_role = AuthorRole::Implementer;
-    memory.data = MemoryTypeData::Attempt {
-        attempt_kind: "test".into(),
-        base_sha: Some("a".repeat(40)),
-        head_sha: Some("b".repeat(40)),
-        result: None,
-        error_fingerprint: None,
-        related_findings: vec![],
-    };
-    memory
-}
-
-fn anti_pattern() -> EngineeringMemory {
-    let mut memory = finding("ap-001", "WI-001");
-    memory.content = "Do not retry an old patch against a changed base".into();
-    memory.status = "active".into();
-    memory.severity = None;
-    memory.source_type = SourceType::ExecutionResult;
-    memory.author_role = AuthorRole::System;
-    memory.data = MemoryTypeData::AntiPattern {
-        pattern_code: "STALE_BASE_RETRY".into(),
-        error_fingerprint: None,
-        occurrence_count: 2,
-        recommended_response: "Rebuild and revalidate from the current base".into(),
-        related_attempts: vec!["att-001".into()],
-    };
-    memory
-}
-
-fn anchor() -> EngineeringMemory {
-    let mut memory = finding("anc-001", "WI-001");
-    memory.content = "Validated PR head and CI state".into();
-    memory.status = "current".into();
-    memory.severity = None;
-    memory.source_type = SourceType::ExecutionResult;
-    memory.author_role = AuthorRole::System;
-    memory.data = MemoryTypeData::Anchor {
-        repo: "oahcom/ai-memory-adapter".into(),
-        base_sha: "a".repeat(40),
-        head_sha: "b".repeat(40),
-        pr: Some(PullRequest {
-            number: 300,
-            url: "https://github.com/oahcom/ai-memory-adapter/pull/300".into(),
+fn metadata() -> (Value, Value) {
+    (
+        json!({
+            "actor_id": "owner-001",
+            "role": "coordinator",
+            "session_id": "session-001"
         }),
-        ci_state: "passed".into(),
-        checked_at: "2026-11-30T06:05:00Z".into(),
+        json!({
+            "source_type": "user_instruction",
+            "source_id": "issue-001",
+            "captured_at": "2026-11-30T10:00:00Z"
+        }),
+    )
+}
+
+fn payload(kind: &str, id: &str) -> Value {
+    let scope = json!({
+        "work_item_id": scope().work_item_id,
+        "repository": "oahcom/ai-memory-adapter"
+    });
+    match kind {
+        "invariant" => json!({
+            "scope": scope,
+            "invariant_id": id,
+            "statement": "All typed reads must be WorkItem scoped.",
+            "severity": "mandatory",
+            "authority": "owner",
+            "status": "active",
+            "supersedes": null
+        }),
+        "ruling" => json!({
+            "scope": scope,
+            "ruling_id": id,
+            "subject": "storage",
+            "decision": "Use SQLite for typed storage.",
+            "rationale": "The adapter already uses SQLite.",
+            "authority": "owner",
+            "status": "active",
+            "supersedes": null
+        }),
+        "open_finding" => json!({
+            "scope": scope,
+            "finding_id": id,
+            "severity": "MAJOR",
+            "description": "A stale retrieval path is not scoped.",
+            "status": "open",
+            "first_discovered_head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "first_discovered_at": "2026-11-30T10:00:00Z",
+            "closed_at": null,
+            "closed_validation_head_sha": null,
+            "closure_anchor_id": null,
+            "related_attempt_ids": [],
+            "related_anchor_ids": []
+        }),
+        "attempt_record" => json!({
+            "scope": scope,
+            "attempt_id": id,
+            "round": 1,
+            "actor_role": "implementer",
+            "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "outcome": "failed",
+            "started_at": "2026-11-30T10:00:00Z",
+            "finished_at": "2026-11-30T10:10:00Z",
+            "error_fingerprints": [],
+            "affected_finding_ids": [],
+            "execution_anchor_ids": [],
+            "summary": "The focused test run failed."
+        }),
+        "anti_pattern" => json!({
+            "scope": scope,
+            "anti_pattern_id": id,
+            "pattern_key": "retry-stale-base",
+            "description": "Retrying a patch on a changed base.",
+            "error_fingerprints": [],
+            "origin_attempt_ids": ["attempt-001"],
+            "status": "active",
+            "recommended_avoidance": "Rebase and rerun validation."
+        }),
+        "frozen_spec" => json!({
+            "scope": scope,
+            "spec_id": id,
+            "version": 1,
+            "content": "The typed storage contract.",
+            "content_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "frozen_at": "2026-11-30T10:00:00Z",
+            "authority": "coordinator"
+        }),
+        "deterministic_check_output" => json!({
+            "scope": scope,
+            "check_id": id,
+            "anchor_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "check_name": "cargo-test",
+            "status": "passed",
+            "output_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "summary": "The focused tests passed.",
+            "executed_at": "2026-11-30T10:00:00Z"
+        }),
+        _ => panic!("unknown fixture kind"),
+    }
+}
+
+fn request(request_id: &str, kind: &str, id: &str) -> TypedStoreRequest {
+    let (created_by, provenance) = metadata();
+    let scope = scope();
+    let mut memory = StoreMemory {
+        kind: kind.into(),
+        schema_version: 1,
+        content_hash: String::new(),
+        created_by,
+        provenance,
+        verification_status: "unverified".into(),
+        payload: payload(kind, id),
     };
-    memory
+    memory.content_hash = calculate_content_hash(&scope, &memory).unwrap();
+    TypedStoreRequest {
+        request_id: request_id.into(),
+        scope,
+        memory,
+    }
 }
 
 async fn open_db(label: &str) -> (SqliteStorage, PathBuf) {
@@ -167,211 +156,221 @@ async fn cleanup(storage: SqliteStorage, path: PathBuf) {
 }
 
 #[tokio::test]
-async fn store_engineering_memory_accepts_valid_finding() {
-    let (storage, path) = open_db("finding").await;
-    let stored = storage
-        .store_engineering_memory(finding("fnd-001", "WI-001"))
-        .await
-        .unwrap();
-    assert!(!stored.duplicate);
-    assert_eq!(stored.memory.memory_type(), MemoryType::Finding);
-    cleanup(storage, path).await;
-}
+async fn accepts_all_eight_contract_kinds() {
+    let (storage, path) = open_db("eight-kinds").await;
+    for (kind, id) in [
+        ("invariant", "inv-001"),
+        ("ruling", "rul-001"),
+        ("open_finding", "finding-001"),
+        ("attempt_record", "attempt-001"),
+        ("anti_pattern", "anti-001"),
+        ("frozen_spec", "spec-001"),
+        ("deterministic_check_output", "check-001"),
+    ] {
+        storage
+            .store_typed_memory(request(&format!("req-{id}"), kind, id))
+            .await
+            .unwrap();
+    }
 
-#[tokio::test]
-async fn store_engineering_memory_accepts_valid_blocker() {
-    let (storage, path) = open_db("blocker").await;
-    let stored = storage.store_engineering_memory(blocker()).await.unwrap();
-    assert_eq!(stored.memory.memory_type(), MemoryType::Blocker);
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn store_engineering_memory_accepts_valid_invariant() {
-    let (storage, path) = open_db("invariant").await;
-    let stored = storage.store_engineering_memory(invariant()).await.unwrap();
-    assert_eq!(stored.memory.memory_type(), MemoryType::Invariant);
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn store_engineering_memory_accepts_valid_ruling() {
-    let (storage, path) = open_db("ruling").await;
-    let stored = storage.store_engineering_memory(ruling()).await.unwrap();
-    assert_eq!(stored.memory.memory_type(), MemoryType::Ruling);
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn store_engineering_memory_accepts_valid_attempt() {
-    let (storage, path) = open_db("attempt").await;
-    let stored = storage.store_engineering_memory(attempt()).await.unwrap();
-    assert_eq!(stored.memory.memory_type(), MemoryType::Attempt);
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn store_engineering_memory_accepts_valid_anti_pattern() {
-    let (storage, path) = open_db("anti-pattern").await;
-    let stored = storage
-        .store_engineering_memory(anti_pattern())
-        .await
-        .unwrap();
-    assert_eq!(stored.memory.memory_type(), MemoryType::AntiPattern);
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn store_engineering_memory_accepts_valid_anchor() {
-    let (storage, path) = open_db("anchor").await;
-    let stored = storage.store_engineering_memory(anchor()).await.unwrap();
-    assert_eq!(stored.memory.memory_type(), MemoryType::Anchor);
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn unknown_memory_type_is_rejected() {
-    let value = serde_json::json!({
-        "memory_type": "unknown"
+    // ExactAnchor is generated from its six-field canonical identity input.
+    let mut anchor = json!({
+        "scope": {
+            "work_item_id": scope().work_item_id,
+            "repository": "oahcom/ai-memory-adapter"
+        },
+        "anchor_id": "",
+        "repo": "oahcom/ai-memory-adapter",
+        "pr": 300,
+        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "ci_state": "passed",
+        "tool_name": "sandbox-executor",
+        "tool_output_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "error_fingerprint": null,
+        "issued_at": "2026-11-30T10:00:00Z",
+        "issuer": "execution-plane"
     });
-    assert!(serde_json::from_value::<MemoryType>(value).is_err());
-}
-
-#[tokio::test]
-async fn invalid_memory_status_transition_is_rejected() {
-    let (storage, path) = open_db("invalid-status").await;
-    let mut memory = finding("fnd-invalid", "WI-001");
-    memory.status = "active".into();
-    assert!(storage.store_engineering_memory(memory).await.is_err());
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn cross_work_item_supersedes_is_rejected() {
-    let (storage, path) = open_db("cross-scope").await;
+    let mut anchor_memory = StoreMemory {
+        kind: "exact_anchor".into(),
+        schema_version: 1,
+        content_hash: String::new(),
+        created_by: metadata().0,
+        provenance: metadata().1,
+        verification_status: "unverified".into(),
+        payload: anchor.clone(),
+    };
+    let anchor_id = {
+        // The public helper validates and computes the full content digest;
+        // the anchor ID itself is calculated by the module's canonical rule.
+        use sha2::{Digest, Sha256};
+        let input = json!({
+            "repo": "oahcom/ai-memory-adapter",
+            "pr": 300,
+            "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "tool_name": "sandbox-executor",
+            "tool_output_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        });
+        let bytes = serde_jcs::to_vec(&input).unwrap();
+        hex::encode(Sha256::digest(bytes))
+    };
+    anchor["anchor_id"] = json!(anchor_id);
+    anchor_memory.payload = anchor;
+    anchor_memory.content_hash = calculate_content_hash(&scope(), &anchor_memory).unwrap();
     storage
-        .store_engineering_memory(finding("fnd-a", "WI-A"))
+        .store_typed_memory(TypedStoreRequest {
+            request_id: "req-anchor-001".into(),
+            scope: scope(),
+            memory: anchor_memory,
+        })
         .await
         .unwrap();
 
-    let mut replacement = finding("fnd-b", "WI-B");
-    replacement.content = "Replacement finding".into();
-    replacement.supersedes = Some("fnd-a".into());
-
-    let error = storage
-        .store_engineering_memory(replacement)
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM typed_memories")
+        .fetch_one(storage.pool())
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("INVALID_SCOPE"));
+        .unwrap();
+    assert_eq!(count, 8);
     cleanup(storage, path).await;
 }
 
 #[tokio::test]
-async fn supersedes_cycle_is_rejected() {
-    let (storage, path) = open_db("cycle").await;
-    let mut self_reference = finding("fnd-cycle", "WI-001");
-    self_reference.supersedes = Some("fnd-cycle".into());
-    assert!(storage
-        .store_engineering_memory(self_reference)
+async fn same_request_id_replays_original_receipt_and_memory_id() {
+    let (storage, path) = open_db("request-replay").await;
+    let first = request("request-001", "invariant", "inv-001");
+    let stored = storage.store_typed_memory(first.clone()).await.unwrap();
+    let replay = storage.store_typed_memory(first).await.unwrap();
+
+    assert_eq!(stored.receipt, replay.receipt);
+    assert_eq!(stored.memory.memory_id, replay.memory.memory_id);
+    assert!(replay.duplicate);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM typed_memories")
+        .fetch_one(storage.pool())
         .await
-        .is_err());
+        .unwrap();
+    assert_eq!(count, 1);
     cleanup(storage, path).await;
 }
 
 #[tokio::test]
-async fn resolved_finding_requires_resolution_evidence() {
-    let (storage, path) = open_db("resolved").await;
-    let mut memory = finding("fnd-resolved", "WI-001");
-    memory.status = "resolved".into();
-    assert!(storage.store_engineering_memory(memory).await.is_err());
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn implementer_cannot_modify_frozen_invariant() {
-    let (storage, path) = open_db("frozen-invariant").await;
-    let mut memory = invariant();
-    memory.author_role = AuthorRole::Implementer;
-    assert!(storage.store_engineering_memory(memory).await.is_err());
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn owner_approval_is_required_for_active_ruling() {
-    let (storage, path) = open_db("ruling-approval").await;
-    let mut memory = ruling();
-    memory.author_role = AuthorRole::Implementer;
-    assert!(storage.store_engineering_memory(memory).await.is_err());
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn same_work_item_content_hash_is_deduplicated() {
-    let (storage, path) = open_db("dedup").await;
-    let first = finding("fnd-first", "WI-001");
-    let mut second = first.clone();
-    second.memory_id = "fnd-second".into();
-    second.captured_at = "2026-11-30T07:00:00Z".into();
-
-    let original = storage.store_engineering_memory(first).await.unwrap();
-    let duplicate = storage.store_engineering_memory(second).await.unwrap();
-    assert!(duplicate.duplicate);
-    assert_eq!(duplicate.memory.memory_id, original.memory.memory_id);
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn different_work_items_do_not_share_deduplication() {
-    let (storage, path) = open_db("scope-dedup").await;
-    let first = finding("fnd-one", "WI-001");
-    let mut second = first.clone();
-    second.memory_id = "fnd-two".into();
-    second.work_item_id = "WI-002".into();
-
-    storage.store_engineering_memory(first).await.unwrap();
-    let stored = storage.store_engineering_memory(second).await.unwrap();
-    assert!(!stored.duplicate);
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn same_memory_id_different_hash_returns_conflict() {
-    let (storage, path) = open_db("id-conflict").await;
+async fn request_id_reuse_with_different_request_digest_conflicts_without_writes() {
+    let (storage, path) = open_db("request-conflict").await;
     storage
-        .store_engineering_memory(finding("fnd-same", "WI-001"))
+        .store_typed_memory(request("request-001", "invariant", "inv-001"))
         .await
         .unwrap();
 
-    let mut changed = finding("fnd-same", "WI-001");
-    changed.content = "Different content".into();
-    let error = storage.store_engineering_memory(changed).await.unwrap_err();
+    let mut changed = request("request-001", "invariant", "inv-001");
+    changed.memory.payload["statement"] = json!("Changed statement.");
+    changed.memory.content_hash = calculate_content_hash(&changed.scope, &changed.memory).unwrap();
+
+    let error = storage.store_typed_memory(changed).await.unwrap_err();
     assert!(error.to_string().contains("IDEMPOTENCY_CONFLICT"));
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM store_receipts")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
     cleanup(storage, path).await;
 }
 
 #[tokio::test]
-async fn duplicate_write_returns_original_receipt() {
-    let (storage, path) = open_db("receipt-dedup").await;
+async fn different_request_ids_for_same_logical_record_share_row_but_keep_receipts() {
+    let (storage, path) = open_db("logical-dedup").await;
     let first = storage
-        .store_engineering_memory(finding("fnd-original", "WI-001"))
+        .store_typed_memory(request("request-001", "invariant", "inv-001"))
+        .await
+        .unwrap();
+    let second = storage
+        .store_typed_memory(request("request-002", "invariant", "inv-001"))
         .await
         .unwrap();
 
-    let mut duplicate = finding("fnd-another-id", "WI-001");
-    duplicate.captured_at = "2026-11-30T07:00:00Z".into();
-    let second = storage.store_engineering_memory(duplicate).await.unwrap();
-
-    assert_eq!(first.receipt, second.receipt);
+    assert_eq!(first.memory.memory_id, second.memory.memory_id);
+    assert!(second.duplicate);
+    let memories: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM typed_memories")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM store_receipts")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    assert_eq!(memories, 1);
+    assert_eq!(receipts, 2);
     cleanup(storage, path).await;
 }
 
 #[tokio::test]
-async fn memory_and_receipt_commit_atomically() {
-    let (storage, path) = open_db("atomic").await;
+async fn same_logical_identity_with_changed_immutable_content_conflicts() {
+    let (storage, path) = open_db("identity-conflict").await;
+    storage
+        .store_typed_memory(request("request-001", "invariant", "inv-001"))
+        .await
+        .unwrap();
 
+    let mut changed = request("request-002", "invariant", "inv-001");
+    changed.memory.payload["statement"] = json!("Different immutable statement.");
+    changed.memory.content_hash = calculate_content_hash(&changed.scope, &changed.memory).unwrap();
+
+    let error = storage.store_typed_memory(changed).await.unwrap_err();
+    assert!(error.to_string().contains("IDENTITY_CONFLICT"));
+    let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM store_receipts")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    assert_eq!(receipts, 1);
+    cleanup(storage, path).await;
+}
+
+#[tokio::test]
+async fn distinct_logical_ids_are_not_deduplicated_by_content_hash() {
+    let (storage, path) = open_db("distinct-ids").await;
+    let first = request("request-001", "invariant", "inv-001");
+    let mut second = request("request-002", "invariant", "inv-002");
+    second.memory.payload["statement"] = first.memory.payload["statement"].clone();
+    second.memory.content_hash = calculate_content_hash(&second.scope, &second.memory).unwrap();
+
+    let a = storage.store_typed_memory(first).await.unwrap();
+    let b = storage.store_typed_memory(second).await.unwrap();
+    assert_ne!(a.memory.memory_id, b.memory.memory_id);
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM typed_memories")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    cleanup(storage, path).await;
+}
+
+#[tokio::test]
+async fn invalid_work_item_id_is_rejected() {
+    let (storage, path) = open_db("bad-work-item").await;
+    let mut value = request("request-001", "invariant", "inv-001");
+    value.scope.work_item_id = "WI-001".into();
+    value.memory.payload["scope"]["work_item_id"] = json!("WI-001");
+    let error = storage.store_typed_memory(value).await.unwrap_err();
+    assert!(error.to_string().contains("INVALID_WORK_ITEM_ID"));
+    cleanup(storage, path).await;
+}
+
+#[tokio::test]
+async fn submitted_content_hash_must_match_flat_preimage() {
+    let (storage, path) = open_db("bad-content-hash").await;
+    let mut value = request("request-001", "invariant", "inv-001");
+    value.memory.content_hash = "0".repeat(64);
+    let error = storage.store_typed_memory(value).await.unwrap_err();
+    assert!(error.to_string().contains("INVALID_TYPED_MEMORY"));
+    cleanup(storage, path).await;
+}
+
+#[tokio::test]
+async fn typed_memory_and_receipt_commit_atomically() {
+    let (storage, path) = open_db("atomic").await;
     sqlx::query(
-        "CREATE TRIGGER fail_receipt_insert
-         BEFORE INSERT ON engineering_memory_receipts
+        "CREATE TRIGGER fail_store_receipt
+         BEFORE INSERT ON store_receipts
          BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END",
     )
     .execute(storage.pool())
@@ -379,190 +378,101 @@ async fn memory_and_receipt_commit_atomically() {
     .unwrap();
 
     assert!(storage
-        .store_engineering_memory(finding("fnd-atomic", "WI-001"))
+        .store_typed_memory(request("request-001", "invariant", "inv-001"))
         .await
         .is_err());
-
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM engineering_memories WHERE memory_id = 'fnd-atomic'",
-    )
-    .fetch_one(storage.pool())
-    .await
-    .unwrap();
-    assert_eq!(count, 0);
+    let memories: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM typed_memories")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM store_receipts")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    assert_eq!(memories, 0);
+    assert_eq!(receipts, 0);
     cleanup(storage, path).await;
 }
 
 #[tokio::test]
-async fn committed_receipt_survives_process_restart() {
-    let (storage, path) = open_db("restart").await;
+async fn receipt_is_retrievable_by_request_id_after_reopen() {
+    let (storage, path) = open_db("receipt-reopen").await;
     let stored = storage
-        .store_engineering_memory(finding("fnd-restart", "WI-001"))
+        .store_typed_memory(request("request-001", "invariant", "inv-001"))
         .await
         .unwrap();
-    let hash = stored.content_hash.clone();
-    let original_receipt = stored.receipt.clone().unwrap();
-
     storage.pool().close().await;
+
     let reopened = SqliteStorage::open(&path).await.unwrap();
-    let recovered = reopened
-        .get_engineering_memory_receipt("WI-001", &hash)
+    let receipt = reopened
+        .get_store_receipt("request-001")
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(recovered, original_receipt);
+    assert_eq!(receipt, stored.receipt);
     cleanup(reopened, path).await;
 }
 
 #[tokio::test]
-async fn failed_transaction_does_not_return_success_receipt() {
-    let (storage, path) = open_db("failed-receipt").await;
-    sqlx::query(
-        "CREATE TRIGGER fail_receipt_insert
-         BEFORE INSERT ON engineering_memory_receipts
-         BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END",
-    )
-    .execute(storage.pool())
-    .await
-    .unwrap();
-
-    let result = storage
-        .store_engineering_memory(finding("fnd-no-receipt", "WI-001"))
-        .await;
-    assert!(result.is_err());
-
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM engineering_memory_receipts WHERE memory_id = 'fnd-no-receipt'",
-    )
-    .fetch_one(storage.pool())
-    .await
-    .unwrap();
-    assert_eq!(count, 0);
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn null_work_item_is_not_a_global_deduplication_scope() {
-    let (storage, path) = open_db("null-work-item").await;
-    let result = sqlx::query(
-        "INSERT INTO engineering_memories (
-            memory_id, work_item_id, memory_type, schema_version, content,
-            status, source_type, source_id, author_role, captured_at,
-            content_hash, supersedes, type_data_json, metadata_json, created_at
-        ) VALUES (
-            'null-id', NULL, 'finding', 1, 'content', 'open',
-            'conversation', 'source', 'reviewer', '2026-11-30T06:00:00Z',
-            'sha256:null', NULL, '{}', '{}', '2026-11-30T06:00:00Z'
-        )",
-    )
-    .execute(storage.pool())
-    .await;
-    assert!(result.is_err());
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn invalid_git_sha_is_rejected() {
-    let (storage, path) = open_db("bad-sha").await;
-    let mut memory = anchor();
-    if let MemoryTypeData::Anchor { base_sha, .. } = &mut memory.data {
-        *base_sha = "invalid".into();
-    }
-    assert!(storage.store_engineering_memory(memory).await.is_err());
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn anchor_requires_trusted_source() {
-    let (storage, path) = open_db("anchor-source").await;
-    let mut memory = anchor();
-    memory.source_type = SourceType::Conversation;
-    assert!(storage.store_engineering_memory(memory).await.is_err());
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn stale_anchor_is_not_current_fact() {
-    let (storage, path) = open_db("stale-anchor").await;
-    let mut memory = anchor();
-    memory.status = "stale".into();
-    let stored = storage.store_engineering_memory(memory).await.unwrap();
-    assert_eq!(stored.memory.status, "stale");
-    cleanup(storage, path).await;
-}
-
-#[tokio::test]
-async fn list_engineering_memories_is_scoped_and_filtered() {
-    let (storage, path) = open_db("list-filter").await;
+async fn typed_listing_is_work_item_scoped_and_filtered() {
+    let (storage, path) = open_db("list").await;
     storage
-        .store_engineering_memory(finding("fnd-list", "WI-001"))
+        .store_typed_memory(request("request-001", "invariant", "inv-001"))
         .await
         .unwrap();
-    storage
-        .store_engineering_memory(finding("fnd-other", "WI-002"))
-        .await
-        .unwrap();
-
     let rows = storage
-        .list_engineering_memories(
-            "WI-001",
-            EngineeringMemoryFilter {
-                memory_type: Some(MemoryType::Finding),
-                status: Some("open".into()),
+        .list_typed_memories(
+            &scope().work_item_id,
+            TypedMemoryFilter {
+                kind: Some("invariant".into()),
+                verification_status: Some("unverified".into()),
                 limit: 10,
                 offset: 0,
             },
         )
         .await
         .unwrap();
-
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].memory.memory_id, "fnd-list");
+    assert_eq!(rows[0].kind, "invariant");
     cleanup(storage, path).await;
 }
 
 #[tokio::test]
-async fn old_database_without_work_item_column_opens_and_migrates() {
-    let path = database_path("legacy-no-work-item");
-    let options = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
-        .unwrap()
-        .create_if_missing(true);
-    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+async fn unknown_kind_is_rejected() {
+    let (storage, path) = open_db("unknown-kind").await;
+    let mut value = request("request-001", "invariant", "inv-001");
+    value.memory.kind = "unknown".into();
+    let error = storage.store_typed_memory(value).await.unwrap_err();
+    assert!(error.to_string().contains("INVALID_TYPED_MEMORY"));
+    cleanup(storage, path).await;
+}
 
-    sqlx::query(
-        "CREATE TABLE memories (
-            id TEXT PRIMARY KEY NOT NULL,
-            session_id TEXT NOT NULL,
-            content TEXT NOT NULL,
-            embedding_json TEXT,
-            metadata_json TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            access_count INTEGER NOT NULL CHECK (access_count >= 0),
-            last_accessed TEXT NOT NULL
-        )",
+#[tokio::test]
+async fn duplicate_string_array_values_are_rejected() {
+    let (storage, path) = open_db("duplicate-array").await;
+    let mut value = request("request-001", "attempt_record", "attempt-001");
+    value.memory.payload["affected_finding_ids"] = json!(["finding-1", "finding-1"]);
+    let error = calculate_content_hash(&value.scope, &value.memory).unwrap_err();
+    assert!(error.to_string().contains("INVALID_TYPED_MEMORY"));
+    cleanup(storage, path).await;
+}
+
+#[tokio::test]
+async fn old_v01_memories_table_remains_independent() {
+    let (storage, path) = open_db("v01-independent").await;
+    let exists: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'memories'",
     )
-    .execute(&pool)
+    .fetch_one(storage.pool())
     .await
     .unwrap();
+    assert_eq!(exists, 1);
 
-    pool.close().await;
-
-    let storage = SqliteStorage::open(&path).await.unwrap();
-    let columns = sqlx::query("PRAGMA table_info(memories)")
-        .fetch_all(storage.pool())
-        .await
-        .unwrap();
-    assert!(columns
-        .iter()
-        .any(|row| row.get::<String, _>("name") == "work_item_id"));
-
-    let table: Option<String> = sqlx::query_scalar(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'engineering_memories'",
-    )
-    .fetch_optional(storage.pool())
-    .await
-    .unwrap();
-    assert_eq!(table.as_deref(), Some("engineering_memories"));
-
+    let typed_fk: Vec<sqlx::sqlite::SqliteRow> =
+        sqlx::query("PRAGMA foreign_key_list(typed_memories)")
+            .fetch_all(storage.pool())
+            .await
+            .unwrap();
+    assert!(typed_fk.is_empty());
     cleanup(storage, path).await;
 }
