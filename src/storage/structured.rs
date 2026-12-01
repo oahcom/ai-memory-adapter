@@ -1,11 +1,18 @@
 //! WorkItem-scoped access to typed engineering memories.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
+use sha2::Digest;
 use sqlx::{sqlite::SqliteRow, Row};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     adapter::{AdapterError, AdapterResult},
+    capability::VerifiedCapability,
+    provenance::{
+        AuthorshipEvent, ConfidentialityLabel, ConfidentialityLevel, ContentDigest,
+        EvidenceTrustClass, ProvenanceNode,
+    },
     storage::{
         sqlite::SqliteStorage,
         typed_memory::{
@@ -23,46 +30,101 @@ pub const REVIEWER_POLICY_VERSION: &str = "reviewer-isolation-v1";
 #[derive(Clone, Debug)]
 pub struct StructuredPrincipal {
     role: AuthorRole,
-    verified: bool,
-    capability_valid: bool,
+    principal_id: String,
+    capability_id: String,
+    expires_at: u64,
+}
+
+/// Converts a cryptographically verified capability into a role-scoped principal.
+/// No public constructor or deserialization implementation exists.
+pub struct PrincipalAuthenticator;
+impl PrincipalAuthenticator {
+    pub fn from_verified_capability(
+        capability: &VerifiedCapability,
+    ) -> AdapterResult<StructuredPrincipal> {
+        let role = match capability.role() {
+            "Worker" => AuthorRole::Implementer,
+            "Reviewer" => AuthorRole::Reviewer,
+            "System" => AuthorRole::System,
+            _ => return Err(AdapterError::Storage("ROLE_ISOLATION_VIOLATION".to_owned())),
+        };
+        if capability.subject().trim().is_empty()
+            || capability.capability_id().trim().is_empty()
+            || capability.expires_at() <= chrono::Utc::now().timestamp().max(0) as u64
+        {
+            return Err(AdapterError::Storage("ROLE_ISOLATION_VIOLATION".to_owned()));
+        }
+        Ok(StructuredPrincipal {
+            role,
+            principal_id: capability.subject().to_owned(),
+            capability_id: capability.capability_id().to_owned(),
+            expires_at: capability.expires_at(),
+        })
+    }
+
+    pub fn from_verified_principal_assertion(
+        assertion: &crate::so_mcp_authority::VerifiedPurposeEnvelope,
+    ) -> AdapterResult<StructuredPrincipal> {
+        if assertion.purpose() != "principal-assertion" {
+            return Err(AdapterError::Storage("ROLE_ISOLATION_VIOLATION".to_owned()));
+        }
+        let role = match assertion.claims().get("role").and_then(Value::as_str) {
+            Some("Worker") => AuthorRole::Implementer,
+            Some("Reviewer") => AuthorRole::Reviewer,
+            Some("System") => AuthorRole::System,
+            _ => return Err(AdapterError::Storage("ROLE_ISOLATION_VIOLATION".to_owned())),
+        };
+        if assertion.signer_identity().trim().is_empty()
+            || assertion.expires_at() <= assertion.verified_at()
+        {
+            return Err(AdapterError::Storage("ROLE_ISOLATION_VIOLATION".to_owned()));
+        }
+        Ok(StructuredPrincipal {
+            role,
+            principal_id: assertion.signer_identity().to_owned(),
+            capability_id: assertion.digest().to_owned(),
+            expires_at: assertion.expires_at().max(0) as u64,
+        })
+    }
 }
 
 impl StructuredPrincipal {
-    pub fn new(role: AuthorRole, verified: bool, capability_valid: bool) -> Self {
-        Self {
-            role,
-            verified,
-            capability_valid,
-        }
-    }
-
     pub fn role(&self) -> AuthorRole {
         self.role
     }
-
-    pub fn is_verified(&self) -> bool {
-        self.verified
+    pub fn principal_id(&self) -> &str {
+        &self.principal_id
     }
-
-    pub fn capability_valid(&self) -> bool {
-        self.capability_valid
+    pub fn capability_id(&self) -> &str {
+        &self.capability_id
     }
-
     pub fn validate(&self, requested_role: AuthorRole) -> AdapterResult<()> {
-        if !self.verified || !self.capability_valid || self.role != requested_role {
+        if self.expires_at <= chrono::Utc::now().timestamp().max(0) as u64
+            || self.principal_id.trim().is_empty()
+            || self.capability_id.trim().is_empty()
+            || self.role != requested_role
+        {
             return Err(AdapterError::Storage("ROLE_ISOLATION_VIOLATION".to_owned()));
         }
         Ok(())
     }
-
     #[cfg(test)]
     fn test_verified(role: AuthorRole) -> Self {
-        Self::new(role, true, true)
+        Self {
+            role,
+            principal_id: "test-principal".into(),
+            capability_id: "test-capability".into(),
+            expires_at: u64::MAX,
+        }
     }
-
     #[cfg(test)]
     fn test_unverified(role: AuthorRole) -> Self {
-        Self::new(role, false, true)
+        Self {
+            role,
+            principal_id: String::new(),
+            capability_id: String::new(),
+            expires_at: 0,
+        }
     }
 }
 
@@ -98,8 +160,28 @@ impl StructuredMemoryStore {
 
     pub async fn insert(
         &self,
+        memory: EngineeringMemory,
+        principal: &StructuredPrincipal,
+    ) -> AdapterResult<bool> {
+        self.insert_inner(memory, principal, None).await
+    }
+
+    /// Stores elevated trust only with an opaque, independently verified provenance-attestation.
+    pub async fn insert_with_provenance_attestation(
+        &self,
+        memory: EngineeringMemory,
+        principal: &StructuredPrincipal,
+        attestation: &crate::so_mcp_authority::VerifiedPurposeEnvelope,
+    ) -> AdapterResult<bool> {
+        self.insert_inner(memory, principal, Some(attestation))
+            .await
+    }
+
+    async fn insert_inner(
+        &self,
         mut memory: EngineeringMemory,
         principal: &StructuredPrincipal,
+        attestation: Option<&crate::so_mcp_authority::VerifiedPurposeEnvelope>,
     ) -> AdapterResult<bool> {
         principal.validate(principal.role())?;
 
@@ -107,70 +189,162 @@ impl StructuredMemoryStore {
         // determines the persisted author role.
         memory.author_role = principal.role();
 
+        // Every newly persisted structured object receives independent C/P metadata.
+        // Unspecified confidentiality is conservatively restricted to its authenticated producer.
+        if memory.metadata.get("provenance_node").is_none() {
+            let label = ConfidentialityLabel {
+                level: ConfidentialityLevel::Restricted,
+                permitted_principals: BTreeSet::from([principal.principal_id().to_owned()]),
+                permitted_purposes: BTreeSet::from(["memory.context.compile".to_owned()]),
+                permitted_audiences: BTreeSet::from([principal.role().as_str().to_owned()]),
+            };
+            let node = ProvenanceNode {
+                provenance_node_id: uuid::Uuid::new_v4().to_string(),
+                object_id: memory.memory_id.clone(),
+                content_digest: ContentDigest {
+                    algorithm: "SHA-256".to_owned(),
+                    value: hex::encode(sha2::Sha256::digest(memory.content.as_bytes())),
+                },
+                producer_identity: principal.principal_id().to_owned(),
+                producer_role: principal.role().as_str().to_owned(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                transformation_id: "source".to_owned(),
+                transformation_version: "1".to_owned(),
+                source_node_ids: Vec::new(),
+                source_node_digests: BTreeMap::new(),
+                authorship_events: vec![AuthorshipEvent {
+                    event_id: uuid::Uuid::new_v4().to_string(),
+                    principal: principal.principal_id().to_owned(),
+                    role: principal.role().as_str().to_owned(),
+                    occurred_at: chrono::Utc::now().to_rfc3339(),
+                }],
+                signature_or_attestation_refs: vec![principal.capability_id().to_owned()],
+                confidentiality_labels: vec![label],
+                evidence_trust_class: EvidenceTrustClass::Authenticated,
+            };
+            let metadata = memory.metadata.as_object_mut().ok_or_else(|| {
+                AdapterError::Storage("metadata must be a JSON object".to_owned())
+            })?;
+            let node_digest = node.canonical_digest().map_err(|_| {
+                AdapterError::Storage("PROVENANCE_CANONICALIZATION_FAILED".to_owned())
+            })?;
+            metadata.insert(
+                "provenance_node".to_owned(),
+                serde_json::to_value(node).map_err(db_error)?,
+            );
+            metadata.insert(
+                "provenance_node_digest".to_owned(),
+                Value::String(node_digest),
+            );
+        }
+
+        let provenance_value = memory
+            .metadata
+            .get("provenance_node")
+            .ok_or_else(|| AdapterError::Storage("PROVENANCE_MISSING".to_owned()))?;
+        let mut provenance_node: ProvenanceNode = serde_json::from_value(provenance_value.clone())
+            .map_err(|_| AdapterError::Storage("PROVENANCE_INVALID".to_owned()))?;
+        provenance_node
+            .verify_content(memory.content.as_bytes())
+            .map_err(|_| AdapterError::Storage("PROVENANCE_DIGEST_MISMATCH".to_owned()))?;
+        let canonical_node_digest = provenance_node
+            .canonical_digest()
+            .map_err(|_| AdapterError::Storage("PROVENANCE_CANONICALIZATION_FAILED".to_owned()))?;
+        if memory
+            .metadata
+            .get("provenance_node_digest")
+            .and_then(Value::as_str)
+            != Some(canonical_node_digest.as_str())
+        {
+            return Err(AdapterError::Storage(
+                "PROVENANCE_CANONICAL_DIGEST_MISMATCH".to_owned(),
+            ));
+        }
+        if provenance_node.object_id != memory.memory_id
+            || provenance_node.producer_identity != principal.principal_id()
+            || provenance_node.producer_role != principal.role().as_str()
+            || !provenance_node
+                .signature_or_attestation_refs
+                .iter()
+                .any(|reference| reference == principal.capability_id())
+        {
+            return Err(AdapterError::Storage(
+                "PROVENANCE_AUTHORITY_BINDING_MISMATCH".to_owned(),
+            ));
+        }
+        if matches!(
+            provenance_node.evidence_trust_class,
+            EvidenceTrustClass::IndependentlyVerified | EvidenceTrustClass::Frozen
+        ) {
+            let verified = attestation
+                .filter(|value| value.purpose() == "provenance-attestation")
+                .ok_or_else(|| {
+                    AdapterError::Storage("PROVENANCE_TRUST_ELEVATION_UNVERIFIED".to_owned())
+                })?;
+            let claims = verified.claims();
+            let attested_node_digest = provenance_node.canonical_digest().map_err(|_| {
+                AdapterError::Storage("PROVENANCE_CANONICALIZATION_FAILED".to_owned())
+            })?;
+            let trust_class = match provenance_node.evidence_trust_class {
+                EvidenceTrustClass::IndependentlyVerified => "independently_verified",
+                EvidenceTrustClass::Frozen => "frozen",
+                _ => unreachable!(),
+            };
+            if verified.signer_identity() == provenance_node.producer_identity
+                || claims.get("provenance_node_id").and_then(Value::as_str)
+                    != Some(&provenance_node.provenance_node_id)
+                || claims.get("object_id").and_then(Value::as_str)
+                    != Some(&provenance_node.object_id)
+                || claims.get("content_digest").and_then(Value::as_str)
+                    != Some(&provenance_node.content_digest.value)
+                || claims.get("provenance_node_digest").and_then(Value::as_str)
+                    != Some(attested_node_digest.as_str())
+                || claims.get("evidence_trust_class").and_then(Value::as_str) != Some(trust_class)
+                || claims.get("producer_identity").and_then(Value::as_str)
+                    != Some(&provenance_node.producer_identity)
+                || claims.get("producer_role").and_then(Value::as_str)
+                    != Some(&provenance_node.producer_role)
+            {
+                return Err(AdapterError::Storage(
+                    "PROVENANCE_TRUST_ATTESTATION_MISMATCH".to_owned(),
+                ));
+            }
+            if !provenance_node
+                .signature_or_attestation_refs
+                .iter()
+                .any(|value| value == verified.digest())
+            {
+                provenance_node
+                    .signature_or_attestation_refs
+                    .push(verified.digest().to_owned());
+            }
+            let digest = provenance_node.canonical_digest().map_err(|_| {
+                AdapterError::Storage("PROVENANCE_CANONICALIZATION_FAILED".to_owned())
+            })?;
+            memory.metadata["provenance_node"] =
+                serde_json::to_value(&provenance_node).map_err(|_| {
+                    AdapterError::Storage("PROVENANCE_CANONICALIZATION_FAILED".to_owned())
+                })?;
+            memory.metadata["provenance_node_digest"] = Value::String(digest);
+        } else if attestation.is_some() {
+            return Err(AdapterError::Storage(
+                "PROVENANCE_UNNECESSARY_TRUST_ATTESTATION".to_owned(),
+            ));
+        }
+
         memory
-            .validate()
+            .validate_for_create()
             .map_err(|error| AdapterError::Storage(error.to_string()))?;
 
-        // Use the domain model's canonical content hash. Do not independently
-        // reconstruct the hash inputs here.
-        let content_hash = memory
-            .content_hash()
+        // Delegate persistence to the authoritative typed-engineering store.
+        // This path owns the SQLite transaction, durable receipt, identity
+        // conflict checks, and supersession chain validation/update.
+        let stored = self
+            .storage
+            .store_engineering_memory(memory)
+            .await
             .map_err(|error| AdapterError::Storage(error.to_string()))?;
-
-        // Preserve the typed-memory storage format, including severity.
-        let type_data_json = serde_json::to_string(&PersistedTypeData {
-            severity: memory.severity.clone(),
-            data: memory.data.clone(),
-        })
-        .map_err(|error| AdapterError::Storage(error.to_string()))?;
-
-        let metadata_json = canonical_json(&memory.metadata)
-            .map_err(|error| AdapterError::Storage(error.to_string()))?;
-
-        // These are the 15 columns in the existing engineering_memories DDL.
-        // severity and all type-specific fields live in type_data_json.
-        let result = sqlx::query(
-            "INSERT INTO engineering_memories (
-                memory_id,
-                work_item_id,
-                memory_type,
-                schema_version,
-                content,
-                status,
-                source_type,
-                source_id,
-                author_role,
-                captured_at,
-                content_hash,
-                supersedes,
-                type_data_json,
-                metadata_json,
-                created_at
-             ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                strftime('%Y-%m-%dT%H:%M:%fZ','now')
-             )
-             ON CONFLICT(memory_id) DO NOTHING",
-        )
-        .bind(&memory.memory_id)
-        .bind(&memory.work_item_id)
-        .bind(memory.memory_type().as_str())
-        .bind(i64::from(memory.schema_version))
-        .bind(&memory.content)
-        .bind(&memory.status)
-        .bind(memory.source_type.as_str())
-        .bind(&memory.source_id)
-        .bind(memory.author_role.as_str())
-        .bind(&memory.captured_at)
-        .bind(content_hash)
-        .bind(&memory.supersedes)
-        .bind(type_data_json)
-        .bind(metadata_json)
-        .execute(self.storage.pool())
-        .await
-        .map_err(db_error)?;
-
-        Ok(result.rows_affected() == 1)
+        Ok(!stored.duplicate)
     }
 
     pub async fn load_for_role(
@@ -322,27 +496,6 @@ fn decode_structured_row(row: &SqliteRow) -> AdapterResult<StructuredMemory> {
     })
 }
 
-fn canonical_json(value: &Value) -> Result<String, serde_json::Error> {
-    fn normalize(value: &Value) -> Value {
-        match value {
-            Value::Object(map) => {
-                let mut keys: Vec<_> = map.keys().collect();
-                keys.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-
-                let mut normalized = Map::new();
-                for key in keys {
-                    normalized.insert(key.clone(), normalize(&map[key]));
-                }
-                Value::Object(normalized)
-            }
-            Value::Array(values) => Value::Array(values.iter().map(normalize).collect()),
-            other => other.clone(),
-        }
-    }
-
-    serde_json::to_string(&normalize(value))
-}
-
 fn db_error(error: impl std::fmt::Display) -> AdapterError {
     AdapterError::Storage(error.to_string())
 }
@@ -351,10 +504,6 @@ fn db_error(error: impl std::fmt::Display) -> AdapterError {
 mod tests {
     use super::*;
     use serde_json::json;
-    use sqlx::{
-        sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-        Row,
-    };
     use std::{
         fs,
         sync::atomic::{AtomicU64, Ordering},
@@ -410,6 +559,64 @@ mod tests {
             resolved_at: None,
             rejection_evidence: None,
         }
+    }
+
+    fn elevated_provenance_memory(
+        id: &str,
+        trust: EvidenceTrustClass,
+        role: AuthorRole,
+    ) -> EngineeringMemory {
+        let mut memory = execution(id, json!({}), finding());
+        let node = ProvenanceNode {
+            provenance_node_id: format!("node-{id}"),
+            object_id: memory.memory_id.clone(),
+            content_digest: ContentDigest {
+                algorithm: "SHA-256".into(),
+                value: hex::encode(sha2::Sha256::digest(memory.content.as_bytes())),
+            },
+            producer_identity: "test-principal".into(),
+            producer_role: role.as_str().into(),
+            created_at: "2026-12-01T00:00:00Z".into(),
+            transformation_id: "source".into(),
+            transformation_version: "1".into(),
+            source_node_ids: vec![],
+            source_node_digests: BTreeMap::new(),
+            authorship_events: vec![],
+            signature_or_attestation_refs: vec!["test-capability".into()],
+            confidentiality_labels: vec![ConfidentialityLabel::public()],
+            evidence_trust_class: trust,
+        };
+        let digest = node.canonical_digest().unwrap();
+        memory.metadata = json!({
+            "provenance_node": node,
+            "provenance_node_digest": digest
+        });
+        memory
+    }
+
+    #[tokio::test]
+    async fn ordinary_worker_and_system_writes_cannot_elevate_provenance_trust() {
+        let (store, path) = store().await;
+        for role in [AuthorRole::Implementer, AuthorRole::System] {
+            for trust in [
+                EvidenceTrustClass::Frozen,
+                EvidenceTrustClass::IndependentlyVerified,
+            ] {
+                let id = format!("elevated-{role:?}-{trust:?}");
+                let error = store
+                    .insert(
+                        elevated_provenance_memory(&id, trust, role),
+                        &StructuredPrincipal::test_verified(role),
+                    )
+                    .await
+                    .expect_err("unattested trust elevation must fail closed");
+                assert!(error
+                    .to_string()
+                    .contains("PROVENANCE_TRUST_ELEVATION_UNVERIFIED"));
+            }
+        }
+        drop(store);
+        let _ = fs::remove_file(path);
     }
 
     async fn assert_no_content_hash_unique_index(pool: &sqlx::SqlitePool, table: &str) {
@@ -721,6 +928,7 @@ mod tests {
         drop(storage);
         let _ = fs::remove_file(path);
     }
+
 
     #[tokio::test]
     async fn reviewer_excludes_unverified_execution_but_other_roles_see_it() {

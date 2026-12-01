@@ -28,6 +28,37 @@ pub struct Capability {
     pub signature: String,
 }
 
+/// Opaque capability that can only be produced after signature, issuer, audience, scope and expiry checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCapability {
+    capability_id: String,
+    subject: String,
+    role: String,
+    expires_at: u64,
+    work_item_ids: Vec<String>,
+    session_ids: Vec<String>,
+}
+impl VerifiedCapability {
+    pub fn capability_id(&self) -> &str {
+        &self.capability_id
+    }
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+    pub fn role(&self) -> &str {
+        &self.role
+    }
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+    pub fn permits_work_item(&self, work_item_id: &str) -> bool {
+        self.work_item_ids.iter().any(|id| id == work_item_id)
+    }
+    pub fn permits_session(&self, session_id: &str) -> bool {
+        self.session_ids.iter().any(|id| id == session_id)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct CapabilityFailure {
     pub code: &'static str,
@@ -170,8 +201,76 @@ pub fn authorize_request(request: &Value, key: &[u8]) -> Result<(), CapabilityFa
     authorize_request_inner(request, key, false)
 }
 
+/// Verify a signed capability and return an opaque authenticated identity.
+/// The operation in `request` is checked by the same authorization path used by the API.
+pub fn verify_and_authenticate(
+    request: &Value,
+    key: &[u8],
+) -> Result<VerifiedCapability, CapabilityFailure> {
+    let typed_request = request
+        .get("payload")
+        .and_then(|payload| payload.get("scope"))
+        .is_some();
+    if typed_request {
+        authorize_typed_request(request, key)?;
+    } else {
+        authorize_request(request, key)?;
+    }
+    let capability_value = request
+        .as_object()
+        .and_then(|object| object.get("capability"))
+        .ok_or_else(|| CapabilityFailure::new("CAPABILITY_INVALID", "capability is required"))?;
+    let capability: Capability =
+        serde_json::from_value(capability_value.clone()).map_err(|_| {
+            CapabilityFailure::new("CAPABILITY_INVALID", "capability structure is invalid")
+        })?;
+    if !matches!(capability.role.as_str(), "Worker" | "Reviewer" | "System") {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_ROLE_DENIED",
+            "principal role is not supported",
+        ));
+    }
+    Ok(VerifiedCapability {
+        capability_id: capability.capability_id,
+        subject: capability.subject,
+        role: capability.role,
+        expires_at: capability.expires_at,
+        work_item_ids: capability.work_item_ids,
+        session_ids: capability.session_ids,
+    })
+}
+
 pub fn authorize_typed_request(request: &Value, key: &[u8]) -> Result<(), CapabilityFailure> {
     authorize_request_inner(request, key, true)
+}
+
+/// Strict typed authorization. Missing or malformed scope never falls back to legacy authorization.
+pub fn verify_typed_and_authenticate(
+    request: &Value,
+    key: &[u8],
+) -> Result<VerifiedCapability, CapabilityFailure> {
+    authorize_typed_request(request, key)?;
+    let capability_value = request
+        .get("capability")
+        .ok_or_else(|| CapabilityFailure::new("CAPABILITY_INVALID", "capability is required"))?;
+    let capability: Capability =
+        serde_json::from_value(capability_value.clone()).map_err(|_| {
+            CapabilityFailure::new("CAPABILITY_INVALID", "capability structure is invalid")
+        })?;
+    if !matches!(capability.role.as_str(), "Worker" | "Reviewer" | "System") {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_ROLE_DENIED",
+            "principal role is not supported",
+        ));
+    }
+    Ok(VerifiedCapability {
+        capability_id: capability.capability_id,
+        subject: capability.subject,
+        role: capability.role,
+        expires_at: capability.expires_at,
+        work_item_ids: capability.work_item_ids,
+        session_ids: capability.session_ids,
+    })
 }
 
 fn authorize_request_inner(
@@ -302,6 +401,24 @@ fn authorize_request_inner(
         .and_then(Value::as_object)
         .ok_or_else(|| CapabilityFailure::new("CAPABILITY_INVALID", "payload must be an object"))?;
 
+    if typed {
+        let scope = payload
+            .get("scope")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                CapabilityFailure::new("CAPABILITY_SCOPE_DENIED", "typed scope is required")
+            })?;
+        if scope
+            .get("repository")
+            .and_then(Value::as_str)
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            return Err(CapabilityFailure::new(
+                "CAPABILITY_SCOPE_DENIED",
+                "repository is required in typed scope",
+            ));
+        }
+    }
     let work_item_id = if typed {
         payload
             .get("scope")
@@ -326,14 +443,16 @@ fn authorize_request_inner(
     }
 
     let session_id = if typed {
-        match operation {
-            "store" => payload
-                .get("memory")
-                .and_then(|memory| memory.get("created_by"))
-                .and_then(|created_by| created_by.get("session_id")),
-            "retrieve" => payload.get("session_id"),
-            _ => None,
-        }
+        payload
+            .get("scope")
+            .and_then(|scope| scope.get("session_id"))
+            .or_else(|| {
+                payload
+                    .get("memory")
+                    .and_then(|memory| memory.get("created_by"))
+                    .and_then(|created_by| created_by.get("session_id"))
+            })
+            .or_else(|| payload.get("session_id"))
     } else {
         payload.get("session_id")
     }
@@ -360,6 +479,7 @@ fn authorize_request_inner(
     match (capability.role.as_str(), operation) {
         ("Worker", "store" | "retrieve") => {}
         ("Reviewer", "retrieve") => {}
+        ("System", "store" | "retrieve") => {}
         _ => {
             return Err(CapabilityFailure::new(
                 "CAPABILITY_OPERATION_DENIED",
@@ -402,6 +522,7 @@ mod tests {
             "payload": {
                 "scope": {
                     "work_item_id": "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                    "session_id": "reviewer-session",
                     "repository": "oahcom/ai-memory-adapter"
                 },
                 "session_id": "reviewer-session",
@@ -477,6 +598,19 @@ mod tests {
     }
 
     #[test]
+    fn verify_and_authenticate_returns_opaque_signed_principal() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let capability = signed_capability("Worker", &["memory.retrieve"], key);
+        let request = typed_request(capability, "retrieve");
+        let verified = verify_and_authenticate(&request, key).expect("signed capability verifies");
+        assert_eq!(verified.subject(), "typed-test");
+        assert_eq!(verified.role(), "Worker");
+        assert!(verified.permits_work_item("wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"));
+        assert!(verified.permits_session("reviewer-session"));
+        assert!(verify_and_authenticate(&request, b"wrong-test-key").is_err());
+    }
+
+    #[test]
     fn typed_worker_can_store_and_retrieve_in_scope() {
         let key = b"0123456789abcdef0123456789abcdef";
         for operation in ["store", "retrieve"] {
@@ -508,6 +642,51 @@ mod tests {
     }
 
     #[test]
+    fn strict_typed_authentication_never_falls_back_to_legacy_scope() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let capability = signed_capability("Worker", &["memory.retrieve"], key);
+        let mut request = typed_request(capability, "retrieve");
+        request["payload"].as_object_mut().unwrap().remove("scope");
+        request["payload"]["work_item_id"] =
+            Value::String("wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into());
+        // The legacy shape is valid, but this strict typed path must not fall back to it.
+        assert!(verify_and_authenticate(&request, key).is_ok());
+        assert_eq!(
+            verify_typed_and_authenticate(&request, key)
+                .unwrap_err()
+                .code,
+            "CAPABILITY_SCOPE_DENIED"
+        );
+    }
+
+    #[test]
+    fn worker_and_reviewer_capabilities_cannot_acquire_system_role() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        for role in ["Worker", "Reviewer"] {
+            let capability = signed_capability(role, &["memory.retrieve"], key);
+            let request = typed_request(capability, "retrieve");
+            let verified = verify_typed_and_authenticate(&request, key).unwrap();
+            assert_eq!(verified.role(), role);
+            assert_ne!(verified.role(), "System");
+            let principal =
+                crate::storage::PrincipalAuthenticator::from_verified_capability(&verified)
+                    .unwrap();
+            assert_ne!(
+                principal.role(),
+                crate::storage::typed_memory::AuthorRole::System
+            );
+            assert_eq!(
+                principal.role(),
+                if role == "Worker" {
+                    crate::storage::typed_memory::AuthorRole::Implementer
+                } else {
+                    crate::storage::typed_memory::AuthorRole::Reviewer
+                }
+            );
+        }
+    }
+
+    #[test]
     fn typed_scope_and_session_are_checked_at_v02_paths() {
         let key = b"0123456789abcdef0123456789abcdef";
         let capability = signed_capability("Worker", &["memory.store", "memory.retrieve"], key);
@@ -524,18 +703,18 @@ mod tests {
 
         let capability = signed_capability("Worker", &["memory.store", "memory.retrieve"], key);
         let mut wrong_session = typed_request(capability, "store");
-        wrong_session["payload"]["memory"]["created_by"]["session_id"] =
+        wrong_session["payload"]["scope"]["session_id"] =
             Value::String("unauthorized-session".into());
         assert_eq!(
             authorize_typed_request(&wrong_session, key)
-                .expect_err("store session must be checked at created_by")
+                .expect_err("store session must be checked at independent typed scope")
                 .code,
             "CAPABILITY_SESSION_DENIED"
         );
 
         let capability = signed_capability("Worker", &["memory.store", "memory.retrieve"], key);
         let mut missing_session = typed_request(capability, "retrieve");
-        missing_session["payload"]["session_id"] = Value::String("".into());
+        missing_session["payload"]["scope"]["session_id"] = Value::String("".into());
         assert_eq!(
             authorize_typed_request(&missing_session, key)
                 .expect_err("retrieve session must be non-empty")

@@ -1,7 +1,9 @@
+#[path = "common/reviewer_auth.rs"]
+mod reviewer_auth;
 use ai_memory_adapter::loop_closure::MergeReceipt;
 use ai_memory_adapter::loop_driver::AllowedAction;
 use ai_memory_adapter::review_context::{
-    compile_context, CheckKind, CompileOptions, DeterministicCheck, EvidenceDocument,
+    compile_context_authenticated, CheckKind, CompileOptions, DeterministicCheck, EvidenceDocument,
     EvidenceSource, IsolationAttestation, ReviewContextInput, ReviewIdentity,
     ReviewerSessionAttestation, REVIEWER_POLICY_VERSION,
 };
@@ -122,57 +124,66 @@ fn context_with_checks(
         ai_memory_adapter::review_context::recompute_session_attestation_hash(&attestation)
             .unwrap();
 
-    compile_context(
-        ReviewContextInput {
-            identity: ReviewIdentity {
-                reviewer_account_id: "reviewer".into(),
-                implementer_account_id: "implementer".into(),
-                reviewer_session_id: "review-session".into(),
-                implementer_session_id: "implement-session".into(),
-                independent_account_binding: true,
-                independent_session_created: true,
-            },
-            repository_id: "oahcom/ai-memory-adapter".into(),
-            handoff_target_repository_id: None,
-            cross_repository_handoff_verified: false,
-            base_sha: BASE.into(),
-            head_sha: HEAD.into(),
-            frozen_spec: EvidenceDocument {
-                content: "Frozen spec".into(),
-                source: EvidenceSource::FrozenSpecification,
-                source_ref: "spec-v1".into(),
-                base_sha: None,
-                head_sha: None,
-            },
-            diff: EvidenceDocument {
-                content: "Diff".into(),
-                source: EvidenceSource::GitDiff,
-                source_ref: "diff-v1".into(),
-                base_sha: Some(BASE.into()),
-                head_sha: Some(HEAD.into()),
-            },
-            repo_context: Some(EvidenceDocument {
-                content: "Read-only repository context".into(),
-                source: EvidenceSource::RepoContext,
-                source_ref: "git-show/HEAD/04-repo-context.md".into(),
-                base_sha: None,
-                head_sha: Some(HEAD.into()),
-            }),
-            session_attestation: Some(attestation),
-            checks,
-            records: Vec::new(),
-            anchors: Vec::new(),
-            isolation: IsolationAttestation {
-                policy_version: Some(REVIEWER_POLICY_VERSION.into()),
-                isolation_proof_present: true,
-                precompiled: false,
-                precompiled_mixed_context: false,
-                source_provenance_complete: true,
-                filter_completed: true,
-                result_complete: true,
-            },
+    let input = ReviewContextInput {
+        identity: ReviewIdentity {
+            reviewer_account_id: "reviewer".into(),
+            implementer_account_id: "implementer".into(),
+            reviewer_session_id: "review-session".into(),
+            implementer_session_id: "implement-session".into(),
+            independent_account_binding: true,
+            independent_session_created: true,
         },
+        repository_id: "oahcom/ai-memory-adapter".into(),
+        work_item_id: "wi-review-fixture".into(),
+        candidate_id: "candidate-review-fixture".into(),
+        tree_sha: "c".repeat(40),
+        handoff_target_repository_id: None,
+        cross_repository_handoff_verified: false,
+        base_sha: BASE.into(),
+        head_sha: HEAD.into(),
+        frozen_spec: EvidenceDocument {
+            content: "Frozen spec".into(),
+            source: EvidenceSource::FrozenSpecification,
+            source_ref: "spec-v1".into(),
+            base_sha: None,
+            head_sha: None,
+        },
+        diff: EvidenceDocument {
+            content: "Diff".into(),
+            source: EvidenceSource::GitDiff,
+            source_ref: "diff-v1".into(),
+            base_sha: Some(BASE.into()),
+            head_sha: Some(HEAD.into()),
+        },
+        repo_context: Some(EvidenceDocument {
+            content: "Read-only repository context".into(),
+            source: EvidenceSource::RepoContext,
+            source_ref: "git-show/HEAD/04-repo-context.md".into(),
+            base_sha: None,
+            head_sha: Some(HEAD.into()),
+        }),
+        session_attestation: Some(attestation),
+        checks,
+        records: Vec::new(),
+        anchors: Vec::new(),
+        isolation: IsolationAttestation {
+            policy_version: Some(REVIEWER_POLICY_VERSION.into()),
+            isolation_proof_present: true,
+            precompiled: false,
+            precompiled_mixed_context: false,
+            source_provenance_complete: true,
+            filter_completed: true,
+            result_complete: true,
+        },
+    };
+    let fixture = reviewer_auth::fixture(&input);
+    compile_context_authenticated(
+        input,
         CompileOptions::default(),
+        &fixture.root,
+        fixture.isolation,
+        fixture.authorization,
+        &fixture.binding,
     )
     .unwrap()
 }

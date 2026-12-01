@@ -1,9 +1,11 @@
+#[path = "common/reviewer_auth.rs"]
+mod reviewer_auth;
 use ai_memory_adapter::review_context::{
-    compile_context, independent_identity, recompute_session_attestation_hash, verify_context_hash,
-    verify_reviewer_session_attestation, Anchor, AnchorKind, AuthorRole, CompileOptions,
-    ContextRecord, DeterministicCheck, EvidenceDocument, EvidenceSource, FindingState,
-    IsolationAttestation, RecordKind, ReviewContextError, ReviewContextInput, ReviewIdentity,
-    ReviewerSessionAttestation, REVIEWER_POLICY_VERSION,
+    compile_context_authenticated, independent_identity, recompute_session_attestation_hash,
+    verify_context_hash, verify_reviewer_session_attestation, Anchor, AnchorKind, AuthorRole,
+    CompileOptions, ContextRecord, DeterministicCheck, EvidenceDocument, EvidenceSource,
+    FindingState, IsolationAttestation, RecordKind, ReviewContextError, ReviewContextInput,
+    ReviewIdentity, ReviewerSessionAttestation, REVIEWER_POLICY_VERSION,
 };
 
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -84,6 +86,9 @@ fn input() -> ReviewContextInput {
     ReviewContextInput {
         identity: identity(),
         repository_id: "oahcom/ai-memory-adapter".into(),
+        work_item_id: "wi-review-fixture".into(),
+        candidate_id: "candidate-review-fixture".into(),
+        tree_sha: "c".repeat(40),
         handoff_target_repository_id: None,
         cross_repository_handoff_verified: false,
         base_sha: BASE.into(),
@@ -123,7 +128,135 @@ fn input() -> ReviewContextInput {
 fn compile(
     value: ReviewContextInput,
 ) -> Result<ai_memory_adapter::review_context::ReviewerContext, ReviewContextError> {
-    compile_context(value, CompileOptions::default())
+    compile_with_options(value, CompileOptions::default())
+}
+
+fn compile_with_options(
+    value: ReviewContextInput,
+    options: CompileOptions,
+) -> Result<ai_memory_adapter::review_context::ReviewerContext, ReviewContextError> {
+    let fixture = reviewer_auth::fixture(&value);
+    compile_context_authenticated(
+        value,
+        options,
+        &fixture.root,
+        fixture.isolation,
+        fixture.authorization,
+        &fixture.binding,
+    )
+}
+
+#[test]
+fn reviewer_authorization_rejects_cross_purpose_expiry_sha_and_session_replay() {
+    let value = input();
+    let fixture = reviewer_auth::fixture(&value);
+
+    let replay = ai_memory_adapter::so_mcp_authority::verify_purpose_envelope(
+        &fixture.root,
+        fixture.isolation.clone(),
+        "reviewer-authorization",
+        "ma.reviewer-context",
+    );
+    assert!(
+        replay.is_err(),
+        "isolation attestation cannot be replayed as authorization"
+    );
+
+    let mut expired = fixture.authorization.clone();
+    expired.issued_at = fixture.now - 3_600;
+    expired.expires_at = fixture.now - 1;
+    reviewer_auth::resign_envelope(&mut expired, &fixture.authorization_signer);
+    let compile_result = compile_context_authenticated(
+        value.clone(),
+        CompileOptions::default(),
+        &fixture.root,
+        fixture.isolation.clone(),
+        expired.clone(),
+        &fixture.binding,
+    );
+    assert_eq!(
+        compile_result,
+        Err(ReviewContextError::CandidateAuthorizationInvalid)
+    );
+    assert!(
+        ai_memory_adapter::so_mcp_authority::verify_purpose_envelope(
+            &fixture.root,
+            expired,
+            "reviewer-authorization",
+            "ma.reviewer-context",
+        )
+        .is_err()
+    );
+
+    for mutate in [
+        ("work_item_id", "wi-other".to_owned()),
+        ("candidate_id", "candidate-other".to_owned()),
+        ("repo", "other/repository".to_owned()),
+        ("base_sha", "e".repeat(40)),
+        ("head_sha", "f".repeat(40)),
+        ("tree_sha", "d".repeat(40)),
+        ("reviewer_session_id", "another-session".to_owned()),
+    ] {
+        let mut binding = fixture.binding.clone();
+        match mutate.0 {
+            "work_item_id" => binding.work_item_id = mutate.1,
+            "candidate_id" => binding.candidate_id = mutate.1,
+            "repo" => binding.repository = mutate.1,
+            "base_sha" => binding.base_sha = mutate.1,
+            "head_sha" => binding.head_sha = mutate.1,
+            "tree_sha" => binding.tree_sha = mutate.1,
+            _ => binding.reviewer_session_id = mutate.1,
+        }
+        let result = compile_context_authenticated(
+            value.clone(),
+            CompileOptions::default(),
+            &fixture.root,
+            fixture.isolation.clone(),
+            fixture.authorization.clone(),
+            &binding,
+        );
+        assert_eq!(
+            result,
+            Err(ReviewContextError::CandidateAuthorizationInvalid)
+        );
+    }
+}
+
+#[test]
+fn nr001_disclosure_is_mandatory_signed_claim() {
+    let value = input();
+    let fixture = reviewer_auth::fixture(&value);
+    let mut attestation = fixture.isolation.clone();
+    attestation.claims["nr_001_disclosure"] = serde_json::Value::String("NR-001 omitted".into());
+    reviewer_auth::resign_envelope(&mut attestation, &fixture.isolation_signer);
+    let result = compile_context_authenticated(
+        value,
+        CompileOptions::default(),
+        &fixture.root,
+        attestation,
+        fixture.authorization,
+        &fixture.binding,
+    );
+    assert_eq!(result, Err(ReviewContextError::IsolationProofMissing));
+}
+
+#[test]
+fn reviewer_authorization_is_bound_to_exact_candidate_and_session() {
+    let value = input();
+    let mut fixture = reviewer_auth::fixture(&value);
+    fixture.binding.candidate_id.push_str("-other");
+    let result = compile_context_authenticated(
+        value,
+        CompileOptions::default(),
+        &fixture.root,
+        fixture.isolation,
+        fixture.authorization,
+        &fixture.binding,
+    );
+    assert_eq!(
+        result,
+        Err(ReviewContextError::CandidateAuthorizationInvalid)
+    );
 }
 
 #[test]
@@ -229,7 +362,7 @@ fn reviewer_cannot_override_visibility_with_include_attempts() {
         EvidenceSource::TrustedReviewer,
     ));
 
-    let context = compile_context(
+    let context = compile_with_options(
         value,
         CompileOptions {
             max_chars: 100_000,
@@ -411,7 +544,7 @@ fn reviewer_context_open_only_excludes_closed_findings() {
     record.state = Some(FindingState::Closed);
     value.records.push(record);
 
-    let context = compile_context(
+    let context = compile_with_options(
         value,
         CompileOptions {
             max_chars: 100_000,
@@ -475,7 +608,7 @@ fn repo_context_counts_against_mandatory_budget() {
     let max_chars = baseline.budget.used_chars.saturating_sub(1);
     assert!(max_chars > 0);
 
-    let result = compile_context(
+    let result = compile_with_options(
         input(),
         CompileOptions {
             max_chars,
@@ -575,5 +708,65 @@ fn session_attestation_hash_is_recomputed() {
     assert_eq!(
         verify_reviewer_session_attestation(&changed, HEAD),
         Err(ReviewContextError::ContextHashMismatch)
+    );
+}
+
+#[test]
+fn reviewer_cannot_self_attest_isolation() {
+    let value = input();
+    let mut fixture = reviewer_auth::fixture(&value);
+    fixture.isolation.signer_identity = value.identity.reviewer_account_id.clone();
+    fixture.isolation.key_id = "reviewer-key".into();
+    reviewer_auth::resign_envelope(&mut fixture.isolation, &fixture.authorization_signer);
+    let result = compile_context_authenticated(
+        value,
+        CompileOptions::default(),
+        &fixture.root,
+        fixture.isolation,
+        fixture.authorization,
+        &fixture.binding,
+    );
+    assert_eq!(result, Err(ReviewContextError::IsolationProofMissing));
+}
+
+#[test]
+fn public_trusted_clock_rejects_validly_signed_expiry_and_effective_revocation() {
+    let value = input();
+    let fixture = reviewer_auth::fixture(&value);
+    let mut expired = fixture.authorization.clone();
+    expired.issued_at = fixture.now - 3_600;
+    expired.expires_at = fixture.now - 1;
+    reviewer_auth::resign_envelope(&mut expired, &fixture.authorization_signer);
+    let compile_result = compile_context_authenticated(
+        value.clone(),
+        CompileOptions::default(),
+        &fixture.root,
+        fixture.isolation.clone(),
+        expired.clone(),
+        &fixture.binding,
+    );
+    assert_eq!(
+        compile_result,
+        Err(ReviewContextError::CandidateAuthorizationInvalid)
+    );
+    assert!(
+        ai_memory_adapter::so_mcp_authority::verify_purpose_envelope(
+            &fixture.root,
+            expired,
+            "reviewer-authorization",
+            "ma.reviewer-context"
+        )
+        .is_err()
+    );
+
+    let revoked = reviewer_auth::fixture_with_revoked_key(&value, true);
+    assert!(
+        ai_memory_adapter::so_mcp_authority::verify_purpose_envelope(
+            &revoked.root,
+            revoked.authorization,
+            "reviewer-authorization",
+            "ma.reviewer-context"
+        )
+        .is_err()
     );
 }
