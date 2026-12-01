@@ -131,17 +131,18 @@ def run(binary, db, so_repo):
         prov = MemoryProvenance(
             source_type="execution_result", source_id="e2e-client",
             captured_at="2026-11-30T12:00:00Z")
-        result = client.store(
-            work_item_id=w, session_id=s, content="client integration",
-            provenance=prov, idempotency_key="client-e2e")
         client_status = client.get_store_status(
-            work_item_id=w, session_id=s, idempotency_key="client-e2e",
-            payload_digest=digest(
-                w, s, "client integration",
-                {"source_type": "execution_result", "source_id": "e2e-client",
-                 "captured_at": "2026-11-30T12:00:00Z"}, {}))
+            work_item_id=w, session_id=s, idempotency_key=key,
+            payload_digest=d)
         assert client_status.status == "PERSISTED"
-        assert client_status.memory_id == result.memory_id
+        assert client_status.memory_id == mid
+        missing_status = client.get_store_status(
+            work_item_id=w, session_id=s, idempotency_key="unknown",
+            payload_digest=d)
+        assert missing_status.status == "NOT_FOUND"
+        client.store(
+            work_item_id=w, session_id=s, content="client integration",
+            provenance=prov)
         entries = client.retrieve(
             work_item_id=w, session_id=s, query="client integration", limit=5)
         assert any(getattr(x, "content", None) == "client integration"
