@@ -368,12 +368,7 @@ fn local_precheck_fails_closed_for_all_rejection_conditions() {
     // Adding Merge to the allowlist must never bypass the independent Gate.
     let mut state = snapshot();
     state.allowed_actions.push(PublishAction::Merge);
-    assert_rejected(
-        &req,
-        &state,
-        now,
-        BrokerErrorCode::MergeGateNotVerified,
-    );
+    assert_rejected(&req, &state, now, BrokerErrorCode::MergeGateNotVerified);
 
     let mut req = request();
     req.idempotency_key.clear();
