@@ -143,6 +143,93 @@ jobs:
               return;
             }
 
+            let approvedHeadConcerns = null;
+
+            if (registryChanged) {
+              // The registry-change approval gate above must pass
+              // before the PR-head registry is read.
+              let headResponse;
+
+              try {
+                headResponse = await github.rest.repos.getContent({
+                  owner,
+                  repo,
+                  path: registryPath,
+                  ref: pr.head.sha
+                });
+              } catch (error) {
+                if (error.status === 404) {
+                  fail(
+                    "CARRIER-000: Carrier Registry does not exist on the PR head."
+                  );
+                  return;
+                }
+
+                throw error;
+              }
+
+              if (Array.isArray(headResponse.data) ||
+                  headResponse.data.type !== "file" ||
+                  headResponse.data.encoding !== "base64" ||
+                  !headResponse.data.content) {
+                fail(
+                  "CARRIER-000: Carrier Registry does not exist or is not a readable file on the PR head."
+                );
+                return;
+              }
+
+              let headRegistry;
+
+              try {
+                headRegistry = JSON.parse(
+                  Buffer.from(
+                    headResponse.data.content,
+                    "base64"
+                  ).toString("utf8")
+                );
+              } catch (error) {
+                fail(
+                  `CARRIER-000: PR-head Carrier Registry is not valid JSON: ${error.message}`
+                );
+                return;
+              }
+
+              if (!headRegistry.concerns ||
+                  typeof headRegistry.concerns !== "object" ||
+                  Array.isArray(headRegistry.concerns)) {
+                fail(
+                  "CARRIER-000: PR-head Carrier Registry concerns structure is invalid."
+                );
+                return;
+              }
+
+              const baseConcerns = registry.concerns;
+              const headConcerns = headRegistry.concerns;
+              const isDeepStrictEqual =
+                require("util").isDeepStrictEqual;
+
+              // Every concern already present on base must remain
+              // present and deeply identical on the PR head.
+              for (const [existingId, baseConcern]
+                of Object.entries(baseConcerns)) {
+                if (!Object.prototype.hasOwnProperty.call(
+                      headConcerns,
+                      existingId
+                    ) ||
+                    !isDeepStrictEqual(
+                      headConcerns[existingId],
+                      baseConcern
+                    )) {
+                  fail(
+                    `CARRIER-003: Canonical carrier conflict for ${existingId}.`
+                  );
+                  return;
+                }
+              }
+
+              approvedHeadConcerns = headConcerns;
+            }
+
             const body = pr.body || "";
 
             const concernId = field(body, "Concern");
@@ -157,6 +244,31 @@ jobs:
                 "CARRIER-001: Missing required Concern field."
               );
               return;
+            }
+
+            if (approvedHeadConcerns !== null &&
+                !Object.prototype.hasOwnProperty.call(
+                  registry.concerns,
+                  concernId
+                ) &&
+                Object.prototype.hasOwnProperty.call(
+                  approvedHeadConcerns,
+                  concernId
+                )) {
+              // Import only the concern declared by this PR.
+              // Policy, retired candidates, and all existing
+              // concerns continue to come from the base registry.
+              registry = {
+                ...registry,
+                concerns: {
+                  ...registry.concerns,
+                  [concernId]: approvedHeadConcerns[concernId]
+                }
+              };
+
+              core.info(
+                `CARRIER-BOOTSTRAP-CONCERN: Newly registered concern ${concernId}.`
+              );
             }
 
             const concern = registry.concerns[concernId];
