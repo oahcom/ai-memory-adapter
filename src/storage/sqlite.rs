@@ -24,6 +24,9 @@ use crate::context::injector::escape_context_content;
 /// the composite indexes ensure the database can serve the bounded query efficiently.
 pub const MAX_QUERY_CANDIDATES: usize = 1000;
 
+/// Latest MA-owned SQLite schema version supported by this binary.
+pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+
 pub struct SqliteStorage {
     pool: SqlitePool,
     #[cfg(any(test, feature = "test-support"))]
@@ -53,6 +56,25 @@ async fn initialize_schema(
         .map_err(storage_error)?;
 
     let migration = async {
+        // V2-DB-17: the MA database schema version is independent of the
+        // protocol version and is stored in SQLite's application-owned
+        // user_version field.
+        //
+        // This check MUST precede every schema DDL statement. BEGIN IMMEDIATE
+        // already holds the reserved write lock, so the inspected version
+        // cannot be concurrently advanced by another writer before commit.
+        let schema_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+        if schema_version > CURRENT_SCHEMA_VERSION {
+            return Err(AdapterError::Storage(format!(
+                "unsupported database schema version: found {schema_version}, \
+                 maximum supported version is {CURRENT_SCHEMA_VERSION}"
+            )));
+        }
+
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS memories (
                 id TEXT PRIMARY KEY NOT NULL,
@@ -172,10 +194,6 @@ async fn initialize_schema(
                     )));
                 }
 
-                sqlx::query("DROP TABLE memory_idempotency_legacy")
-                    .execute(&mut *connection)
-                    .await
-                    .map_err(storage_error)?;
             } else if !has_request_id {
                 return Err(AdapterError::Storage(
                     "memory_idempotency has neither request_id nor idempotency_key".into(),
@@ -1176,6 +1194,17 @@ async fn initialize_schema(
         crate::broker_store::BrokerStore::initialize_schema_in_transaction(&mut connection)
             .await
             .map_err(|error| AdapterError::Storage(error.to_string()))?;
+
+        // Publish the MA schema version only after every schema component,
+        // including BrokerStore, has been initialized successfully.
+        // This statement participates in the same transaction as all DDL.
+        // Reopening a version-1 database writes the same value and is
+        // therefore idempotent (V2-DB-18).
+        let version_update = format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION}");
+        sqlx::query(&version_update)
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
 
         Ok::<(), AdapterError>(())
     }
