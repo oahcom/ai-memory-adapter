@@ -149,11 +149,6 @@ pub fn evaluate_publish(
     if request.idempotency_key.trim().is_empty() {
         return reject(BrokerErrorCode::PathInvalid);
     }
-    // Merge authorization remains disabled until an independently
-    // verifiable Merge Gate artifact is part of the authority contract.
-    if request.action == PublishAction::Merge {
-        return reject(BrokerErrorCode::MergeGateNotVerified);
-    }
     if request.work_item_id != snapshot.work_item_id {
         return reject(BrokerErrorCode::WorkItemMismatch);
     }
@@ -203,6 +198,12 @@ pub fn evaluate_publish(
 
     if !snapshot.allowed_actions.contains(&request.action) {
         return reject(BrokerErrorCode::ActionNotAllowed);
+    }
+
+    // Merge authorization remains disabled until an independently
+    // verifiable Merge Gate artifact is part of the authority contract.
+    if request.action == PublishAction::Merge {
+        return reject(BrokerErrorCode::MergeGateNotVerified);
     }
 
     PublishDecision::Approved(PublishPlan {
