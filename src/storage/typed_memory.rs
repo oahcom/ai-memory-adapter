@@ -20,7 +20,7 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqliteConnection};
+use sqlx::{Row, Sqlite, Transaction};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -999,7 +999,7 @@ fn decode_receipt(row: &sqlx::sqlite::SqliteRow) -> Result<StoreReceipt, TypedMe
 }
 
 async fn receipt_by_request(
-    connection: &mut SqliteConnection,
+    connection: &mut Transaction<'_, Sqlite>,
     request_id: &str,
 ) -> Result<Option<StoreReceipt>, TypedMemoryError> {
     let row = sqlx::query(
@@ -1007,7 +1007,7 @@ async fn receipt_by_request(
          FROM store_receipts WHERE request_id = ?",
     )
     .bind(request_id)
-    .fetch_optional(&mut *connection)
+    .fetch_optional(&mut **connection)
     .await
     .map_err(storage)?;
     row.map(|row| decode_receipt(&row)).transpose()
@@ -1021,14 +1021,15 @@ impl SqliteStorage {
     ) -> Result<StoredTypedMemory, TypedMemoryError> {
         let (digest, scope_hash, identity) = validate_request(&request)?;
         let kind = TypedMemoryKind::parse(&request.memory.kind)?;
-        let mut connection = self.pool().acquire().await.map_err(storage)?;
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut *connection)
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
 
         let result = async {
-            if let Some(existing) = receipt_by_request(&mut connection, &request.request_id).await?
+            if let Some(existing) =
+                receipt_by_request(&mut transaction, &request.request_id).await?
             {
                 if existing.request_digest != digest || existing.scope_key != scope_hash {
                     return Err(TypedMemoryError::IdempotencyConflict(
@@ -1037,7 +1038,7 @@ impl SqliteStorage {
                 }
                 let row = sqlx::query("SELECT * FROM typed_memories WHERE memory_id = ?")
                     .bind(&existing.memory_id)
-                    .fetch_one(&mut *connection)
+                    .fetch_one(&mut *transaction)
                     .await
                     .map_err(storage)?;
                 let memory = decode_envelope(&row)?;
@@ -1056,7 +1057,7 @@ impl SqliteStorage {
             .bind(&request.scope.repository)
             .bind(kind.as_str())
             .bind(&identity)
-            .fetch_optional(&mut *connection)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(storage)?;
 
@@ -1099,7 +1100,7 @@ impl SqliteStorage {
                 .bind(encode(&envelope.provenance)?)
                 .bind(&envelope.verification_status)
                 .bind(encode(&envelope.payload)?)
-                .execute(&mut *connection)
+                .execute(&mut *transaction)
                 .await
                 .map_err(storage)?;
                 (memory_id, envelope, false)
@@ -1122,7 +1123,7 @@ impl SqliteStorage {
             .bind(&receipt.scope_key)
             .bind(&receipt.memory_id)
             .bind(&receipt.created_at)
-            .execute(&mut *connection)
+            .execute(&mut *transaction)
             .await
             .map_err(storage)?;
 
@@ -1136,14 +1137,11 @@ impl SqliteStorage {
 
         match result {
             Ok(value) => {
-                sqlx::query("COMMIT")
-                    .execute(&mut *connection)
-                    .await
-                    .map_err(storage)?;
+                transaction.commit().await.map_err(storage)?;
                 Ok(value)
             }
             Err(error) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+                transaction.rollback().await.map_err(storage)?;
                 Err(error)
             }
         }
