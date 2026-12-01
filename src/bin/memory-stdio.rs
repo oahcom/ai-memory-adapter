@@ -510,9 +510,7 @@ async fn handle(
                 .zip(object.get("payload").and_then(Value::as_object))
                 .is_some_and(|(operation, payload)| {
                     is_typed_v2_request(operation, payload)
-                        || payload
-                            .get("capability")
-                            .and_then(Value::as_str)
+                        || payload.get("capability").and_then(Value::as_str)
                             == Some("compile_context")
                 });
         if typed_v2 {
