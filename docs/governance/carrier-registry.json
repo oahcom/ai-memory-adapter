@@ -75,6 +75,15 @@
       "allowed_roles": [
         "FOLLOWUP"
       ]
+    },
+    "CONVERGENCE-CONTROL": {
+      "description": "Convergence-control alignment covering defect-vector trajectory handling, fix-round head-SHA provenance, and canonical failure-fingerprint validation across intake, gate, and persistence.",
+      "status": "ACTIVE",
+      "canonical_pr": 148,
+      "protocol_parent": null,
+      "allowed_roles": [
+        "CANONICAL"
+      ]
     }
   },
   "retired_candidates": [
