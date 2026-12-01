@@ -1966,11 +1966,19 @@ impl MissingReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MissingItem {
     pub memory_type: TypedMemoryKind,
+    pub item_id: Option<String>,
+    pub requirement: String,
     pub reason: MissingReason,
 }
 
 impl MissingItem {
-    pub fn sort_key(&self) -> (u8, u8) {
-        (self.memory_type.sort_order(), self.reason.sort_order())
+    pub fn sort_key(&self) -> (u8, bool, String, u8, Vec<u8>) {
+        (
+            self.memory_type.sort_order(),
+            self.item_id.is_some(),
+            self.item_id.clone().unwrap_or_default(),
+            self.reason.sort_order(),
+            self.requirement.as_bytes().to_vec(),
+        )
     }
 }

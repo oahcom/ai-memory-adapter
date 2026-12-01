@@ -4,16 +4,16 @@
 // table. Compilation depends on `TypedMemoryStore`, not on `SqliteStorage`.
 
 use async_trait::async_trait;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Serialize};
 use sqlx::{Row, SqlitePool};
 
 use crate::adapter::AdapterError;
 use crate::adapter::models::{
-    CheckArtifactFields, CompiledContext, CompiledItem, DeterministicCheckResult,
-    DiffArtifactFields, FindingState, MemoryStatus, MissingItem, MissingReason,
-    QueryTypedForCompileRequest, QueryTypedForCompileResponse, StoreTypedRequest,
-    StoreTypedResponse, TransitionFindingRequest, TransitionFindingResponse,
-    TypedMemoryFields, TypedMemoryKind, TypedMemoryRecord,
+    CheckArtifactFields, CompiledItem, DeterministicCheckResult, DiffArtifactFields,
+    FindingState, MemoryStatus, MissingItem, MissingReason, QueryTypedForCompileRequest,
+    QueryTypedForCompileResponse, StoreTypedRequest, StoreTypedResponse,
+    TransitionFindingRequest, TransitionFindingResponse, TypedMemoryFields,
+    TypedMemoryKind, TypedMemoryRecord,
 };
 
 pub type AdapterResult<T> = Result<T, AdapterError>;
@@ -862,17 +862,21 @@ fn calculate_missing_items(
             {
                 missing.push(MissingItem {
                     memory_type,
+                    item_id: None,
+                    requirement: "A record of this required memory type must be present"
+                        .into(),
                     reason: MissingReason::RequiredTypeAbsent,
                 });
             }
         }
     }
 
-    missing.sort_by(|left, right| {
-        left.sort_key().cmp(&right.sort_key())
-    });
+    missing.sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
     missing.dedup_by(|left, right| {
-        left.memory_type == right.memory_type && left.reason == right.reason
+        left.memory_type == right.memory_type
+            && left.item_id == right.item_id
+            && left.reason == right.reason
+            && left.requirement == right.requirement
     });
 
     Ok(missing)

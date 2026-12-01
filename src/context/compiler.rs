@@ -7,23 +7,15 @@
 use std::cmp::Ordering;
 
 use async_trait::async_trait;
+use chrono::DateTime;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::adapter::{
-    AdapterError, AdapterResult, DiffArtifactFields, CheckArtifactFields,
-    ExactAnchorFields, MemoryStatus, OpenFindingFields, TypedMemoryFields,
-    TypedMemoryKind, TypedMemoryRecord,
+    AdapterError, AdapterResult, CheckArtifactFields, CompileRole, CompiledContext,
+    CompiledItem, DiffArtifactFields, ExactAnchorFields, MemoryStatus, MissingItem,
+    MissingReason, OpenFindingFields, TypedMemoryFields, TypedMemoryKind, TypedMemoryRecord,
 };
 
-/// The consumer for which a context is compiled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompileRole {
-    Implementer,
-    Reviewer,
-    Coordinator,
-}
 
 /// The storage query used by the compiler.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,49 +43,9 @@ pub trait TypedMemoryStore: Send + Sync {
     ) -> AdapterResult<QueryTypedForCompileResponse>;
 }
 
-/// One memory admitted to the compiled projection.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CompiledItem {
-    pub memory_id: String,
-    pub memory_type: TypedMemoryKind,
-    pub schema_version: u32,
-    pub content: TypedMemoryFields,
-    pub content_hash: String,
-}
 
-/// Why a required memory or artifact could not be included.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MissingReason {
-    NotFound,
-    AnchorMismatch,
-    InvalidArtifact,
-    BudgetExceeded,
-    NotDeterministic,
-    NotAvailable,
-}
 
-/// A deterministic description of missing compilation evidence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MissingItem {
-    pub kind: TypedMemoryKind,
-    pub item_id: Option<String>,
-    pub requirement: String,
-    pub reason: MissingReason,
-}
 
-/// Result of compiling one work item's typed memory.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CompiledContext {
-    pub work_item_id: String,
-    pub role: CompileRole,
-    pub anchor_sha: Option<String>,
-    pub items: Vec<CompiledItem>,
-    pub complete: bool,
-    pub missing_items: Vec<MissingItem>,
-    pub included_chars: usize,
-    pub budget_chars: usize,
-}
 
 #[derive(Debug, Clone)]
 struct Candidate {
@@ -197,7 +149,7 @@ pub async fn compile_at_anchor(
 
     if selected_anchor.is_none() {
         missing_items.push(MissingItem {
-            kind: TypedMemoryKind::ExactAnchor,
+            memory_type: TypedMemoryKind::ExactAnchor,
             item_id: None,
             requirement: "A valid exact anchor for this work item is required".into(),
             reason: if requested_anchor_sha.is_some() {
@@ -272,7 +224,7 @@ pub async fn compile_at_anchor(
         let required = candidate.chars();
         if required > budget_chars.saturating_sub(included_chars) {
             missing_items.push(MissingItem {
-                kind: candidate.item.memory_type,
+                memory_type: candidate.item.memory_type,
                 item_id: Some(candidate.item.memory_id.clone()),
                 requirement: "The complete serialized memory must fit the context budget"
                     .into(),
@@ -296,7 +248,7 @@ pub async fn compile_at_anchor(
         })
     {
         missing_items.push(MissingItem {
-            kind: TypedMemoryKind::ExactAnchor,
+            memory_type: TypedMemoryKind::ExactAnchor,
             item_id: selected_anchor.as_ref().map(|(id, _)| id.clone()),
             requirement: "The selected exact anchor must be included in the compiled context"
                 .into(),
@@ -396,7 +348,7 @@ fn validate_reviewer_evidence(
             record.memory_type == TypedMemoryKind::DiffArtifact
         });
         missing.push(MissingItem {
-            kind: TypedMemoryKind::DiffArtifact,
+            memory_type: TypedMemoryKind::DiffArtifact,
             item_id: invalid.map(|record| record.memory_id.clone()),
             requirement: "A valid immutable diff artifact bound to the selected anchor is required"
                 .into(),
@@ -421,7 +373,7 @@ fn validate_reviewer_evidence(
             record.memory_type == TypedMemoryKind::CheckArtifact
         });
         missing.push(MissingItem {
-            kind: TypedMemoryKind::CheckArtifact,
+            memory_type: TypedMemoryKind::CheckArtifact,
             item_id: invalid.map(|record| record.memory_id.clone()),
             requirement: "At least one deterministic check bound to the selected diff and anchor is required"
                 .into(),
@@ -440,7 +392,7 @@ fn validate_reviewer_evidence(
         )
     }) {
         missing.push(MissingItem {
-            kind: TypedMemoryKind::Invariant,
+            memory_type: TypedMemoryKind::Invariant,
             item_id: None,
             requirement: "Frozen specification or approved ruling records are required"
                 .into(),
@@ -464,7 +416,7 @@ fn validate_requested_anchor_evidence(
                 if !valid_diff(fields, &anchor.anchor_sha) =>
             {
                 missing.push(MissingItem {
-                    kind: TypedMemoryKind::DiffArtifact,
+                    memory_type: TypedMemoryKind::DiffArtifact,
                     item_id: Some(record.memory_id.clone()),
                     requirement: "Diff artifact must match the selected exact anchor".into(),
                     reason: MissingReason::AnchorMismatch,
@@ -474,7 +426,7 @@ fn validate_requested_anchor_evidence(
                 if !valid_check_artifact(fields, &anchor.anchor_sha, &[]) =>
             {
                 missing.push(MissingItem {
-                    kind: TypedMemoryKind::CheckArtifact,
+                    memory_type: TypedMemoryKind::CheckArtifact,
                     item_id: Some(record.memory_id.clone()),
                     requirement: "Check artifact must match the selected exact anchor".into(),
                     reason: MissingReason::AnchorMismatch,
@@ -485,32 +437,6 @@ fn validate_requested_anchor_evidence(
     }
 }
 
-fn reviewer_record_is_valid(
-    record: &TypedMemoryRecord,
-    anchor: Option<&ExactAnchorFields>,
-) -> bool {
-    match &record.content {
-        TypedMemoryFields::Invariant(_) | TypedMemoryFields::Ruling(_) => true,
-        TypedMemoryFields::OpenFinding(fields) => finding_is_open(fields),
-        TypedMemoryFields::ExactAnchor(fields) => {
-            anchor.map_or(false, |selected| fields.anchor_sha == selected.anchor_sha)
-        }
-        TypedMemoryFields::DiffArtifact(fields) => {
-            anchor.map_or(false, |selected| valid_diff(fields, &selected.anchor_sha))
-        }
-        TypedMemoryFields::CheckArtifact(fields) => {
-            let Some(selected) = anchor else {
-                return false;
-            };
-            let diffs: Vec<DiffArtifactFields> = Vec::new();
-            valid_check_artifact(fields, &selected.anchor_sha, &diffs)
-                || (is_valid_check_shape(fields)
-                    && fields.anchor_sha == selected.anchor_sha
-                    && is_git_sha(&fields.subject_sha))
-        }
-        TypedMemoryFields::Attempt(_) | TypedMemoryFields::AntiPattern(_) => false,
-    }
-}
 
 fn finding_is_open(fields: &OpenFindingFields) -> bool {
     fields.resolved_at.is_none()
@@ -520,18 +446,6 @@ fn finding_is_open(fields: &OpenFindingFields) -> bool {
             .map_or(true, |resolution| resolution.trim().is_empty())
 }
 
-fn valid_diff(fields: &DiffArtifactFields, anchor_sha: &str) -> bool {
-    fields.anchor_sha == anchor_sha
-        && is_git_sha(&fields.base_sha)
-        && is_git_sha(&fields.head_sha)
-        && is_git_sha(&fields.anchor_sha)
-        && is_sha256(&fields.diff_sha256)
-        && !fields.artifact_id.trim().is_empty()
-        && !fields.work_item_id.trim().is_empty()
-        && !fields.diff_ref.trim().is_empty()
-        && !fields.generated_by.trim().is_empty()
-        && fields.generated_at.timezone().to_string() == "UTC"
-}
 
 fn valid_check_artifact(
     fields: &CheckArtifactFields,
@@ -544,31 +458,6 @@ fn valid_check_artifact(
         && diffs.iter().any(|diff| diff.head_sha == fields.subject_sha)
 }
 
-fn is_valid_check_shape(fields: &CheckArtifactFields) -> bool {
-    let result_name = serde_json::to_value(&fields.result)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned));
-
-    let exit_matches = match result_name.as_deref() {
-        Some("passed") => fields.exit_code == 0,
-        Some("failed") => fields.exit_code != 0,
-        Some("skipped") | Some("error") => true,
-        _ => false,
-    };
-
-    exit_matches
-        && is_git_sha(&fields.anchor_sha)
-        && is_git_sha(&fields.subject_sha)
-        && is_sha256(&fields.command_digest)
-        && is_sha256(&fields.log_sha256)
-        && !fields.artifact_id.trim().is_empty()
-        && !fields.work_item_id.trim().is_empty()
-        && !fields.check_id.trim().is_empty()
-        && !fields.log_ref.trim().is_empty()
-        && !fields.generated_by.trim().is_empty()
-        && fields.generated_at.timezone().to_string() == "UTC"
-        && matches!(result_name.as_deref(), Some("passed"))
-}
 
 fn is_git_sha(value: &str) -> bool {
     matches!(value.len(), 40 | 64)
@@ -601,26 +490,7 @@ fn missing_kind_rank(kind: TypedMemoryKind) -> u8 {
     kind_rank(kind)
 }
 
-fn missing_reason_rank(reason: MissingReason) -> u8 {
-    match reason {
-        MissingReason::NotFound => 0,
-        MissingReason::AnchorMismatch => 1,
-        MissingReason::InvalidArtifact => 2,
-        MissingReason::BudgetExceeded => 3,
-        MissingReason::NotDeterministic => 4,
-        MissingReason::NotAvailable => 5,
-    }
-}
 
-fn sort_missing_items(items: &mut [MissingItem]) {
-    items.sort_by(|left, right| {
-        missing_kind_rank(left.kind)
-            .cmp(&missing_kind_rank(right.kind))
-            .then_with(|| left.item_id.cmp(&right.item_id))
-            .then_with(|| missing_reason_rank(left.reason).cmp(&missing_reason_rank(right.reason)))
-            .then_with(|| left.requirement.as_bytes().cmp(right.requirement.as_bytes()))
-    });
-}
 
 #[allow(dead_code)]
 fn _status_type_is_part_of_the_public_record_contract(_: &MemoryStatus) {}
@@ -628,4 +498,88 @@ fn _status_type_is_part_of_the_public_record_contract(_: &MemoryStatus) {}
 #[allow(dead_code)]
 fn _stable_ordering(left: Ordering, right: Ordering) -> Ordering {
     left.then(right)
+}
+
+fn reviewer_record_is_valid(
+    record: &TypedMemoryRecord,
+    anchor: Option<&ExactAnchorFields>,
+) -> bool {
+    match &record.content {
+        TypedMemoryFields::Invariant(_) | TypedMemoryFields::Ruling(_) => true,
+        TypedMemoryFields::OpenFinding(fields) => finding_is_open(fields),
+        TypedMemoryFields::ExactAnchor(fields) => {
+            anchor.map_or(false, |selected| fields.anchor_sha == selected.anchor_sha)
+        }
+        TypedMemoryFields::DiffArtifact(fields) => {
+            anchor.map_or(false, |selected| valid_diff(fields, &selected.anchor_sha))
+        }
+        TypedMemoryFields::CheckArtifact(fields) => {
+            let Some(selected) = anchor else {
+                return false;
+            };
+
+            valid_check_artifact(fields, &selected.anchor_sha, &[])
+                || (is_valid_check_shape(fields)
+                    && fields.anchor_sha == selected.anchor_sha
+                    && is_git_sha(&fields.subject_sha))
+        }
+        TypedMemoryFields::Attempt(_) | TypedMemoryFields::AntiPattern(_) => false,
+    }
+}
+
+fn valid_diff(fields: &DiffArtifactFields, anchor_sha: &str) -> bool {
+    let generated_at_is_utc = DateTime::parse_from_rfc3339(&fields.generated_at)
+        .map(|value| value.offset().local_minus_utc() == 0)
+        .unwrap_or(false);
+
+    fields.anchor_sha == anchor_sha
+        && is_git_sha(&fields.base_sha)
+        && is_git_sha(&fields.head_sha)
+        && is_git_sha(&fields.anchor_sha)
+        && is_sha256(&fields.diff_sha256)
+        && !fields.artifact_id.trim().is_empty()
+        && !fields.finding_id.trim().is_empty()
+        && !fields.work_item_id.trim().is_empty()
+        && !fields.diff_ref.trim().is_empty()
+        && !fields.generated_by.trim().is_empty()
+        && generated_at_is_utc
+}
+
+fn is_valid_check_shape(fields: &CheckArtifactFields) -> bool {
+    let result_name = serde_json::to_value(&fields.result)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned));
+
+    let exit_matches = match result_name.as_deref() {
+        Some("passed") => fields.exit_code == 0,
+        Some("failed") => fields.exit_code != 0,
+        Some("skipped") | Some("error") => true,
+        _ => false,
+    };
+
+    let generated_at_is_utc = DateTime::parse_from_rfc3339(&fields.generated_at)
+        .map(|value| value.offset().local_minus_utc() == 0)
+        .unwrap_or(false);
+
+    exit_matches
+        && is_git_sha(&fields.anchor_sha)
+        && is_git_sha(&fields.subject_sha)
+        && is_sha256(&fields.command_digest)
+        && is_sha256(&fields.log_sha256)
+        && !fields.artifact_id.trim().is_empty()
+        && !fields.finding_id.trim().is_empty()
+        && !fields.work_item_id.trim().is_empty()
+        && !fields.check_id.trim().is_empty()
+        && !fields.log_ref.trim().is_empty()
+        && !fields.generated_by.trim().is_empty()
+        && generated_at_is_utc
+        && matches!(result_name.as_deref(), Some("passed"))
+}
+
+fn missing_reason_rank(reason: MissingReason) -> u8 {
+    reason.sort_order()
+}
+
+fn sort_missing_items(items: &mut [MissingItem]) {
+    items.sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
 }
