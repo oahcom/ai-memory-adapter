@@ -763,6 +763,7 @@ impl TypedMemoryFields {
             Self::DiffArtifact(fields) => {
                 required(&fields.artifact_id, "artifact_id", 256)?;
                 required(&fields.work_item_id, "work_item_id", 128)?;
+                required(&fields.finding_id, "finding_id", 128)?;
                 required(&fields.diff_ref, "diff_ref", 2048)?;
                 required(&fields.generated_by, "generated_by", 256)?;
                 sha(&fields.base_sha, "base_sha")?;
@@ -774,6 +775,7 @@ impl TypedMemoryFields {
             Self::CheckArtifact(fields) => {
                 required(&fields.artifact_id, "artifact_id", 256)?;
                 required(&fields.work_item_id, "work_item_id", 128)?;
+                required(&fields.finding_id, "finding_id", 128)?;
                 required(&fields.check_id, "check_id", 256)?;
                 required(&fields.log_ref, "log_ref", 2048)?;
                 required(&fields.generated_by, "generated_by", 256)?;
@@ -869,12 +871,10 @@ impl TypedMemoryRecord {
                     | MemoryStatus::Rejected
                     | MemoryStatus::Superseded
             ),
-            TypedMemoryKind::Invariant | TypedMemoryKind::Ruling => {
-                matches!(
-                    self.status,
-                    MemoryStatus::Active | MemoryStatus::Superseded | MemoryStatus::Revoked
-                )
-            }
+            TypedMemoryKind::Invariant | TypedMemoryKind::Ruling => matches!(
+                self.status,
+                MemoryStatus::Active | MemoryStatus::Superseded | MemoryStatus::Revoked
+            ),
             TypedMemoryKind::Attempt => matches!(
                 self.status,
                 MemoryStatus::Started | MemoryStatus::Completed | MemoryStatus::Aborted
@@ -901,7 +901,32 @@ impl TypedMemoryRecord {
             ));
         }
 
-        self.content.validate()
+        self.content.validate()?;
+
+        match &self.content {
+            TypedMemoryFields::DiffArtifact(fields) if fields.work_item_id != self.work_item_id => {
+                return Err(AdapterError::Validation(
+                    "diff artifact work_item_id does not match its record".into(),
+                ));
+            }
+            TypedMemoryFields::CheckArtifact(fields)
+                if fields.work_item_id != self.work_item_id =>
+            {
+                return Err(AdapterError::Validation(
+                    "check artifact work_item_id does not match its record".into(),
+                ));
+            }
+            _ => {}
+        }
+
+        let expected_hash = self.stable_content_hash()?;
+        if self.content_hash != expected_hash {
+            return Err(AdapterError::Validation(
+                "content_hash does not match the stable typed content hash".into(),
+            ));
+        }
+
+        Ok(())
     }
 
     /// Compute a stable hash over the work-item scope, kind and typed content.
@@ -1208,6 +1233,13 @@ impl CompiledContext {
     }
 
     fn validate_reviewer_items(&self) -> AdapterResult<()> {
+        let mut has_invariant = false;
+        let mut has_ruling = false;
+        let mut has_open_finding = false;
+        let mut has_exact_anchor = false;
+        let mut diffs = Vec::new();
+        let mut checks = Vec::new();
+
         for item in &self.items {
             if !matches!(
                 item.memory_type,
@@ -1224,28 +1256,105 @@ impl CompiledContext {
             }
 
             match &item.content {
-                TypedMemoryFields::DiffArtifact(fields)
-                    if self.anchor_sha.as_deref() != Some(fields.anchor_sha.as_str()) =>
-                {
+                TypedMemoryFields::Invariant(_) => has_invariant = true,
+                TypedMemoryFields::Ruling(_) => has_ruling = true,
+                TypedMemoryFields::OpenFinding(_) => has_open_finding = true,
+                TypedMemoryFields::ExactAnchor(fields) => {
+                    has_exact_anchor = true;
+                    if self.anchor_sha.as_deref() != Some(fields.anchor_sha.as_str()) {
+                        return Err(AdapterError::Validation(
+                            "reviewer exact anchor does not match the compiled anchor".into(),
+                        ));
+                    }
+                }
+                TypedMemoryFields::DiffArtifact(fields) => {
+                    if fields.work_item_id != self.work_item_id {
+                        return Err(AdapterError::Validation(
+                            "reviewer diff artifact belongs to another work item".into(),
+                        ));
+                    }
+                    if self.anchor_sha.as_deref() != Some(fields.anchor_sha.as_str()) {
+                        return Err(AdapterError::Validation(
+                            "reviewer diff artifact does not match the compiled anchor".into(),
+                        ));
+                    }
+                    diffs.push((fields.finding_id.as_str(), fields.head_sha.as_str()));
+                }
+                TypedMemoryFields::CheckArtifact(fields) => {
+                    if fields.work_item_id != self.work_item_id {
+                        return Err(AdapterError::Validation(
+                            "reviewer check artifact belongs to another work item".into(),
+                        ));
+                    }
+                    if self.anchor_sha.as_deref() != Some(fields.anchor_sha.as_str()) {
+                        return Err(AdapterError::Validation(
+                            "reviewer check artifact does not match the compiled anchor".into(),
+                        ));
+                    }
+                    checks.push((fields.finding_id.as_str(), fields.subject_sha.as_str()));
+                }
+                _ => {
                     return Err(AdapterError::Validation(
-                        "reviewer diff artifact does not match the compiled anchor".into(),
+                        "reviewer item memory_type does not match its content".into(),
                     ));
                 }
-                TypedMemoryFields::CheckArtifact(fields)
-                    if self.anchor_sha.as_deref() != Some(fields.anchor_sha.as_str()) =>
-                {
-                    return Err(AdapterError::Validation(
-                        "reviewer check artifact does not match the compiled anchor".into(),
-                    ));
-                }
-                TypedMemoryFields::ExactAnchor(fields)
-                    if self.anchor_sha.as_deref() != Some(fields.anchor_sha.as_str()) =>
-                {
-                    return Err(AdapterError::Validation(
-                        "reviewer exact anchor does not match the compiled anchor".into(),
-                    ));
-                }
-                _ => {}
+            }
+        }
+
+        if !has_invariant
+            || !has_ruling
+            || !has_open_finding
+            || !has_exact_anchor
+            || diffs.is_empty()
+            || checks.is_empty()
+        {
+            return Err(AdapterError::Validation(
+                "reviewer context is missing required invariant, ruling, finding, exact anchor, diff artifact, or deterministic check evidence".into(),
+            ));
+        }
+
+        let finding_ids: std::collections::HashSet<&str> = self
+            .items
+            .iter()
+            .filter(|item| item.memory_type == TypedMemoryKind::OpenFinding)
+            .map(|item| item.memory_id.as_str())
+            .collect();
+
+        for (finding_id, _) in &diffs {
+            if !finding_ids.contains(finding_id) {
+                return Err(AdapterError::Validation(
+                    "reviewer diff artifact references a missing or cross-work-item finding".into(),
+                ));
+            }
+        }
+
+        for (finding_id, _) in &checks {
+            if !finding_ids.contains(finding_id) {
+                return Err(AdapterError::Validation(
+                    "reviewer check artifact references a missing or cross-work-item finding"
+                        .into(),
+                ));
+            }
+        }
+
+        for (finding_id, head_sha) in &diffs {
+            if !checks.iter().any(|(check_finding_id, subject_sha)| {
+                check_finding_id == finding_id && subject_sha == head_sha
+            }) {
+                return Err(AdapterError::Validation(
+                    "reviewer diff artifact lacks a check for the same finding and head SHA".into(),
+                ));
+            }
+        }
+
+        for (finding_id, subject_sha) in &checks {
+            if !diffs.iter().any(|(diff_finding_id, head_sha)| {
+                diff_finding_id == finding_id && head_sha == subject_sha
+            }) {
+                return Err(AdapterError::Validation(
+                    "reviewer check artifact does not match a diff for the same finding and subject SHA"
+                        .into(),
+                ));
             }
         }
 
@@ -1897,16 +2006,19 @@ impl StoreTypedRequest {
                 "work_item_id must be non-empty and at most 128 bytes".into(),
             ));
         }
+
         if self.kind != self.fields.kind() {
             return Err(AdapterError::Validation(
                 "kind does not match typed fields".into(),
             ));
         }
+
         if self.schema_version != 1 {
             return Err(AdapterError::Validation(
                 "unsupported typed memory schema_version".into(),
             ));
         }
+
         if self
             .memory_id
             .as_ref()
@@ -1916,11 +2028,13 @@ impl StoreTypedRequest {
                 "memory_id must be non-empty and at most 128 bytes".into(),
             ));
         }
-        let hash = self.content_hash.strip_prefix("sha256:").ok_or_else(|| {
+
+        let digest = self.content_hash.strip_prefix("sha256:").ok_or_else(|| {
             AdapterError::Validation("content_hash must use sha256: prefix".into())
         })?;
-        if hash.len() != 64
-            || !hash
+
+        if digest.len() != 64
+            || !digest
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         {
@@ -1928,6 +2042,7 @@ impl StoreTypedRequest {
                 "content_hash must contain a lowercase SHA-256 digest".into(),
             ));
         }
+
         if self
             .idempotency_key
             .as_ref()
@@ -1937,7 +2052,81 @@ impl StoreTypedRequest {
                 "idempotency_key must be non-empty and at most 256 bytes".into(),
             ));
         }
-        self.fields.validate()
+
+        if let Some(status) = self.status.as_ref() {
+            let valid_status = match self.kind {
+                TypedMemoryKind::OpenFinding => matches!(
+                    status,
+                    MemoryStatus::Open
+                        | MemoryStatus::Acknowledged
+                        | MemoryStatus::Fixed
+                        | MemoryStatus::Verified
+                        | MemoryStatus::Rejected
+                        | MemoryStatus::Superseded
+                ),
+                TypedMemoryKind::Invariant | TypedMemoryKind::Ruling => matches!(
+                    status,
+                    MemoryStatus::Active | MemoryStatus::Superseded | MemoryStatus::Revoked
+                ),
+                TypedMemoryKind::Attempt => matches!(
+                    status,
+                    MemoryStatus::Started | MemoryStatus::Completed | MemoryStatus::Aborted
+                ),
+                TypedMemoryKind::AntiPattern => matches!(
+                    status,
+                    MemoryStatus::Active | MemoryStatus::Superseded | MemoryStatus::Revoked
+                ),
+                TypedMemoryKind::ExactAnchor => matches!(
+                    status,
+                    MemoryStatus::Current | MemoryStatus::Stale | MemoryStatus::Superseded
+                ),
+                TypedMemoryKind::DiffArtifact | TypedMemoryKind::CheckArtifact => {
+                    matches!(status, MemoryStatus::Current | MemoryStatus::Superseded)
+                }
+            };
+
+            if !valid_status {
+                return Err(AdapterError::Validation(
+                    "status is invalid for memory_type".into(),
+                ));
+            }
+        }
+
+        self.fields.validate()?;
+
+        match &self.fields {
+            TypedMemoryFields::DiffArtifact(fields) if fields.work_item_id != self.work_item_id => {
+                return Err(AdapterError::Validation(
+                    "diff artifact work_item_id does not match request work_item_id".into(),
+                ));
+            }
+            TypedMemoryFields::CheckArtifact(fields)
+                if fields.work_item_id != self.work_item_id =>
+            {
+                return Err(AdapterError::Validation(
+                    "check artifact work_item_id does not match request work_item_id".into(),
+                ));
+            }
+            _ => {}
+        }
+
+        let canonical_record = serde_json::json!({
+            "work_item_id": self.work_item_id,
+            "memory_type": self.kind,
+            "schema_version": self.schema_version,
+            "content": self.fields,
+        });
+        let canonical = canonicalize_json(canonical_record);
+        let bytes = serde_json::to_vec(&canonical)?;
+        let expected_hash = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+
+        if self.content_hash != expected_hash {
+            return Err(AdapterError::Validation(
+                "content_hash does not match the stable typed content hash".into(),
+            ));
+        }
+
+        Ok(())
     }
 }
 
@@ -1950,7 +2139,6 @@ pub struct TransitionFindingRequest {
     pub anchor_sha: String,
     pub transition_id: String,
     pub evidence_refs: Vec<String>,
-    #[serde(default)]
     pub expected_revision: i64,
 }
 
