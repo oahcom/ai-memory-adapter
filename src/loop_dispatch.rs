@@ -25,8 +25,8 @@ use thiserror::Error;
 
 use crate::broker_store::{BrokerStore, BrokerStoreError};
 use crate::loop_driver::{
-    build_decision_request, parse_event, AcceptResult, AllowedAction, DecisionRequest,
-    DriverError, EventEnvelope, EventStore, EventStoreError, ProcessingRecord, Role, StatePacket,
+    build_decision_request, parse_event, AcceptResult, AllowedAction, DecisionRequest, DriverError,
+    EventEnvelope, EventStore, EventStoreError, ProcessingRecord, Role, StatePacket,
     ValidatedEvent,
 };
 use crate::sandbox_broker::AuthoritySnapshot;
@@ -557,9 +557,7 @@ async fn persist_prepared(
 
     match store.accept_event(&prepared.event, &record).await? {
         AcceptResult::Accepted => Ok(EventState::Dispatched),
-        AcceptResult::DuplicateDelivery | AcceptResult::DuplicateWork => {
-            Ok(EventState::Duplicate)
-        }
+        AcceptResult::DuplicateDelivery | AcceptResult::DuplicateWork => Ok(EventState::Duplicate),
     }
 }
 
