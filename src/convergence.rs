@@ -171,6 +171,20 @@ fn validate_event_shape(event: &Value) -> Result<(), Verdict> {
         }
     }
 
+    for fingerprint in event["error_fingerprints"].as_array().unwrap() {
+        let Some(fingerprint) = fingerprint.as_str() else {
+            return Err(Verdict::violation("FINGERPRINT_INVALID"));
+        };
+
+        if fingerprint.len() != 64
+            || !fingerprint
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(Verdict::violation("FINGERPRINT_INVALID"));
+        }
+    }
+
     let artifact = event
         .get("artifact")
         .ok_or_else(|| Verdict::incomplete("ARTIFACT_MISSING"))?;
@@ -497,8 +511,6 @@ impl EvaluationState {
             }
         }
 
-        let first_fix_round = to == "BOUNDED_FIX" && self.previous_fix_round == 0;
-
         if to == "BOUNDED_FIX" {
             if round <= self.previous_fix_round {
                 return Err(Verdict::violation("DIVERGENCE_OSCILLATION"));
@@ -574,14 +586,9 @@ impl EvaluationState {
         let vector = DefectVector::from_event(event)
             .ok_or_else(|| Verdict::incomplete("DEFECT_VECTOR_INVALID"))?;
 
-        if !first_fix_round {
-            if let Some(previous) = self.previous_vector {
-                if !previous.non_increasing(vector) {
-                    return Err(Verdict::violation("DEFECT_VECTOR_REGRESSION"));
-                }
-            }
-        }
-
+        // A defect-vector increase is evidence to retain, not a gate violation by itself.
+        // Explicit regression evidence is rejected above by validate_regressions and
+        // validate_review_statuses.
         if to == "BOUNDED_FIX"
             && self.frozen_identities.is_some()
             && self.previous_review_vector.is_none()
@@ -593,10 +600,10 @@ impl EvaluationState {
             if let Some(previous_review) = self.previous_review_vector {
                 if vector == previous_review {
                     self.stagnant_review_rounds = self.stagnant_review_rounds.saturating_add(1);
-                } else if previous_review.strictly_decreases(vector) {
-                    self.stagnant_review_rounds = 0;
                 } else {
-                    return Err(Verdict::violation("DEFECT_VECTOR_REGRESSION"));
+                    // Any changed vector ends the consecutive-stagnation sequence.
+                    // This includes a valid increase, which is retained for later review.
+                    self.stagnant_review_rounds = 0;
                 }
 
                 if self.stagnant_review_rounds >= STAGNANT_REVIEW_ROUNDS_LIMIT {

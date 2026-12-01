@@ -224,7 +224,14 @@ impl ConvergenceStore {
                 "fix_round must be a positive integer",
             ));
         }
-        validate_optional_sha(record.head_sha.as_deref())?;
+
+        let head_sha = record.head_sha.as_deref().ok_or_else(|| {
+            code_error(
+                "INVALID_CONVERGENCE_EVENT",
+                "head_sha is required for every fix-round record",
+            )
+        })?;
+        validate_sha(head_sha)?;
 
         let mut tx = self.pool.begin().await.map_err(storage_error)?;
         ensure_memory_reference(
@@ -260,7 +267,7 @@ impl ConvergenceStore {
         .bind(&record.work_item_id)
         .bind(record.fix_round as i64)
         .bind(&record.attempt_record_id)
-        .bind(&record.head_sha)
+        .bind(head_sha)
         .bind(&record.recorded_at)
         .execute(&mut *tx)
         .await;
@@ -1248,6 +1255,19 @@ mod tests {
         );
 
         insert_test_memory(&storage, "attempt-1", "attempt").await;
+
+        let missing_sha = FixRoundRecord {
+            record_id: "fix-no-sha".into(),
+            work_item_id: "WI-CONV-TEST".into(),
+            fix_round: 1,
+            attempt_record_id: "attempt-1".into(),
+            head_sha: None,
+            recorded_at: "2026-11-30T10:00:00Z".into(),
+        };
+        assert_code(
+            store.append_fix_round(&missing_sha).await,
+            "INVALID_CONVERGENCE_EVENT",
+        );
 
         let valid = FixRoundRecord {
             record_id: "fix-1".into(),
