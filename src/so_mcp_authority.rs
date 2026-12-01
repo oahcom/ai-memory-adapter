@@ -1178,10 +1178,10 @@ mod tests {
 
         use crate::broker_store::{BrokerStore, BrokerStoreError};
         use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-        let db_path = format!(
-            "/var/tmp/ma-trust-root-restart-{}.sqlite",
+        let db_path = std::env::temp_dir().join(format!(
+            "ma-trust-root-restart-{}.sqlite",
             std::process::id()
-        );
+        ));
         let _ = std::fs::remove_file(&db_path);
         let options = SqliteConnectOptions::new()
             .filename(&db_path)
