@@ -161,13 +161,15 @@ Every request MUST use the following envelope:
       "repository": "oahcom/ai-memory-adapter"
     },
     "filter": {
-      "record_types": [
-        "Invariant",
-        "Ruling",
-        "Finding",
-        "AttemptRecord",
-        "AntiPattern",
-        "EngineeringAnchor"
+      "kinds": [
+        "invariant",
+        "ruling",
+        "open_finding",
+        "attempt_record",
+        "anti_pattern",
+        "exact_anchor",
+        "frozen_spec",
+        "deterministic_check_output"
       ]
     }
   }
@@ -285,16 +287,20 @@ V2-DATA-09: Serialization and deserialization MUST preserve every defined field 
 
 ### 4.1 Overview
 
-v0.2 introduces the following first-class engineering-memory types:
+v0.2 introduces the following first-class engineering-memory types. The names below are conceptual model names (PascalCase), not wire discriminator values:
 
-1. `Invariant`
-2. `Ruling`
-3. `OpenFinding`
-4. `AttemptRecord`
-5. `AntiPattern`
-6. `ExactAnchor`
-7. `FrozenSpec`
-8. `DeterministicCheckOutput`
+| Conceptual model name | Authoritative wire `kind` value |
+|---|---|
+| `Invariant` | `invariant` |
+| `Ruling` | `ruling` |
+| `OpenFinding` | `open_finding` |
+| `AttemptRecord` | `attempt_record` |
+| `AntiPattern` | `anti_pattern` |
+| `ExactAnchor` | `exact_anchor` |
+| `FrozenSpec` | `frozen_spec` |
+| `DeterministicCheckOutput` | `deterministic_check_output` |
+
+The lowercase values in the `kind` column are the sole authoritative wire type discriminator values, as normatively defined in §4.2. Conceptual PascalCase names MUST NOT be used as wire discriminator values. Implementations MUST NOT introduce alternative discriminator fields or spellings.
 
 Each record MUST be independently addressable, typed, validated and associated with an explicit WorkItem.
 
@@ -956,17 +962,17 @@ Illustrative non-protocol input:
     "char_budget": 12000,
     "records": [
       {
-        "record_type": "Invariant",
-        "record_id": "inv-001",
+        "kind": "invariant",
         "payload": {
+          "invariant_id": "inv-001",
           "statement": "A replay must preserve the original memory identity."
         }
       },
       {
-        "record_type": "Finding",
-        "record_id": "finding-001",
+        "kind": "open_finding",
         "payload": {
-          "title": "Receipt replay must be scope-bound"
+          "finding_id": "finding-001",
+          "description": "Receipt replay must be scope-bound"
         }
       }
     ]
@@ -1214,7 +1220,7 @@ V2-DEDUP-06: Distinct AttemptRecord IDs MUST remain distinct even when their con
 
 V2-DEDUP-07: Multiple observations of one AntiPattern MUST update its append-only occurrence references rather than create indistinguishable duplicate pattern identities.
 
-V2-DEDUP-08: Anchor deduplication MUST use the ExactAnchor uniqueness key defined in §4.8.
+V2-DEDUP-08: Anchor deduplication MUST use the ExactAnchor uniqueness key `(work_item_id, repository, anchor_id)` defined by V2-TM-73.
 
 V2-DEDUP-09: Deduplication MUST NOT merge records across different WorkItems.
 
@@ -1346,7 +1352,7 @@ V2-CANON-08: MA MUST enforce a global UNIQUE constraint on `store_receipts.reque
 
 V2-CANON-09: When an existing receipt has the same request_id, scope_key and request_digest, MA MUST return the original receipt without allocating a new memory_id or changing any persisted row.
 
-V2-CANON-10: MA MUST validate the typed record and verify its submitted content_hash against the digest algorithm in V2-TM-03 before inserting the typed-memory row.
+V2-CANON-10: MA MUST validate the typed record and verify its submitted content_hash against the digest algorithm defined by V2-TM-66 through V2-TM-71 before inserting the typed-memory row.
 
 V2-CANON-11: The restricted JCS serializer used for scope_key and content_hash MUST support only the explicitly defined input shapes in this section. It MUST reject unsupported input rather than silently serialize it using a different algorithm.
 
@@ -1705,7 +1711,7 @@ A v0.2 typed Store request MUST have this shape:
 
 The `work_item_id` and `repository` MUST be validated according to V2-CANON-05. The request `memory` object MUST contain exactly the fields defined in §4.2. The request MUST NOT contain `memory_id`, `created_at`, `work_item_id`, `record_type` or `record_id` inside `memory`.
 
-MA MUST generate `memory_id` as a UUIDv4 and `created_at` as a UTC RFC3339 timestamp. MA MUST set the persisted envelope `work_item_id` to the validated `scope.work_item_id`. MA MUST validate the complete type-specific payload before persistence and MUST verify `content_hash` according to V2-TM-03 and V2-CANON-10.
+MA MUST generate `memory_id` as a UUIDv4 and `created_at` as a UTC RFC3339 timestamp. MA MUST set the persisted envelope `work_item_id` to the validated `scope.work_item_id`. MA MUST validate the complete type-specific payload before persistence and MUST verify `content_hash` according to V2-TM-66 through V2-TM-71 and V2-CANON-10.
 
 The existing `memories` table is the v0.1 compatibility store for ordinary memories. A v0.2 typed Store request MUST NOT insert, update or otherwise depend on a row in `memories`. The complete persisted typed envelope MUST be stored in `typed_memories`, and its receipt MUST be stored in `store_receipts`, in the same SQLite transaction.
 
