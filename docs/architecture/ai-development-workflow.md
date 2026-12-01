@@ -15,10 +15,33 @@
 | 载体 | 职责 | 边界 |
 |---|---|---|
 | **AiMemoryBrainArchitecture** | 治理与授权权威 | 定义权限、生命周期、责任矩阵 |
-| **chatgpt-session-ops** | 会话生命周期与执行协调 | 投递、收割、续接、恢复；不替代 Owner 裁决 |
-| **ai-memory-adapter** | 实验性记忆组件 | 开发循环记忆实验；非生产 |
+| **chatgpt-session-ops** | 会话生命周期与执行协调 | 投递、收割、续接、恢复；SO MCP 是唯一 MCP-facing control plane；不替代 Owner 裁决 |
+| **ai-memory-adapter** | 独立记忆组件 | 通过本地进程契约由 SO 消费；无生产 Store caller 证据；不构成 SO MCP server |
 | **GitHub (Issue/PR/Commit/Review)** | 工程任务与证据载体 | 可追溯、可审计、精确 SHA 绑定 |
 | **ChatGPT 会话** | 研发执行与分析 | 承担实施/审查/Owner 角色（见 §3） |
+
+**本轮核验基线（2026-12-01）：**
+- `oahcom/ai-memory-adapter` `origin/main`: `c704eb91fdb1b75f035f3a9b7fd654686c557c10`
+- `oahcom/chatgpt-session-ops` HEAD: `ea303ce47921d55274d51631dd561999582cb756`
+- 治理权威：`oahcom/AiMemoryBrainArchitecture`，生态治理 Issue #458；Adapter Issue #22 为同步跟踪项。
+- 本文档是证据状态说明，不是治理授权文件。治理、实施、部署和试点授权仍须由治理权威按其流程明确作出。
+
+### 1.1 工程对象与引用关系
+
+以下四个概念不得混用：
+
+| 概念 | 定义 | 权威边界 |
+|---|---|---|
+| **GitHub Issue** | 需求、验收条件、状态和讨论的系统记录 | GitHub 是需求与状态的 system of record |
+| **Session Ops WorkItem** | 跨执行实例的执行连续性聚合 | 当前仅有 `work_item_id`、`status`、`created_at`、`updated_at`；不等同于 GitHub Issue |
+| **Session** | 一次具体执行实例 | 记录某次执行的输入、输出及其关联证据；不等同于 WorkItem |
+| **Work Unit** | 面向执行者的自包含交接包 | 描述本次任务的范围、基线、授权、验收和回执；不是持久化 WorkItem 或 Issue |
+
+**WorkItem 主 Issue 引用建议（设计提案，尚非已实现能力）：**
+- 每个 WorkItem 应有一个规范主 GitHub Issue 引用：`repository_full_name`、`issue_number`、`issue_url`。
+- 相关 PR、Commit、Review 和 CI 结果作为关联证据，不取代主 Issue 引用。
+- Session Ops #171 是该关联设计的跟踪项；目前属于设计跟踪，不代表结构化引用已经实现。
+- 不得在记忆中复制、维护或覆盖 GitHub Issue 的标题、状态或其他权威状态。需要当前状态时读取 GitHub。
 
 ## 2. ChatGPT 研发执行会话
 
@@ -40,6 +63,12 @@
 - `--tail <conv_id>` 收割末条回复
 - 失败重试：413 → 精简包 + 新会话；thinking 失控 → 纯文本模式
 
+**传输与授权边界：**
+- 本文档描述的合规 Agent 工作流，不等同于历史 ChatGPT 账号/会话传输自动化能力。
+- 账号轮转、匿名 Session fallback/recovery，以及 ChatGPT transport、authentication、challenge 内部机制，均属于排除项。
+- 上述排除项不得作为 MCP 能力、合规工作流能力或试点验收能力进行宣传或调用。
+- 如未来确需使用，必须另行取得明确授权并独立评估；本文件不授予该授权。
+
 ## 3. 角色分工与授权
 
 | 角色 | 承担者 | 职责 | 失败策略 |
@@ -54,11 +83,14 @@
 - 所有裁决绑定精确 Commit SHA
 - Issue #2 的规划建议不构成实施授权
 - 跨仓库/跨工作项授权不可继承
+- 一个经授权的 principal/session 可以承担多个彼此不同的 Owner 职责；职责合并本身不扩大权限，也不豁免各项职责的独立证据与授权要求。
+- Reviewer 必须与被审查的实施者保持独立；Owner 职责合并不得合并或绕过独立 Reviewer。
+- Owner authorization 是明确的授权/验收记录，不得从实施者身份、测试通过、PR 合并或协调 AI 的文字报告推定。
 
 ## 4. GitHub 证据闭环
 
 ```
-Issue（需求+状态）
+Issue（需求+状态，GitHub system of record）
   ├── PR（实施差异，关联 Issue）
   │     ├── Commit SHA（精确代码版本）
   │     ├── 测试结果（可追溯到 Commit）
@@ -67,11 +99,20 @@ Issue（需求+状态）
   └── Comment（阻塞原因、解除条件、后续建议）
 ```
 
+证据链必须区分以下独立关系，不得将其合并描述为已经实现的端到端可追溯性：
+
+1. **Prompt provenance：** 原始任务输入、版本或内容摘要，以及来源；当前测量尚未证明全部 Prompt 均可追溯到 Commit。
+2. **WorkItem/session linkage：** WorkItem、Session 和 Work Unit 的关联；它证明执行连续性，不单独证明 Prompt 来源或代码因果关系。
+3. **Commit/test/CI：** 精确 Commit SHA 与测试、CI 运行结果的关联；结果必须可定位到实际验证的版本。
+4. **Independent review：** Reviewer 身份/会话与实际审查 SHA、逐项结论的关联；不得由实施者自我审查替代。
+5. **Owner authorization：** 明确的授权、验收或拒绝记录及其适用范围；不得由前述任一证据自动推定。
+
 **规则：**
 - 需求留在原 Issue；实施用窄范围 PR
 - PR 描述关联 Issue；测试结果可追溯
 - Review 绑定实际审查版本；PR 更新后确认审查是否仍适用
 - 不因 PR 创建关闭需求；不因提交认定验收；不因测试通过认定生产可用
+- 目前没有证据支持将上述五段描述为已经测得的完整端到端 traceability。
 
 **Rebase / squash 变更清单核对：**
 
@@ -144,19 +185,42 @@ rebase 和 squash 后，必须核对原 PR 变更是否完整保留。无冲突�
 
 ## 7. 能力状态
 
-| 能力 | 状态 | 说明 |
+状态定义：
+- **SUPPORTED：** 有可核验的实现及适用范围内的直接证据。
+- **PARTIAL：** 有部分实现或测量证据，但验收条件未全部满足。
+- **MISSING：** 已知缺失，或测量明确显示未达到要求。
+- **NOT_VERIFIED：** 现有证据不足以确认能力或结果；不得表述为已实现。
+- **NOT_APPLICABLE / OUT_OF_SCOPE：** 不属于本架构的职责或批准范围。
+
+| 能力 / 要求 | 状态 | 可观察证据与边界 |
 |---|---|---|
-| P1-01 文件锁 fail-closed | **已实现** | 合并于 f6a0434，104/104 测试通过 |
-| ChatGPT 会话投递/收割 | **已实现** | --new / 续接 / --tail，账号轮转 |
-| GitHub 证据闭环 | **已实现** | Issue/PR/Commit/Review/验收可追溯 |
-| 独立审查 | **已实现** | 独立会话、SHA 绑定、逐项判定 |
-| Owner 授权裁决 | **已实现** | ChatGPT 会话承担，结构化输出 |
-| 会话续接与恢复 | **已实现** | conv_id 续接、匿名会话补救 |
-| 工作流架构文档 | **本文档** | 首版 |
-| P1-02 中文检索优化 | **计划中** | 需新 Owner 决策 |
-| P1-03 时间偏置基准 | **计划中** | 需新 Owner 决策 |
-| 跨仓库记忆共享 | **实验中** | Adapter 实验，未生产验证 |
-| 生产部署 | **未验证** | 测试通过≠生产可用 |
+| P1-01 文件锁 fail-closed | **NOT_VERIFIED** | 历史记录：`oahcom/chatgpt-session-ops` 的 Commit `f6a04347d24ec92b73fbfbc2dc9d0b2d4be76069` 曾报告 104/104 测试通过；这是 Session Ops 仓库的历史测试结果，不是当前基线验证。对本轮 `oahcom/chatgpt-session-ops` HEAD `ea303ce47921d55274d51631dd561999582cb756`，该能力尚无本轮独立复测证据；亦无生产环境验证证据。不得将历史测试结果表述为当前基线或生产状态已验证。 |
+| ChatGPT 会话投递/收割 | **PARTIAL** | `--new`、续接、`--tail` 属于已记录的会话操作能力；账号轮转属于排除的旧传输能力，不计入合规 Agent 工作流。当前部署和端到端验收未由此证明。 |
+| GitHub 证据闭环 | **PARTIAL** | Issue、PR、Commit、Review 和验收具有可关联的证据载体；REQ-04 AC6 Prompt→Commit 测量为 0/133 TRACEABLE，不能宣称完整闭环。 |
+| REQ-04 #265 AC6：Prompt→Commit traceability | **PARTIAL** | 按 REQ-04 #265 的需求级状态记录为 PARTIAL；最新测量为 0/133 TRACEABLE，表示当前测量样本中没有任何 Prompt 达到端到端 Prompt→Commit 可追溯标准。因此该端到端能力目前尚未实现/证实，PARTIAL 是需求跟踪分类，不表示已有样本达到 TRACEABLE。 |
+| REQ-04 #265 AC8：attention/context-switch cost | **MISSING** | 现有测量记录为 ABSENT；尚无可观察的验收证据。 |
+| 独立 Reviewer 分离 | **SUPPORTED** | 工作流定义独立 Reviewer 会话及 SHA 绑定；REQ-12 #345 记录了 Reviewer session separation。SUPPORTED 仅指该分离机制有证据，不表示全部 REQ-12 验收已满足。 |
+| REQ-12 #345 总体验收 | **PARTIAL** | 记录为 1 SATISFIED、10 PARTIALLY-SATISFIED、1 NOT-DEMONSTRATED；prompt-pair provenance 尚未验证。 |
+| Owner 授权裁决 | **PARTIAL** | 已定义 Owner 职责、授权边界和结构化裁决要求；当前证据不证明每个执行实例均具有完整授权记录。 |
+| 多 Owner 职责合并 | **SUPPORTED** | 2026-11-28 治理澄清允许同一已授权 principal/session 承担多个不同 Owner duties，不扩大权限；独立 Reviewer 分离仍是强制要求。 |
+| Session 续接 | **PARTIAL** | `conv_id` 续接是已描述的操作能力；不据此推定匿名 fallback/recovery 属于获批工作流。 |
+| 匿名 Session fallback/recovery | **NOT_APPLICABLE / OUT_OF_SCOPE** | 排除于合规 MCP 与 Agent 工作流；除非另行明确授权，不得用于试点能力声明。 |
+| 账号轮转及 ChatGPT transport/auth/challenge internals | **NOT_APPLICABLE / OUT_OF_SCOPE** | 属于旧传输实现，不是获批 MCP 能力或本工作流的验收范围。 |
+| Adapter MCP server | **NOT_APPLICABLE / OUT_OF_SCOPE** | Adapter 是独立项目，SO 是其唯一消费者并通过本地进程契约集成；SO MCP 是唯一 MCP-facing control plane。 |
+| Adapter 生产 Store caller | **MISSING** | Session Ops 当前没有生产 Store caller 的证据；不得宣称 Adapter 已投入生产记忆写入。 |
+| Session A/B 真实试点 | **NOT_VERIFIED** | 没有获批的真实 Session A/B pilot 证据；不得把测试或文档方案表述为试点。 |
+| WorkItem→GitHub Issue 结构化引用 | **MISSING** | Session Ops #171 仍为 design-only；规范主 Issue 引用尚未由此证明已实现。 |
+| 跨仓库记忆共享 | **NOT_VERIFIED** | Adapter 的实验性能力不等于跨仓库生产共享；没有生产验证证据。 |
+| 工作流架构文档 | **SUPPORTED** | 本文档记录角色、证据关系和状态分类；文档存在不代表其中所有能力均已实现。 |
+| P1-02 中文检索优化 | **NOT_VERIFIED** | 缺少当前基线下的验收证据；如需推进，须另有 Owner 决策。 |
+| P1-03 时间偏置基准 | **NOT_VERIFIED** | 缺少当前基线下的验收证据；如需推进，须另有 Owner 决策。 |
+| 生产部署 | **NOT_VERIFIED** | 没有足以证明目标生产环境已部署并通过生产验收的证据；测试通过不等于生产可用。 |
+
+**治理同步与授权边界：**
+- 本节状态应与 `AiMemoryBrainArchitecture` #458 的生态治理记录及 Adapter #22 保持同步；如发生冲突，以治理权威的正式裁决为准。
+- #458 的治理地位不因本文件或 Adapter 文档变更而转移。
+- 本次文档修订不构成实现授权、生产部署授权、Store 写入授权、真实 Session A/B 试点授权或 MCP 职责扩张。
+- 任何从 PARTIAL、MISSING、NOT_VERIFIED 转为 SUPPORTED 的变更，必须附带对应验收条件、精确基线和可复核证据。
 
 ## 8. 变更记录
 
@@ -164,3 +228,4 @@ rebase 和 squash 后，必须核对原 PR 变更是否完整保留。无冲突�
 |---|---|---|
 | 2026-11-20 | 首版文档创建 | — |
 | 2026-11-20 | 增加 rebase / squash 变更清单核对门禁 | — |
+| 2026-12-01 | 对齐治理基线、对象定义、证据链和能力状态；明确旧传输排除项及授权边界 | Adapter `c704eb91` / Session Ops `ea303ce4` |
