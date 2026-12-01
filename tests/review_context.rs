@@ -878,6 +878,44 @@ fn reviewer_authorization_rejects_missing_artifacts_claim() {
 }
 
 #[test]
+fn reviewer_authorization_rejects_missing_or_mismatched_repo_snapshot_tree_sha() {
+    let value = input();
+    let fixture = reviewer_auth::fixture(&value);
+
+    for replacement in [None, Some("0".repeat(40))] {
+        let mut authorization = fixture.authorization.clone();
+        let artifact = authorization.claims["artifacts"][0]
+            .as_object_mut()
+            .unwrap();
+        match replacement.as_deref() {
+            Some(tree_sha) => {
+                artifact.insert(
+                    "tree_sha".into(),
+                    serde_json::Value::String(tree_sha.into()),
+                );
+            }
+            None => {
+                artifact.remove("tree_sha");
+            }
+        }
+        reviewer_auth::resign_envelope(&mut authorization, &fixture.authorization_signer);
+
+        assert_eq!(
+            compile_context_authenticated(
+                value.clone(),
+                CompileOptions::default(),
+                &fixture.root,
+                fixture.isolation.clone(),
+                authorization,
+                &fixture.binding,
+            ),
+            Err(ReviewContextError::CandidateAuthorizationInvalid),
+            "a valid signature cannot authorize a missing or mismatched repository tree SHA"
+        );
+    }
+}
+
+#[test]
 fn reviewer_authorization_rejects_resigned_candidate_artifact_digest_mismatches() {
     let value = input();
     let fixture = reviewer_auth::fixture(&value);

@@ -184,7 +184,7 @@ pub fn fixture_with_revoked_key(input: &ReviewContextInput, revoked: bool) -> Re
             "tree_sha": binding.tree_sha,
             "reviewer_session_id": binding.reviewer_session_id,
             "expires_at": binding.expires_at,
-            "artifact_types": ["CANDIDATE_SOURCE_TREE", "CANDIDATE_UNIFIED_DIFF"],
+            "artifact_types": ["CANDIDATE_REPO_CONTEXT_SNAPSHOT", "CANDIDATE_UNIFIED_DIFF"],
             "source_tree_digest": input.repo_context.as_ref()
                 .map(|document| ai_memory_adapter::convergence::sha256(
                     document.content.as_bytes()
@@ -195,11 +195,12 @@ pub fn fixture_with_revoked_key(input: &ReviewContextInput, revoked: bool) -> Re
             ),
             "artifacts": [
                 {
-                    "artifact_type": "CANDIDATE_SOURCE_TREE",
+                    "artifact_type": "CANDIDATE_REPO_CONTEXT_SNAPSHOT",
                     "artifact_id": input.repo_context.as_ref()
                         .map(|document| document.source_ref.as_str())
                         .unwrap_or(""),
                     "digest_algorithm": "SHA-256",
+                    "tree_sha": binding.tree_sha,
                     "content_digest": input.repo_context.as_ref()
                         .map(|document| ai_memory_adapter::convergence::sha256(
                             document.content.as_bytes()

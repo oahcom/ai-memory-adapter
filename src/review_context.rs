@@ -744,7 +744,7 @@ fn verify_candidate_authorization(
     let artifacts_bound = artifact_types.is_some_and(|items| {
         items
             .iter()
-            .any(|item| item.as_str() == Some("CANDIDATE_SOURCE_TREE"))
+            .any(|item| item.as_str() == Some("CANDIDATE_REPO_CONTEXT_SNAPSHOT"))
             && items
                 .iter()
                 .any(|item| item.as_str() == Some("CANDIDATE_UNIFIED_DIFF"))
@@ -792,7 +792,8 @@ fn verify_candidate_authorization(
 
     let verify_artifact = |artifact_type: &str,
                            artifact_id: &str,
-                           content: &[u8]|
+                           content: &[u8],
+                           expected_tree_sha: Option<&str>|
      -> Result<(), ReviewContextError> {
         if artifact_id.is_empty() {
             return Err(ReviewContextError::CandidateAuthorizationInvalid);
@@ -819,6 +820,9 @@ fn verify_candidate_authorization(
                 .get("content_digest")
                 .and_then(serde_json::Value::as_str)
                 != Some(crate::convergence::sha256(content).as_str())
+            || expected_tree_sha.is_some_and(|expected| {
+                artifact.get("tree_sha").and_then(serde_json::Value::as_str) != Some(expected)
+            })
         {
             return Err(ReviewContextError::CandidateAuthorizationInvalid);
         }
@@ -829,12 +833,14 @@ fn verify_candidate_authorization(
         "CANDIDATE_UNIFIED_DIFF",
         &input.diff.source_ref,
         input.diff.content.as_bytes(),
+        None,
     )?;
 
     verify_artifact(
-        "CANDIDATE_SOURCE_TREE",
+        "CANDIDATE_REPO_CONTEXT_SNAPSHOT",
         &repo_context.source_ref,
         repo_context.content.as_bytes(),
+        Some(binding.tree_sha.as_str()),
     )?;
 
     Ok(())
