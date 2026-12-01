@@ -267,6 +267,7 @@ def empty_state() -> dict:
             "consumed": {},
             "dead_letters": [],
             "failures": [],
+            "failures_history_complete": True,
             "pending": None,
         },
         "reports": {},
@@ -528,6 +529,17 @@ class Scheduler:
                     raise SchedulerError("invalid event ledger schema")
             if "pending" not in events:
                 events["pending"] = None
+            if "failures" not in events:
+                events["failures"] = []
+                events["failures_history_complete"] = False
+            elif isinstance(events["failures"], list):
+                if "failures_history_complete" not in events:
+                    events["failures_history_complete"] = True
+            if (
+                "failures_history_complete" in events
+                and type(events["failures_history_complete"]) is not bool
+            ):
+                raise SchedulerError("invalid event ledger schema")
             return data
 
         if data.get("schema_version") != 1:
@@ -568,6 +580,7 @@ class Scheduler:
                 "consumed": consumed,
                 "dead_letters": [],
                 "failures": [],
+                "failures_history_complete": False,
                 "pending": None,
             },
             "reports": data["reports"],
@@ -579,8 +592,9 @@ class Scheduler:
         if data is None:
             return empty_state()
 
+        original = json.loads(canonical_json(data))
         migrated = self._migrate_state(data)
-        if data.get("schema_version") == 1:
+        if data.get("schema_version") == 1 or migrated != original:
             atomic_write(self.state, migrated)
         return migrated
 

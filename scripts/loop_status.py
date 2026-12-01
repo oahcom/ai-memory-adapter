@@ -220,6 +220,13 @@ class Audit:
             raise AuditConfigError(
                 "state.json events.pending 必须是对象或 null"
             )
+        if (
+            "failures_history_complete" in events
+            and type(events["failures_history_complete"]) is not bool
+        ):
+            raise AuditConfigError(
+                "state.json events.failures_history_complete 必须是布尔值"
+            )
 
         # 每条消费记录必须保持调度器定义的完整记录形态。
         for event_id, record in consumed.items():
@@ -638,6 +645,17 @@ class Audit:
                 "UNKNOWN_EVIDENCE",
                 STATUS_UNKNOWN,
                 "PR evidence 缺失或无效",
+            )
+
+        if (
+            pr_evidence.get("remote_state") == "closed"
+            and pr_evidence.get("remote_merged") is True
+        ):
+            return readiness(
+                "MERGED",
+                STATUS_OK,
+                "PR 已合并，开放 PR 的合并准备检查不再适用",
+                pr_evidence,
             )
 
         if pr_evidence.get("remote_state") != "open":
@@ -1448,6 +1466,19 @@ class Audit:
                 })
 
         if not failures:
+            history_complete = (
+                events_container.get("failures_history_complete", True)
+                if self.state_schema_version == STATE_SCHEMA_V2
+                else False
+            )
+            if not breakers and history_complete is True:
+                return self._check(
+                    "circuit_breaker",
+                    STATUS_OK,
+                    "失败历史已核验且为空",
+                    item_id,
+                    v2_evidence,
+                )
             return self._check(
                 "circuit_breaker",
                 STATUS_UNKNOWN,

@@ -357,11 +357,58 @@ class SchedulerTests(unittest.TestCase):
         state_path.write_text(
             json.dumps(legacy_v2, sort_keys=True), encoding="utf-8"
         )
+
+        loaded = self.scheduler.load_state()
+
+        self.assertEqual(loaded["events"]["failures"], [])
+        self.assertIs(
+            loaded["events"]["failures_history_complete"], False
+        )
+
+        persisted = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["events"]["failures"], [])
+        self.assertIs(
+            persisted["events"]["failures_history_complete"], False
+        )
+
+        before_second_read = state_path.read_bytes()
+        second = self.scheduler.load_state()
+        self.assertEqual(second, loaded)
+        self.assertEqual(state_path.read_bytes(), before_second_read)
+
+    def test_existing_v2_failures_array_is_preserved(self):
+        state_path = self.root / "scheduler" / "state.json"
+        history = [
+            {
+                "event_id": "evt-existing",
+                "event_type": "RETRY_FAILURE",
+                "payload": {"failure_signature": "ci:old", "round": 1},
+            }
+        ]
+        state = empty_state()
+        state["events"]["failures"] = history
+        del state["events"]["failures_history_complete"]
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+
+        loaded = self.scheduler.load_state()
+
+        self.assertEqual(loaded["events"]["failures"], history)
+        self.assertIs(
+            loaded["events"]["failures_history_complete"], True
+        )
+        persisted = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["events"]["failures"], history)
+
+    def test_existing_v2_non_array_failures_is_not_repaired(self):
+        state_path = self.root / "scheduler" / "state.json"
+        state = empty_state()
+        state["events"]["failures"] = {"corrupt": True}
+        state_path.write_text(json.dumps(state), encoding="utf-8")
         before = state_path.read_bytes()
 
         loaded = self.scheduler.load_state()
 
-        self.assertNotIn("failures", loaded["events"])
+        self.assertEqual(loaded["events"]["failures"], {"corrupt": True})
         self.assertEqual(state_path.read_bytes(), before)
 
     def test_apply_event_rejects_retry_failure_without_consuming_it(self):
@@ -631,6 +678,9 @@ class SchedulerTests(unittest.TestCase):
             [],
         )
         self.assertEqual(migrated["events"]["failures"], [])
+        self.assertIs(
+            migrated["events"]["failures_history_complete"], False
+        )
         self.assertIsNone(migrated["events"]["pending"])
         self.assertIn(
             "legacy-event",
