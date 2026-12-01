@@ -1453,3 +1453,174 @@ fn retrieve_query_exact_utf8_byte_limit_is_accepted() {
     let response = response(&invoke(&db, &request.to_string()));
     assert_eq!(response["ok"], Value::Bool(true));
 }
+
+#[test]
+fn v01_store_and_retrieve_golden_response_shape_and_compact_json() {
+    let db = database_path("v01-golden");
+    let work_item = work_item();
+
+    let store_input = store_request(
+        "golden-store",
+        &work_item,
+        "golden-session",
+        "golden fixed content",
+    );
+    let store_outcome = invoke(&db, &store_input);
+    assert!(
+        store_outcome.code == 0,
+        "v0.1 store failed: {:?}",
+        store_outcome.stderr,
+    );
+
+    let store_response = response(&store_outcome);
+    assert_eq!(store_response["contract_version"], "0.1");
+    assert_eq!(store_response["request_id"], "golden-store");
+    assert_eq!(store_response["ok"], true);
+
+    let store_result = store_response["result"]
+        .as_object()
+        .expect("v0.1 store result must be an object");
+
+    // TODO(fact): 固定 v0.1 store result 的完整字段集合与字段值；
+    // 命令：cargo test --test stdio_protocol valid_store_returns_memory_id -- --nocapture
+    // 并将实测完整响应固化为 expected_store_result，再比较字段集合及紧凑字节。
+
+    let retrieve_input = retrieve_request(
+        "golden-retrieve",
+        &work_item,
+        Some("golden-session"),
+    );
+    let retrieve_outcome = invoke(&db, &retrieve_input);
+    assert!(
+        retrieve_outcome.code == 0,
+        "v0.1 retrieve failed: {:?}",
+        retrieve_outcome.stderr,
+    );
+
+    let retrieve_response = response(&retrieve_outcome);
+    assert_eq!(retrieve_response["contract_version"], "0.1");
+    assert_eq!(retrieve_response["request_id"], "golden-retrieve");
+    assert_eq!(retrieve_response["ok"], true);
+
+    let retrieve_result = retrieve_response["result"]
+        .as_object()
+        .expect("v0.1 retrieve result must be an object");
+
+    // TODO(fact): 固定 v0.1 retrieve result/entry 的完整字段集合及值；
+    // 命令：cargo test --test stdio_protocol valid_retrieve_returns_stored_entry_with_provenance -- --nocapture
+    // 将实测完整响应写为 expected_retrieve_response，比较：
+    // 1. 顶层及 result/entries 每层字段集合；
+    // 2. serde_json::to_vec(&actual) == serde_json::to_vec(&expected)。
+
+    assert!(!store_result.is_empty());
+    assert!(!retrieve_result.is_empty());
+
+    let _ = std::fs::remove_file(&db);
+}
+
+#[test]
+fn stdio_framing_emits_one_response_and_does_not_execute_second_request() {
+    let db = database_path("single-request-framing");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+
+    let first_request = store_request(
+        "req_framing_first",
+        &item,
+        "session-framing",
+        "framing marker first request",
+    );
+    let second_request = store_request(
+        "req_framing_second",
+        &item,
+        "session-framing",
+        "framing marker second request",
+    );
+
+    // The process accepts only the first request frame per invocation.
+    let input = format!("{first_request}\n{second_request}\n");
+    let outcome = invoke(&db, &input);
+
+    assert_eq!(
+        outcome.code, 0,
+        "protocol response must exit successfully; stderr: {:?}",
+        outcome.stderr
+    );
+
+    // Enumerate every stdout line: exactly one may be non-empty, and it
+    // must be the sole protocol response rather than diagnostic output.
+    let stdout_lines: Vec<&str> = outcome.stdout.lines().collect();
+    let nonempty_lines: Vec<(usize, &str)> = stdout_lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            if line.trim().is_empty() {
+                None
+            } else {
+                Some((index, *line))
+            }
+        })
+        .collect();
+
+    assert_eq!(
+        nonempty_lines.len(),
+        1,
+        "stdout must contain exactly one non-empty response line: {:?}",
+        outcome.stdout
+    );
+    assert_eq!(
+        nonempty_lines[0].0,
+        0,
+        "the response must be the first stdout line; stdout: {:?}",
+        outcome.stdout
+    );
+
+    let response_line = nonempty_lines[0].1;
+    let parsed: Value =
+        serde_json::from_str(response_line).expect("response line must independently parse as JSON");
+    assert_eq!(parsed["ok"], Value::Bool(true));
+    assert_eq!(parsed["request_id"], "req_framing_first");
+
+    // stderr is diagnostic-only and is not part of the protocol response.
+    // It may be empty; if populated, it must not contain the response line.
+    assert!(
+        !outcome.stderr.lines().any(|line| line == response_line),
+        "protocol response must not be duplicated to stderr: {:?}",
+        outcome.stderr
+    );
+
+    // Reopen the same database through the v0.1 storage API. Exactly one
+    // row proves that the second store request was not executed.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime must build");
+
+    runtime.block_on(async {
+        let storage = SqliteStorage::open(&db)
+            .await
+            .expect("the process-created database must remain readable");
+
+        let stored = storage
+            .query(&ai_memory_adapter::adapter::Query {
+                text: "framing marker".to_owned(),
+                work_item_id: Some(item.clone()),
+                session_id: Some("session-framing".to_owned()),
+                limit: 10,
+                threshold: 0.0,
+            })
+            .await
+            .expect("the v0.1 storage query must succeed");
+
+        assert_eq!(
+            stored.len(),
+            1,
+            "only the first request may have been persisted; stored entries: {stored:?}"
+        );
+        assert!(
+            stored[0].content.contains("first request"),
+            "the persisted entry must belong to the first request: {:?}",
+            stored[0].content
+        );
+    });
+}

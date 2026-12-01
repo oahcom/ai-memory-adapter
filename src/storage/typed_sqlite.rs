@@ -149,195 +149,242 @@ impl TypedSqliteStorage {
     }
 
     pub async fn get_anchor(
-        &self,
-        work_item_id: &str,
-        anchor_id: Uuid,
-    ) -> AdapterResult<ExactAnchor> {
-        let row = sqlx::query(
-            "SELECT anchor_id, work_item_id, repo, pr, base_sha, head_sha, ci_state, created_at
-             FROM exact_anchors WHERE work_item_id = ? AND anchor_id = ?",
-        )
-        .bind(work_item_id)
-        .bind(anchor_id.to_string())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(storage_error)?
-        .ok_or_else(|| AdapterError::Validation("ExactAnchor not found in requested WorkItem".into()))?;
+    &self,
+    work_item_id: &str,
+    anchor_id: Uuid,
+) -> AdapterResult<ExactAnchor> {
+    let row = sqlx::query(
+        "SELECT anchor_id, work_item_id, repo, pr, base_sha, head_sha, ci_state, created_at
+         FROM exact_anchors WHERE anchor_id = ?",
+    )
+    .bind(anchor_id.to_string())
+    .fetch_optional(&self.pool)
+    .await
+    .map_err(storage_error)?
+    .ok_or_else(|| {
+        AdapterError::AnchorNotFound(format!(
+            "ExactAnchor {anchor_id} does not exist"
+        ))
+    })?;
 
-        decode_anchor(&row)
+    let anchor = decode_anchor(&row)?;
+
+    if anchor.work_item_id != work_item_id {
+        return Err(AdapterError::AnchorMismatch(format!(
+            "ExactAnchor {anchor_id} belongs to WorkItem {}, not {work_item_id}",
+            anchor.work_item_id
+        )));
     }
+
+    Ok(anchor)
+}
 
     pub async fn create_record(&self, record: &TypedMemoryRecord) -> AdapterResult<()> {
-        record.validate()?;
-        sqlx::query(
-            "INSERT INTO typed_memory_records
-             (record_id, work_item_id, session_id, record_type, anchor_id, source_ref,
-              content, structured_data, provenance, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(record.record_id.to_string())
-        .bind(&record.work_item_id)
-        .bind(&record.session_id)
-        .bind(record_type_str(record.record_type))
-        .bind(record.anchor_id.to_string())
-        .bind(&record.source_ref)
-        .bind(&record.content)
-        .bind(serde_json::to_string(&record.structured_data)?)
-        .bind(serde_json::to_string(&record.provenance)?)
-        .bind(ts(record.created_at))
-        .execute(&self.pool)
-        .await
-        .map_err(storage_error)?;
-        Ok(())
-    }
+    record.validate()?;
+
+    self.get_anchor(&record.work_item_id, record.anchor_id)
+        .await?;
+
+    sqlx::query(
+        "INSERT INTO typed_memory_records
+         (record_id, work_item_id, session_id, record_type, anchor_id, source_ref,
+          content, structured_data, provenance, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(record.record_id.to_string())
+    .bind(&record.work_item_id)
+    .bind(&record.session_id)
+    .bind(record_type_str(record.record_type))
+    .bind(record.anchor_id.to_string())
+    .bind(&record.source_ref)
+    .bind(&record.content)
+    .bind(serde_json::to_string(&record.structured_data)?)
+    .bind(serde_json::to_string(&record.provenance)?)
+    .bind(ts(record.created_at))
+    .execute(&self.pool)
+    .await
+    .map_err(storage_error)?;
+
+    Ok(())
+}
 
     pub async fn create_finding(&self, finding: &Finding) -> AdapterResult<()> {
-        finding.validate()?;
-        if finding.status == FindingStatus::Closed {
-            return Err(AdapterError::Validation(
-                "create_finding cannot create an already-closed finding".into(),
-            ));
-        }
+    finding.validate()?;
 
-        let mut tx = self.pool.begin().await.map_err(storage_error)?;
-        sqlx::query(
-            "INSERT INTO findings
-             (finding_id, work_item_id, anchor_id, finding_key, severity, status,
-              description, source_refs, opened_at, closing_head_sha,
-              close_evidence_refs, closed_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)",
-        )
-        .bind(finding.finding_id.to_string())
-        .bind(&finding.work_item_id)
-        .bind(finding.anchor_id.to_string())
-        .bind(&finding.finding_key)
-        .bind(severity_str(finding.severity))
-        .bind(status_str(finding.status))
-        .bind(&finding.description)
-        .bind(serde_json::to_string(&finding.source_refs)?)
-        .bind(ts(finding.opened_at))
-        .execute(&mut *tx)
-        .await
-        .map_err(storage_error)?;
+    if finding.status == FindingStatus::Closed {
+        return Err(AdapterError::InvalidFindingTransition(
+            "create_finding cannot create an already-closed finding".into(),
+        ));
+    }
 
-        insert_finding_event(
-            &mut tx,
-            finding,
-            "created",
-            None,
-            finding.status,
-            None,
-            None,
-            json!({"finding_key": finding.finding_key}),
-        )
+    self.get_anchor(&finding.work_item_id, finding.anchor_id)
         .await?;
 
-        tx.commit().await.map_err(storage_error)?;
-        Ok(())
-    }
+    let mut tx = self.pool.begin().await.map_err(storage_error)?;
+
+    sqlx::query(
+        "INSERT INTO findings
+         (finding_id, work_item_id, anchor_id, finding_key, severity, status,
+          description, source_refs, opened_at, closing_head_sha,
+          close_evidence_refs, closed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)",
+    )
+    .bind(finding.finding_id.to_string())
+    .bind(&finding.work_item_id)
+    .bind(finding.anchor_id.to_string())
+    .bind(&finding.finding_key)
+    .bind(severity_str(finding.severity))
+    .bind(status_str(finding.status))
+    .bind(&finding.description)
+    .bind(serde_json::to_string(&finding.source_refs)?)
+    .bind(ts(finding.opened_at))
+    .execute(&mut *tx)
+    .await
+    .map_err(storage_error)?;
+
+    insert_finding_event(
+        &mut tx,
+        finding,
+        "created",
+        None,
+        finding.status,
+        None,
+        None,
+        json!({"finding_key": finding.finding_key}),
+    )
+    .await?;
+
+    tx.commit().await.map_err(storage_error)?;
+
+    Ok(())
+}
 
     pub async fn update_finding(&self, finding: &Finding) -> AdapterResult<()> {
-        finding.validate()?;
-        if finding.status == FindingStatus::Closed {
-            return Err(AdapterError::Validation(
-                "use close_finding for an evidence-bearing closure".into(),
-            ));
-        }
+    finding.validate()?;
 
-        let mut tx = self.pool.begin().await.map_err(storage_error)?;
-        let previous: String = sqlx::query_scalar(
-            "SELECT status FROM findings WHERE finding_id = ? AND work_item_id = ?",
-        )
-        .bind(finding.finding_id.to_string())
-        .bind(&finding.work_item_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage_error)?
-        .ok_or_else(|| AdapterError::Validation("finding not found".into()))?;
-
-        let previous_status = parse_status(&previous)?;
-        sqlx::query(
-            "UPDATE findings
-             SET severity = ?, status = ?, description = ?, source_refs = ?
-             WHERE finding_id = ? AND work_item_id = ?",
-        )
-        .bind(severity_str(finding.severity))
-        .bind(status_str(finding.status))
-        .bind(&finding.description)
-        .bind(serde_json::to_string(&finding.source_refs)?)
-        .bind(finding.finding_id.to_string())
-        .bind(&finding.work_item_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage_error)?;
-
-        insert_finding_event(
-            &mut tx,
-            finding,
-            if previous_status == finding.status { "updated" } else { "transitioned" },
-            Some(previous_status),
-            finding.status,
-            None,
-            None,
-            json!({"description": finding.description}),
-        )
-        .await?;
-
-        tx.commit().await.map_err(storage_error)?;
-        Ok(())
+    if finding.status == FindingStatus::Closed {
+        return Err(AdapterError::InvalidFindingTransition(
+            "use close_finding for an evidence-bearing closure".into(),
+        ));
     }
+
+    let mut tx = self.pool.begin().await.map_err(storage_error)?;
+
+    let previous: String = sqlx::query_scalar(
+        "SELECT status FROM findings WHERE finding_id = ? AND work_item_id = ?",
+    )
+    .bind(finding.finding_id.to_string())
+    .bind(&finding.work_item_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(storage_error)?
+    .ok_or_else(|| {
+        AdapterError::Validation("finding not found".into())
+    })?;
+
+    let previous_status = parse_status(&previous)?;
+
+    if previous_status == FindingStatus::Closed {
+        return Err(AdapterError::InvalidFindingTransition(
+            "a closed finding is immutable".into(),
+        ));
+    }
+
+    sqlx::query(
+        "UPDATE findings
+         SET severity = ?, status = ?, description = ?, source_refs = ?
+         WHERE finding_id = ? AND work_item_id = ?",
+    )
+    .bind(severity_str(finding.severity))
+    .bind(status_str(finding.status))
+    .bind(&finding.description)
+    .bind(serde_json::to_string(&finding.source_refs)?)
+    .bind(finding.finding_id.to_string())
+    .bind(&finding.work_item_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(storage_error)?;
+
+    insert_finding_event(
+        &mut tx,
+        finding,
+        if previous_status == finding.status {
+            "updated"
+        } else {
+            "transitioned"
+        },
+        Some(previous_status),
+        finding.status,
+        None,
+        None,
+        json!({"description": finding.description}),
+    )
+    .await?;
+
+    tx.commit().await.map_err(storage_error)?;
+
+    Ok(())
+}
 
     pub async fn close_finding(&self, action: &FindingCloseAction) -> AdapterResult<()> {
-        action.validate()?;
-        let mut tx = self.pool.begin().await.map_err(storage_error)?;
+    action.validate()?;
 
-        let row = sqlx::query(
-            "SELECT finding_id, work_item_id, anchor_id, finding_key, severity, status,
-                    description, source_refs, opened_at, closing_head_sha,
-                    close_evidence_refs, closed_at
-             FROM findings WHERE finding_id = ?",
-        )
-        .bind(action.finding_id.to_string())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage_error)?
-        .ok_or_else(|| AdapterError::Validation("finding not found".into()))?;
+    let mut tx = self.pool.begin().await.map_err(storage_error)?;
 
-        let finding = decode_finding_open(&row)?;
-        if finding.status == FindingStatus::Closed {
-            return Err(AdapterError::Validation("finding is already closed".into()));
-        }
+    let row = sqlx::query(
+        "SELECT finding_id, work_item_id, anchor_id, finding_key, severity, status,
+                description, source_refs, opened_at, closing_head_sha,
+                close_evidence_refs, closed_at
+         FROM findings WHERE finding_id = ?",
+    )
+    .bind(action.finding_id.to_string())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(storage_error)?
+    .ok_or_else(|| {
+        AdapterError::Validation("finding not found".into())
+    })?;
 
-        let evidence_json = serde_json::to_string(&action.close_evidence_refs)?;
-        insert_finding_event(
-            &mut tx,
-            &finding,
-            "closed",
-            Some(finding.status),
-            FindingStatus::Closed,
-            Some(&action.closing_head_sha),
-            Some(&action.close_evidence_refs),
-            json!({"closing_head_sha": action.closing_head_sha}),
-        )
-        .await?;
+    let finding = decode_finding_open(&row)?;
 
-        sqlx::query(
-            "UPDATE findings
-             SET status = 'closed', closing_head_sha = ?, close_evidence_refs = ?,
-                 closed_at = ?
-             WHERE finding_id = ?",
-        )
-        .bind(&action.closing_head_sha)
-        .bind(evidence_json)
-        .bind(ts(action.closed_at))
-        .bind(action.finding_id.to_string())
-        .execute(&mut *tx)
-        .await
-        .map_err(storage_error)?;
-
-        tx.commit().await.map_err(storage_error)?;
-        Ok(())
+    if finding.status == FindingStatus::Closed {
+        return Err(AdapterError::InvalidFindingTransition(
+            "finding is already closed".into(),
+        ));
     }
+
+    let evidence_json = serde_json::to_string(&action.close_evidence_refs)?;
+
+    insert_finding_event(
+        &mut tx,
+        &finding,
+        "closed",
+        Some(finding.status),
+        FindingStatus::Closed,
+        Some(&action.closing_head_sha),
+        Some(&action.close_evidence_refs),
+        json!({"closing_head_sha": action.closing_head_sha}),
+    )
+    .await?;
+
+    sqlx::query(
+        "UPDATE findings
+         SET status = 'closed', closing_head_sha = ?, close_evidence_refs = ?,
+             closed_at = ?
+         WHERE finding_id = ?",
+    )
+    .bind(&action.closing_head_sha)
+    .bind(evidence_json)
+    .bind(ts(action.closed_at))
+    .bind(action.finding_id.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(storage_error)?;
+
+    tx.commit().await.map_err(storage_error)?;
+
+    Ok(())
+}
 
     pub async fn list_records_for_anchor(
         &self,
@@ -503,8 +550,15 @@ fn ts(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
-fn storage_error(error: impl std::fmt::Display) -> AdapterError {
-    AdapterError::Storage(error.to_string())
+fn storage_error(error: sqlx::Error) -> AdapterError {
+    match error {
+        sqlx::Error::Database(database_error)
+            if database_error.is_unique_violation() =>
+        {
+            AdapterError::Duplicate(database_error.message().to_owned())
+        }
+        other => AdapterError::Storage(other.to_string()),
+    }
 }
 
 fn ci_state_str(value: CiState) -> &'static str {

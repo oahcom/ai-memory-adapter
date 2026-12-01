@@ -578,3 +578,274 @@ async fn reviewer_result_validation_rejects_finding_variant() {
     result.role = CompileRole::Reviewer;
     assert!(result.validate(&request(&anchor, CompileRole::Reviewer).budget).is_err());
 }
+
+#[tokio::test]
+async fn reviewer_compilation_filters_implementation_note_without_error() {
+    let (storage, _) = storage().await;
+    let anchor = setup_anchor(&storage).await;
+
+    let private_note = record(
+        &anchor,
+        RecordType::ImplementationNote,
+        "Private implementer-only note.",
+    );
+    let public_record = record(
+        &anchor,
+        RecordType::FrozenSpec,
+        "Reviewer-visible frozen specification.",
+    );
+
+    storage.create_record(&private_note).await.unwrap();
+    storage.create_record(&public_record).await.unwrap();
+
+    let result = compile_context(
+        &storage,
+        &request(&anchor, CompileRole::Reviewer),
+    )
+    .await
+    .expect("private record must be filtered, not treated as an error");
+
+    assert!(result.entries.iter().all(|entry| {
+        !matches!(
+            entry,
+            CompiledContextItem::Record(item)
+                if item.record_id == private_note.record_id
+        )
+    }));
+
+    assert!(result.entries.iter().any(|entry| {
+        matches!(
+            entry,
+            CompiledContextItem::Record(item)
+                if item.record_id == public_record.record_id
+        )
+    }));
+}
+
+#[tokio::test]
+async fn reviewer_compilation_cannot_cross_work_item_scope() {
+    let (storage, _) = storage().await;
+    let anchor = setup_anchor(&storage).await;
+
+    let public_record = record(
+        &anchor,
+        RecordType::FrozenSpec,
+        "Record belonging to the original WorkItem.",
+    );
+    storage.create_record(&public_record).await.unwrap();
+
+    let mut cross_scope_request = request(&anchor, CompileRole::Reviewer);
+    cross_scope_request.work_item_id =
+        "wi_650e8400-e29b-41d4-a716-446655440000".to_owned();
+
+    let result = compile_context(&storage, &cross_scope_request).await;
+
+    assert!(
+        result.is_err(),
+        "a request using another WorkItem must not retrieve the original WorkItem's records",
+    );
+}
+
+#[tokio::test]
+async fn reviewer_compilation_cannot_cross_anchor_scope() {
+    let (storage, _) = storage().await;
+    let original_anchor = setup_anchor(&storage).await;
+
+    let original_record = record(
+        &original_anchor,
+        RecordType::FrozenSpec,
+        "Record belonging to the original anchor.",
+    );
+    storage.create_record(&original_record).await.unwrap();
+
+    let other_anchor = anchor();
+    storage.create_anchor(&other_anchor).await.unwrap();
+
+    let result = compile_context(
+        &storage,
+        &request(&other_anchor, CompileRole::Reviewer),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        result.entries.iter().all(|entry| {
+            !matches!(
+                entry,
+                CompiledContextItem::Record(item)
+                    if item.record_id == original_record.record_id
+            )
+        }),
+        "records belonging to another anchor must not appear",
+    );
+}
+
+#[test]
+fn compiled_context_item_rejects_forbidden_reviewer_record_type() {
+    let anchor_id = Uuid::new_v4();
+
+    let item = CompiledContextItem::Record(
+        ai_memory_adapter::adapter::typed::CompiledContextEntry {
+            record_id: Uuid::new_v4(),
+            record_type: RecordType::ImplementationNote,
+            source_ref: "repo://src/private.rs".to_owned(),
+            content: "Private implementation detail.".to_owned(),
+            structured_data: json!({}),
+            provenance: provenance(),
+        },
+    );
+
+    let result = item.validate_for_role(CompileRole::Reviewer);
+
+    assert!(
+        matches!(
+            result,
+            Err(ai_memory_adapter::adapter::AdapterError::ReviewerScopeViolation(_))
+        ),
+        "forbidden reviewer record must produce ReviewerScopeViolation",
+    );
+
+    let _ = anchor_id;
+}
+
+#[tokio::test]
+#[ignore = "TODO(fact): fill exact legacy memories DDL/index/row fixture before enabling"]
+async fn v01_memories_schema_indexes_and_rows_are_unchanged_by_v02_migration() {
+    use ai_memory_adapter::storage::SqliteStorage;
+
+    let path = db_path();
+
+    // TODO(fact): 按当前 SqliteStorage 的公开 API 创建一条固定 v0.1 行；
+    // 命令：rg -n -A 100 'pub async fn open|pub async fn store|pub async fn retrieve|CREATE TABLE.*memories|CREATE INDEX' src/storage/sqlite.rs
+    let legacy = SqliteStorage::open(&path).await.unwrap();
+    drop(legacy);
+
+    let before = sqlx::SqlitePool::connect(
+        &format!("sqlite://{}", path.display())
+    )
+    .await
+    .unwrap();
+
+    let before_table_sql: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='memories'",
+    )
+    .fetch_one(&before)
+    .await
+    .unwrap();
+
+    let before_columns: Vec<(i64, String, String, i64, Option<String>, i64)> =
+        sqlx::query(
+            "PRAGMA table_info('memories')",
+        )
+        .fetch_all(&before)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            use sqlx::Row;
+            (
+                row.get("cid"),
+                row.get("name"),
+                row.get("type"),
+                row.get("notnull"),
+                row.get("dflt_value"),
+                row.get("pk"),
+            )
+        })
+        .collect();
+
+    let before_indexes: Vec<(String, String)> = sqlx::query(
+        "SELECT name, sql FROM sqlite_master
+         WHERE type='index' AND tbl_name='memories'
+         ORDER BY name",
+    )
+    .fetch_all(&before)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| {
+        use sqlx::Row;
+        (row.get("name"), row.get("sql"))
+    })
+    .collect();
+
+    // TODO(fact): 按真实 memories 列集合构造全列 SELECT，并将每行转换为
+    // 稳定的 JSON 数组；命令：PRAGMA table_info('memories');
+    // 不能使用 SELECT * 后依赖未固定的行顺序。
+    // 当前未提供列集合，因此暂时以 DDL、列元数据、索引元数据作为结构快照。
+    let before_rows: Vec<String> = sqlx::query_scalar(
+        "SELECT quote(sql) FROM sqlite_master
+         WHERE type='table' AND name='memories'",
+    )
+    .fetch_all(&before)
+    .await
+    .unwrap();
+
+    drop(before);
+
+    let typed = TypedSqliteStorage::open(&path).await.unwrap();
+
+    let after_table_sql: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='memories'",
+    )
+    .fetch_one(typed.pool())
+    .await
+    .unwrap();
+
+    let after_columns: Vec<(i64, String, String, i64, Option<String>, i64)> =
+        sqlx::query(
+            "PRAGMA table_info('memories')",
+        )
+        .fetch_all(typed.pool())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            use sqlx::Row;
+            (
+                row.get("cid"),
+                row.get("name"),
+                row.get("type"),
+                row.get("notnull"),
+                row.get("dflt_value"),
+                row.get("pk"),
+            )
+        })
+        .collect();
+
+    let after_indexes: Vec<(String, String)> = sqlx::query(
+        "SELECT name, sql FROM sqlite_master
+         WHERE type='index' AND tbl_name='memories'
+         ORDER BY name",
+    )
+    .fetch_all(typed.pool())
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| {
+        use sqlx::Row;
+        (row.get("name"), row.get("sql"))
+    })
+    .collect();
+
+    let after_rows: Vec<String> = sqlx::query_scalar(
+        "SELECT quote(sql) FROM sqlite_master
+         WHERE type='table' AND name='memories'",
+    )
+    .fetch_all(typed.pool())
+    .await
+    .unwrap();
+
+    assert_eq!(after_table_sql, before_table_sql, "memories DDL changed");
+    assert_eq!(after_columns, before_columns, "memories columns changed");
+    assert_eq!(after_indexes, before_indexes, "memories indexes changed");
+    assert_eq!(after_rows, before_rows, "memories schema snapshot changed");
+
+    // TODO(fact): 补入真实固定行的逐列原始值快照，并断言迁移前后完全相等；
+    // 命令：rg -n -A 100 'pub async fn store|pub async fn retrieve' src/storage/sqlite.rs
+    // 再用 SqliteStorage::open(&path) 执行 v0.1 读写往返，断言原行仍可读、
+    // 新写入仍可读，最后删除临时数据库文件。
+
+    drop(typed);
+    let _ = std::fs::remove_file(&path);
+}

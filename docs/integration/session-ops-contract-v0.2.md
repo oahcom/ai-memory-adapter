@@ -187,7 +187,7 @@ A successful response is:
 
 A successful response means the typed record has been committed to the configured SQLite database. It does not mean the content has been independently verified or approved.
 
-Duplicate `record_id` values MUST be rejected. The implementation MUST NOT silently overwrite an existing record.
+Duplicate `record_id` values MUST be rejected with `DUPLICATE_RECORD`. The implementation MUST NOT silently overwrite an existing record. A database UNIQUE constraint violation raised while creating a typed record MUST be classified as `DUPLICATE_RECORD`; other SQLite failures MUST remain `STORAGE_ERROR`.
 
 ## 5. ExactAnchor registration
 
@@ -537,22 +537,52 @@ The following codes are added. Existing v0.1 codes retain their meanings.
 | `INVALID_RECORD` | Typed record is malformed or violates typed-record validation | No |
 | `RECORD_NOT_FOUND` | Referenced typed record does not exist | No |
 | `DUPLICATE_RECORD` | Record identifier already exists | No |
-| `ANCHOR_NOT_FOUND` | ExactAnchor does not exist | No |
-| `ANCHOR_MISMATCH` | Anchor WorkItem or immutable reference does not match | No |
+| `INVALID_CONTENT` | Typed operation input, anchor, finding transition, close evidence, or context compilation violates a content-level contract invariant | No |
+| `SCOPE_VIOLATION` | Reviewer context contains or requests a prohibited record | No |
 | `ANCHOR_IMMUTABLE` | Attempt to mutate an existing ExactAnchor | No |
 | `INVALID_FINDING` | Finding payload is invalid | No |
 | `FINDING_NOT_FOUND` | Finding identifier does not exist | No |
-| `INVALID_FINDING_TRANSITION` | Requested finding transition is not allowed | No |
-| `FINDING_CLOSE_EVIDENCE_REQUIRED` | Close action lacks a valid closing SHA or evidence reference | No |
 | `INVALID_ROLE` | Context role is unsupported | No |
-| `REVIEWER_SCOPE_VIOLATION` | Reviewer context contains or requests a prohibited record | No |
 | `CONTEXT_BUDGET_INVALID` | Context byte or entry budget is outside allowed bounds | No |
-| `CONTEXT_BUDGET_EXCEEDED` | A valid complete response cannot fit the configured output budget | No |
 | `CONTEXT_COMPILATION_ERROR` | Context compilation failed without a more specific code | Depends on actual cause |
+
+### 9.1 Structured reason details
+
+When a v0.2 error has a typed `Reason`, the error envelope MUST include:
+
+```json
+{
+  "error": {
+    "code": "INVALID_CONTENT",
+    "message": "Human-readable error message",
+    "retryable": false,
+    "details": {
+      "reason": "anchor_not_found"
+    }
+  }
+}
+```
+
+The `details.reason` value is a machine-readable discriminator. Its value MUST be one of:
+
+| `details.reason` | Required top-level `error.code` |
+|---|---|
+| `anchor_not_found` | `INVALID_CONTENT` |
+| `anchor_mismatch` | `INVALID_CONTENT` |
+| `invalid_finding_transition` | `INVALID_CONTENT` |
+| `finding_close_evidence_required` | `INVALID_CONTENT` |
+| `reviewer_scope_violation` | `SCOPE_VIOLATION` |
+| `context_budget_exceeded` | `INVALID_CONTENT` |
+
+The implementation MUST emit the exact lowercase `snake_case` reason value. It MUST NOT infer a reason from message text.
+
+Errors without a typed reason MUST omit `error.details`; they MUST NOT emit an empty `details` object or a null `reason`.
+
+`DUPLICATE_RECORD` and `STORAGE_ERROR` are classified by the storage failure condition and do not use any of the six `details.reason` values.
 
 These are application-level errors. Their `retryable` value MUST be derived from the actual failure condition. Validation, scope, and authorization failures MUST NOT be marked retryable.
 
-A storage failure MUST continue using the v0.1 `STORAGE_ERROR` code unless a later contract explicitly changes that behavior.
+A SQLite UNIQUE constraint violation for a typed record identifier MUST use `DUPLICATE_RECORD` and MUST NOT use `STORAGE_ERROR`. Other SQLite failures MUST use `STORAGE_ERROR`. Classification MUST use the database error's structured unique-violation classification; it MUST NOT inspect or match human-readable error message text. This typed-record duplicate classification does not change the v0.1 meanings of unrelated storage errors.
 
 ## 10. SQLite persistence and legacy relationship
 
@@ -627,51 +657,56 @@ The compiler MUST NOT rely on the 65536-byte transport limit as a substitute for
 4. A v0.1 request using an unknown version is rejected.
 5. A v0.1 request using a v0.2-only operation is rejected with `INVALID_OPERATION`.
 6. Existing `memories` rows remain readable and unchanged after migration.
+7. The v0.1 process continues to emit exactly one compact JSON response line per accepted request, with no non-protocol output on stdout.
 
 ### Typed records and anchors
 
-7. A valid typed record is persisted and returned with its `record_id` and `anchor_id`.
-8. A typed record with a missing anchor is rejected.
-9. A typed record whose anchor belongs to another WorkItem is rejected.
-10. An ExactAnchor cannot be mutated after creation.
-11. A new head SHA requires a new ExactAnchor.
-12. A duplicate record identifier is rejected without overwriting the original.
+8. A valid typed record is persisted and returned with its `record_id` and `anchor_id`.
+9. A typed record with a missing anchor is rejected.
+10. A typed record whose anchor belongs to another WorkItem is rejected.
+11. An ExactAnchor cannot be mutated after creation.
+12. A new head SHA requires a new ExactAnchor.
+13. A duplicate record identifier is rejected without overwriting the original.
+14. A duplicate typed `record_id` is returned as `DUPLICATE_RECORD`.
+15. A non-UNIQUE SQLite failure is returned as `STORAGE_ERROR`, not `DUPLICATE_RECORD`.
 
 ### Findings
 
-13. A finding can transition from `open` to `in_progress`.
-14. A finding cannot be closed without `closing_head_sha`.
-15. A finding cannot be closed without at least one evidence reference.
-16. A valid close action stores the exact `closing_head_sha`.
-17. A closed finding cannot be silently reopened or rewritten.
-18. Every finding lifecycle transition is auditable.
+16. A finding can transition from `open` to `in_progress`.
+17. A finding cannot be closed without `closing_head_sha`.
+18. A finding cannot be closed without at least one evidence reference.
+19. A valid close action stores the exact `closing_head_sha`.
+20. A closed finding cannot be silently reopened or rewritten.
+21. Every finding lifecycle transition is auditable.
 
 ### Role isolation
 
-19. Implementer context may include permitted implementation notes.
-20. Reviewer context excludes implementation notes.
-21. Reviewer context excludes arbitrary legacy memory content.
-22. Reviewer context includes only Frozen Spec, Charter, and deterministic check output references.
-23. A caller cannot expand reviewer visibility through request fields or record metadata.
-24. A WorkItem or anchor mismatch fails closed.
+22. Implementer context may include permitted implementation notes.
+23. Reviewer context excludes implementation notes.
+24. Reviewer context excludes arbitrary legacy memory content.
+25. Reviewer context includes only Frozen Spec, Charter, and deterministic check output references.
+26. A caller cannot expand reviewer visibility through request fields or record metadata.
+27. A WorkItem or anchor mismatch fails closed.
+
+A typed reviewer-scope rejection uses `SCOPE_VIOLATION` with `details.reason: "reviewer_scope_violation"`; the other five typed reasons use `INVALID_CONTENT` with their exact `details.reason` values.
 
 ### Budgets
 
-25. A context budget of zero is rejected.
-26. A context budget above 8192 bytes is rejected.
-27. An entry budget above 50 is rejected.
-28. The serialized compiled result never exceeds its requested byte budget.
-29. A record is omitted whole when it cannot fit.
-30. Truncation ordering is deterministic.
-31. `entries_omitted` counts only budget-based omissions.
-32. The complete response line remains within the transport limit.
+28. A context budget of zero is rejected.
+29. A context budget above 8192 bytes is rejected.
+30. An entry budget above 50 is rejected.
+31. The serialized compiled result never exceeds its requested byte budget.
+32. A record is omitted whole when it cannot fit.
+33. Truncation ordering is deterministic.
+34. `entries_omitted` counts only budget-based omissions.
+35. The complete response line remains within the transport limit.
 
 ### Local-only architecture
 
-33. Typed record operations work against the configured SQLite file.
-34. No HTTP server or network service is required.
-35. No new crate or external service is required.
-36. The legacy v0.1 path remains usable when typed context compilation is not invoked.
+36. Typed record operations work against the configured SQLite file.
+37. No HTTP server or network service is required.
+38. No new crate or external service is required.
+39. The legacy v0.1 path remains usable when typed context compilation is not invoked.
 
 ## 14. Versioning and rollout
 

@@ -49,9 +49,21 @@ const MAX_REQUEST_ID_BYTES: usize = 128;
 const MAX_JSON_DEPTH: usize = 64;
 
 /// A protocol-level failure, rendered as the contract error envelope.
+#[derive(Debug, Clone, Copy, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Reason {
+    AnchorNotFound,
+    AnchorMismatch,
+    InvalidFindingTransition,
+    FindingCloseEvidenceRequired,
+    ReviewerScopeViolation,
+    ContextBudgetExceeded,
+}
+
 struct Failure {
     code: &'static str,
     message: String,
+    reason: Option<Reason>,
 }
 
 impl Failure {
@@ -59,9 +71,23 @@ impl Failure {
         Self {
             code,
             message: message.into(),
+            reason: None,
+        }
+    }
+
+    fn with_reason(
+        code: &'static str,
+        reason: Reason,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            reason: Some(reason),
         }
     }
 }
+
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -262,15 +288,23 @@ fn ok_response(request_id: &str, result: Value) -> Value {
 }
 
 fn error_response(request_id: &str, failure: &Failure) -> Value {
+    let mut error = json!({
+        "code": failure.code,
+        "message": failure.message,
+        "retryable": is_retryable(failure.code),
+    });
+
+    if let Some(reason) = failure.reason {
+        error["details"] = json!({
+            "reason": reason,
+        });
+    }
+
     json!({
         "contract_version": CONTRACT_VERSION,
         "request_id": request_id,
         "ok": false,
-        "error": {
-            "code": failure.code,
-            "message": failure.message,
-            "retryable": is_retryable(failure.code),
-        },
+        "error": error,
     })
 }
 
@@ -453,16 +487,28 @@ fn ok_response_for_version(version: &str, request_id: &str, result: Value) -> Va
     })
 }
 
-fn error_response_for_version(version: &str, request_id: &str, failure: &Failure) -> Value {
+fn error_response_for_version(
+    version: &str,
+    request_id: &str,
+    failure: &Failure,
+) -> Value {
+    let mut error = json!({
+        "code": failure.code,
+        "message": failure.message,
+        "retryable": is_retryable(failure.code),
+    });
+
+    if let Some(reason) = failure.reason {
+        error["details"] = json!({
+            "reason": reason,
+        });
+    }
+
     json!({
         "contract_version": version,
         "request_id": request_id,
         "ok": false,
-        "error": {
-            "code": failure.code,
-            "message": failure.message,
-            "retryable": is_retryable(failure.code),
-        },
+        "error": error,
     })
 }
 
@@ -942,13 +988,43 @@ async fn open_storage<'a>(
 }
 
 fn storage_failure(error: AdapterError) -> Failure {
-    let message = error.to_string();
-    // Contract §9: a duplicate identifier is DUPLICATE_RECORD, not a generic
-    // storage failure. Anchor and record inserts both surface this way.
-    if message.contains("UNIQUE constraint failed") {
-        return Failure::new("DUPLICATE_RECORD", message);
+    match error {
+        AdapterError::AnchorNotFound(message) => Failure::with_reason(
+            "INVALID_CONTENT",
+            Reason::AnchorNotFound,
+            message,
+        ),
+        AdapterError::AnchorMismatch(message) => Failure::with_reason(
+            "INVALID_CONTENT",
+            Reason::AnchorMismatch,
+            message,
+        ),
+        AdapterError::InvalidFindingTransition(message) => Failure::with_reason(
+            "INVALID_CONTENT",
+            Reason::InvalidFindingTransition,
+            message,
+        ),
+        AdapterError::FindingCloseEvidenceRequired(message) => Failure::with_reason(
+            "INVALID_CONTENT",
+            Reason::FindingCloseEvidenceRequired,
+            message,
+        ),
+        AdapterError::ReviewerScopeViolation(message) => Failure::with_reason(
+            "SCOPE_VIOLATION",
+            Reason::ReviewerScopeViolation,
+            message,
+        ),
+        AdapterError::ContextBudgetExceeded(message) => Failure::with_reason(
+            "INVALID_CONTENT",
+            Reason::ContextBudgetExceeded,
+            message,
+        ),
+        AdapterError::Duplicate(message) => {
+            Failure::new("DUPLICATE_RECORD", message)
+        }
+        AdapterError::Storage(message) => Failure::new("STORAGE_ERROR", message),
+        other => Failure::new("STORAGE_ERROR", other.to_string()),
     }
-    Failure::new("STORAGE_ERROR", message)
 }
 
 #[cfg(test)]
@@ -970,6 +1046,276 @@ mod tests {
             assert!(!is_retryable(code), "{code} must not be retryable");
         }
     }
+
+#[test]
+fn each_reason_is_emitted_with_its_contract_code() {
+    let cases = [
+        (
+            Reason::AnchorNotFound,
+            "anchor_not_found",
+            "INVALID_CONTENT",
+        ),
+        (
+            Reason::AnchorMismatch,
+            "anchor_mismatch",
+            "INVALID_CONTENT",
+        ),
+        (
+            Reason::InvalidFindingTransition,
+            "invalid_finding_transition",
+            "INVALID_CONTENT",
+        ),
+        (
+            Reason::FindingCloseEvidenceRequired,
+            "finding_close_evidence_required",
+            "INVALID_CONTENT",
+        ),
+        (
+            Reason::ReviewerScopeViolation,
+            "reviewer_scope_violation",
+            "SCOPE_VIOLATION",
+        ),
+        (
+            Reason::ContextBudgetExceeded,
+            "context_budget_exceeded",
+            "INVALID_CONTENT",
+        ),
+    ];
+
+    for (reason, expected_reason, expected_code) in cases {
+        let failure = Failure::with_reason(
+            expected_code,
+            reason,
+            "test failure",
+        );
+        let response = error_response("reason-test", &failure);
+        let error = response["error"].as_object().unwrap();
+
+        assert_eq!(
+            error.get("code").and_then(Value::as_str),
+            Some(expected_code),
+            "wrong top-level code for {expected_reason}",
+        );
+        assert_eq!(
+            error.get("details")
+                .and_then(Value::as_object)
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str),
+            Some(expected_reason),
+            "wrong details.reason for {expected_reason}",
+        );
+    }
+}
+
+#[test]
+fn scope_violation_code_is_only_used_for_reviewer_scope_reason() {
+    let reviewer = Failure::with_reason(
+        "SCOPE_VIOLATION",
+        Reason::ReviewerScopeViolation,
+        "reviewer scope violation",
+    );
+    let response = error_response("scope-test", &reviewer);
+    assert_eq!(
+        response["error"]["details"]["reason"],
+        "reviewer_scope_violation",
+    );
+
+    for reason in [
+        Reason::AnchorNotFound,
+        Reason::AnchorMismatch,
+        Reason::InvalidFindingTransition,
+        Reason::FindingCloseEvidenceRequired,
+        Reason::ContextBudgetExceeded,
+    ] {
+        let failure = Failure::with_reason(
+            "INVALID_CONTENT",
+            reason,
+            "non-reviewer failure",
+        );
+        let response = error_response("non-scope-test", &failure);
+
+        assert_ne!(
+            response["error"]["code"],
+            "SCOPE_VIOLATION",
+        );
+    }
+}
+
+#[test]
+fn failure_without_reason_has_no_details_key() {
+    let failure = Failure::new("STORAGE_ERROR", "storage failed");
+    let response = error_response("legacy-test", &failure);
+    let error = response["error"].as_object().unwrap();
+
+    assert!(
+        !error.contains_key("details"),
+        "details must be absent, not null",
+    );
+}
+
+#[test]
+fn v01_error_response_without_reason_preserves_legacy_shape() {
+    let failure = Failure::new("STORAGE_ERROR", "storage failed");
+
+    let response = error_response_for_version("0.1", "legacy-test", &failure);
+    let error = response["error"].as_object().unwrap();
+
+    assert!(
+        !error.contains_key("details"),
+        "v0.1 response must not gain a details key",
+    );
+
+    let expected = json!({
+        "contract_version": "0.1",
+        "request_id": "legacy-test",
+        "ok": false,
+        "error": {
+            "code": "STORAGE_ERROR",
+            "message": "storage failed",
+            "retryable": false,
+        },
+    });
+
+    assert_eq!(
+        serde_json::to_vec(&response).unwrap(),
+        serde_json::to_vec(&expected).unwrap(),
+    );
+}
+
+#[tokio::test]
+async fn duplicate_typed_record_is_reported_as_duplicate_record() {
+    let path = std::env::temp_dir().join(format!(
+        "ma-stdio-duplicate-{}.sqlite",
+        Uuid::new_v4()
+    ));
+    let storage = TypedSqliteStorage::open(&path).await.unwrap();
+
+    let anchor = ExactAnchor {
+        anchor_id: Uuid::new_v4(),
+        work_item_id: "wi_550e8400-e29b-41d4-a716-446655440000".to_owned(),
+        repo: "oahcom/ai-memory-adapter".to_owned(),
+        pr: 51,
+        base_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        head_sha: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned(),
+        ci_state: ai_memory_adapter::adapter::typed::CiState::Pending,
+        created_at: Utc::now(),
+    };
+    storage.create_anchor(&anchor).await.unwrap();
+
+    let record = TypedMemoryRecord {
+        record_id: Uuid::new_v4(),
+        work_item_id: anchor.work_item_id.clone(),
+        session_id: Some("session-duplicate".to_owned()),
+        record_type: ai_memory_adapter::adapter::typed::RecordType::FrozenSpec,
+        anchor_id: anchor.anchor_id,
+        source_ref: "repo://docs/spec.md".to_owned(),
+        content: "Frozen specification.".to_owned(),
+        structured_data: json!({"acceptance_id": "AC-DUP"}),
+        provenance: ai_memory_adapter::adapter::typed::TypedProvenance {
+            source_type: ai_memory_adapter::adapter::typed::ProvenanceSourceType::UserInstruction,
+            source_id: "session-duplicate".to_owned(),
+            captured_at: Utc::now(),
+        },
+        created_at: Utc::now(),
+    };
+
+    storage.create_record(&record).await.unwrap();
+
+    let duplicate_error = storage
+        .create_record(&record)
+        .await
+        .expect_err("duplicate record_id must violate the UNIQUE constraint");
+
+    assert!(
+        matches!(
+            duplicate_error,
+            AdapterError::Duplicate(_)
+        ),
+        "expected typed Duplicate error, got {duplicate_error:?}",
+    );
+
+    let failure = storage_failure(duplicate_error);
+    let response = error_response("duplicate-test", &failure);
+
+    assert_eq!(response["error"]["code"], "DUPLICATE_RECORD");
+    assert!(
+        response["error"].get("details").is_none(),
+        "duplicate classification must not invent a reason",
+    );
+
+    drop(storage);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn non_unique_sqlite_storage_error_is_not_reported_as_duplicate() {
+    let path = std::env::temp_dir().join(format!(
+        "ma-stdio-storage-error-{}.sqlite",
+        Uuid::new_v4()
+    ));
+    let storage = TypedSqliteStorage::open(&path).await.unwrap();
+
+    let anchor = ExactAnchor {
+        anchor_id: Uuid::new_v4(),
+        work_item_id: "wi_550e8400-e29b-41d4-a716-446655440000".to_owned(),
+        repo: "oahcom/ai-memory-adapter".to_owned(),
+        pr: 51,
+        base_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        head_sha: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned(),
+        ci_state: ai_memory_adapter::adapter::typed::CiState::Pending,
+        created_at: Utc::now(),
+    };
+    storage.create_anchor(&anchor).await.unwrap();
+
+    sqlx::query("DROP TABLE typed_memory_records")
+        .execute(storage.pool())
+        .await
+        .unwrap();
+
+    let record = TypedMemoryRecord {
+        record_id: Uuid::new_v4(),
+        work_item_id: anchor.work_item_id.clone(),
+        session_id: Some("session-storage-error".to_owned()),
+        record_type: ai_memory_adapter::adapter::typed::RecordType::FrozenSpec,
+        anchor_id: anchor.anchor_id,
+        source_ref: "repo://docs/spec.md".to_owned(),
+        content: "Frozen specification.".to_owned(),
+        structured_data: json!({"acceptance_id": "AC-STORAGE"}),
+        provenance: ai_memory_adapter::adapter::typed::TypedProvenance {
+            source_type: ai_memory_adapter::adapter::typed::ProvenanceSourceType::UserInstruction,
+            source_id: "session-storage-error".to_owned(),
+            captured_at: Utc::now(),
+        },
+        created_at: Utc::now(),
+    };
+
+    let storage_error = storage
+        .create_record(&record)
+        .await
+        .expect_err("missing typed_memory_records table must fail");
+
+    assert!(
+        matches!(
+            storage_error,
+            AdapterError::Storage(_)
+        ),
+        "non-UNIQUE SQLite failure must remain Storage, got {storage_error:?}",
+    );
+
+    let failure = storage_failure(storage_error);
+    let response = error_response("storage-error-test", &failure);
+
+    assert_eq!(response["error"]["code"], "STORAGE_ERROR");
+    assert_ne!(response["error"]["code"], "DUPLICATE_RECORD");
+    assert!(
+        response["error"].get("details").is_none(),
+        "ordinary storage failure must not invent a reason",
+    );
+
+    drop(storage);
+    let _ = std::fs::remove_file(&path);
+}
+
 
     #[test]
     fn error_envelope_carries_condition_derived_retryable() {

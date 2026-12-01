@@ -81,7 +81,7 @@ pub async fn compile_context(
         .await?;
 
     if anchor.work_item_id != request.work_item_id || anchor.anchor_id != request.anchor_id {
-        return Err(AdapterError::Validation(
+        return Err(AdapterError::AnchorMismatch(
             "ExactAnchor does not match requested WorkItem and anchor_id".into(),
         ));
     }
@@ -102,18 +102,15 @@ pub async fn compile_context(
                 "typed source returned a record outside requested scope".into(),
             ));
         }
-        // `session_id` on the request identifies the compiling session; it is
-        // not a filter. A reviewer session must still see the frozen spec that
-        // an implementer session wrote under the same WorkItem and anchor.
 
-        // Role filtering is repeated here even though storage also filters.
-        // conservative: the compiler is the final trust boundary.
-        if record.validate_for_role(request.role).is_err() {
-            continue;
-        }
+        // session_id identifies the compiling session; it is not a record filter.
+        // Storage applies normal role filtering. This is the final trust boundary:
+        // a prohibited record that crossed that filter is an explicit violation.
+        record.validate_for_role(request.role)?;
 
         let priority = ContextPriority::for_record(record.record_type, request.role)?;
         let stable_id = record.record_id.to_string();
+
         candidates.push(Candidate {
             priority,
             stable_id,
@@ -141,6 +138,7 @@ pub async fn compile_context(
                     "typed source returned a Finding outside requested scope".into(),
                 ));
             }
+
             finding.validate()?;
 
             let priority = match finding.status {
@@ -148,6 +146,7 @@ pub async fn compile_context(
                 FindingStatus::InProgress => ContextPriority::InProgressFinding,
                 FindingStatus::Closed => continue,
             };
+
             let stable_id = finding.finding_id.to_string();
 
             candidates.push(Candidate {
@@ -168,7 +167,6 @@ pub async fn compile_context(
         }
     }
 
-    // Fixed priority first; stable lexical UUID ordering within each class.
     candidates.sort_by(|left, right| {
         left.priority
             .cmp(&right.priority)
@@ -190,14 +188,13 @@ pub async fn compile_context(
         trial.push(candidate.item);
 
         let omitted_if_selected = eligible_count.saturating_sub(trial.len());
-        // conservative: measure the trial with the longest truncation shape so a
-        // later, shorter real reason can never push the result over budget.
         let trial_truncated = omitted_if_selected > 0;
         let trial_reason = if trial_truncated {
             TruncationReason::ByteAndEntryLimits
         } else {
             TruncationReason::None
         };
+
         let trial_result = make_result(
             request,
             trial.clone(),
@@ -214,6 +211,7 @@ pub async fn compile_context(
     }
 
     let omitted = eligible_count.saturating_sub(selected.len());
+
     let reason = match (omitted_by_bytes, omitted_by_entries) {
         (false, false) => TruncationReason::None,
         (true, false) => TruncationReason::ByteLimit,
@@ -229,17 +227,18 @@ pub async fn compile_context(
         omitted > 0,
     )?;
 
-    // The final report is measured against the exact serialized result object.
-    // Iterate because output_bytes itself can change the decimal digit count.
     for _ in 0..4 {
         let actual = serde_json::to_vec(&result)?.len();
+
         if result.budget.output_bytes == actual {
             break;
         }
+
         result.budget.output_bytes = actual;
     }
 
     result.validate(&request.budget)?;
+
     Ok(result)
 }
 

@@ -199,16 +199,16 @@ impl TypedMemoryRecord {
 
     /// Enforce the reviewer allowlist independently of caller-supplied data.
     pub fn validate_for_role(&self, role: CompileRole) -> AdapterResult<()> {
-        self.validate()?;
+    self.validate()?;
 
-        if role == CompileRole::Reviewer && !self.record_type.is_reviewer_visible() {
-            return Err(validation_error(
-                "REVIEWER_SCOPE_VIOLATION: record type is not reviewer-visible",
-            ));
-        }
-
-        Ok(())
+    if role == CompileRole::Reviewer && !self.record_type.is_reviewer_visible() {
+        return Err(AdapterError::ReviewerScopeViolation(
+            "record type is not reviewer-visible".into(),
+        ));
     }
+
+    Ok(())
+}
 }
 
 /// Context compiler role.
@@ -293,30 +293,37 @@ pub enum ContextPriority {
 
 impl ContextPriority {
     pub fn for_record(record_type: RecordType, role: CompileRole) -> AdapterResult<Self> {
-        let priority = match record_type {
-            RecordType::Charter => Self::Charter,
-            RecordType::FrozenSpec => Self::FrozenSpec,
-            RecordType::DeterministicCheck => Self::DeterministicCheck,
-            RecordType::ExecutionResult if role == CompileRole::Implementer => {
-                Self::ExecutionResultReference
-            }
-            RecordType::ImplementationNote if role == CompileRole::Implementer => {
-                Self::ImplementationNote
-            }
-            RecordType::DecisionRecord | RecordType::ReferenceMaterial
-                if role == CompileRole::Implementer =>
-            {
-                Self::OtherImplementerReference
-            }
-            _ => {
-                return Err(validation_error(
-                    "record type is not eligible for the requested context role",
-                ))
-            }
-        };
+    let priority = match record_type {
+        RecordType::Charter => Self::Charter,
+        RecordType::FrozenSpec => Self::FrozenSpec,
+        RecordType::DeterministicCheck => Self::DeterministicCheck,
+        RecordType::ExecutionResult if role == CompileRole::Implementer => {
+            Self::ExecutionResultReference
+        }
+        RecordType::ImplementationNote if role == CompileRole::Implementer => {
+            Self::ImplementationNote
+        }
+        RecordType::DecisionRecord | RecordType::ReferenceMaterial
+            if role == CompileRole::Implementer =>
+        {
+            Self::OtherImplementerReference
+        }
+        RecordType::ImplementationNote | RecordType::ExecutionResult
+            if role == CompileRole::Reviewer =>
+        {
+            return Err(AdapterError::ReviewerScopeViolation(
+                "record type is not eligible for reviewer context".into(),
+            ));
+        }
+        _ => {
+            return Err(validation_error(
+                "record type is not eligible for the requested context role",
+            ));
+        }
+    };
 
-        Ok(priority)
-    }
+    Ok(priority)
+}
 }
 
 /// Finding severity.
@@ -433,26 +440,32 @@ pub struct FindingCloseAction {
 
 impl FindingCloseAction {
     pub fn validate(&self) -> AdapterResult<()> {
-        validate_git_sha(&self.closing_head_sha, "closing_head_sha")?;
-
-        if self.close_evidence_refs.is_empty() {
-            return Err(validation_error(
-                "finding close requires at least one evidence reference",
-            ));
-        }
-
-        if self
-            .close_evidence_refs
-            .iter()
-            .any(|reference| reference.trim().is_empty())
-        {
-            return Err(validation_error(
-                "finding close evidence references must not be empty",
-            ));
-        }
-
-        Ok(())
+    if self.closing_head_sha.trim().is_empty() {
+        return Err(AdapterError::FindingCloseEvidenceRequired(
+            "closing_head_sha must not be empty".into(),
+        ));
     }
+
+    validate_git_sha(&self.closing_head_sha, "closing_head_sha")?;
+
+    if self.close_evidence_refs.is_empty() {
+        return Err(AdapterError::FindingCloseEvidenceRequired(
+            "finding close requires at least one evidence reference".into(),
+        ));
+    }
+
+    if self
+        .close_evidence_refs
+        .iter()
+        .any(|reference| reference.trim().is_empty())
+    {
+        return Err(AdapterError::FindingCloseEvidenceRequired(
+            "finding close evidence references must not be empty".into(),
+        ));
+    }
+
+    Ok(())
+}
 }
 
 /// Truncation reason returned by the context compiler.
@@ -508,74 +521,83 @@ pub enum CompiledContextItem {
 
 impl CompiledContextItem {
     pub fn validate_for_role(&self, role: CompileRole) -> AdapterResult<()> {
-        match self {
-            Self::Record(entry) => {
-                if role == CompileRole::Reviewer
-                    && !entry.record_type.is_reviewer_visible()
-                {
-                    return Err(validation_error(
-                        "REVIEWER_SCOPE_VIOLATION: prohibited record in reviewer result",
-                    ));
-                }
-                if entry.source_ref.trim().is_empty() {
-                    return Err(validation_error(
-                        "compiled context source_ref must not be empty",
-                    ));
-                }
-                if entry.content.trim().is_empty() {
-                    return Err(validation_error(
-                        "compiled context content must not be empty",
-                    ));
-                }
-                entry.provenance.validate()
+    match self {
+        Self::Record(entry) => {
+            if role == CompileRole::Reviewer
+                && !entry.record_type.is_reviewer_visible()
+            {
+                return Err(AdapterError::ReviewerScopeViolation(
+                    "prohibited record in reviewer result".into(),
+                ));
             }
-            Self::Finding(finding) => {
-                // Reviewer isolation is enforced by the result type's
-                // validation path, not by caller convention or serializer.
-                if role == CompileRole::Reviewer {
-                    return Err(validation_error(
-                        "REVIEWER_SCOPE_VIOLATION: reviewer context must contain zero findings",
-                    ));
-                }
 
-                if finding.finding_key.trim().is_empty()
-                    || finding.description.trim().is_empty()
-                    || finding.source_refs.iter().any(|v| v.trim().is_empty())
-                {
-                    return Err(validation_error(
-                        "compiled finding identity, description, and source references must be non-empty",
-                    ));
-                }
+            if entry.source_ref.trim().is_empty() {
+                return Err(validation_error(
+                    "compiled context source_ref must not be empty",
+                ));
+            }
 
-                match finding.status {
-                    FindingStatus::Open | FindingStatus::InProgress => {
-                        if finding.closing_head_sha.is_some()
-                            || finding.close_evidence_refs.is_some()
-                        {
-                            return Err(validation_error(
-                                "non-closed compiled finding must not contain closure fields",
-                            ));
-                        }
-                    }
-                    FindingStatus::Closed => {
-                        let sha = finding.closing_head_sha.as_deref().ok_or_else(|| {
-                            validation_error("closed compiled finding requires closing_head_sha")
-                        })?;
-                        validate_git_sha(sha, "closing_head_sha")?;
-                        let refs = finding.close_evidence_refs.as_ref().ok_or_else(|| {
-                            validation_error("closed compiled finding requires close evidence")
-                        })?;
-                        if refs.is_empty() || refs.iter().any(|v| v.trim().is_empty()) {
-                            return Err(validation_error(
-                                "closed compiled finding requires non-empty close evidence",
-                            ));
-                        }
+            if entry.content.trim().is_empty() {
+                return Err(validation_error(
+                    "compiled context content must not be empty",
+                ));
+            }
+
+            entry.provenance.validate()
+        }
+        Self::Finding(finding) => {
+            if role == CompileRole::Reviewer {
+                return Err(AdapterError::ReviewerScopeViolation(
+                    "reviewer context must contain zero findings".into(),
+                ));
+            }
+
+            if finding.finding_key.trim().is_empty()
+                || finding.description.trim().is_empty()
+                || finding.source_refs.iter().any(|value| value.trim().is_empty())
+            {
+                return Err(validation_error(
+                    "compiled finding identity, description, and source references must be non-empty",
+                ));
+            }
+
+            match finding.status {
+                FindingStatus::Open | FindingStatus::InProgress => {
+                    if finding.closing_head_sha.is_some()
+                        || finding.close_evidence_refs.is_some()
+                    {
+                        return Err(validation_error(
+                            "non-closed compiled finding must not contain closure fields",
+                        ));
                     }
                 }
-                Ok(())
+                FindingStatus::Closed => {
+                    let sha = finding.closing_head_sha.as_deref().ok_or_else(|| {
+                        AdapterError::FindingCloseEvidenceRequired(
+                            "closed compiled finding requires closing_head_sha".into(),
+                        )
+                    })?;
+
+                    validate_git_sha(sha, "closing_head_sha")?;
+
+                    let refs = finding.close_evidence_refs.as_ref().ok_or_else(|| {
+                        AdapterError::FindingCloseEvidenceRequired(
+                            "closed compiled finding requires close evidence".into(),
+                        )
+                    })?;
+
+                    if refs.is_empty() || refs.iter().any(|value| value.trim().is_empty()) {
+                        return Err(AdapterError::FindingCloseEvidenceRequired(
+                            "closed compiled finding requires non-empty close evidence".into(),
+                        ));
+                    }
+                }
             }
+
+            Ok(())
         }
     }
+}
 }
 
 /// Budget accounting returned by the compiler.
@@ -608,69 +630,71 @@ impl CompileContextResult {
     /// `output_bytes` is the UTF-8 byte length of this complete serialized
     /// result object, including JSON keys, values, separators, and escaping.
     pub fn validate(&self, requested_budget: &ContextBudget) -> AdapterResult<()> {
-        requested_budget.validate()?;
-        validate_work_item_id(&self.work_item_id)?;
+    requested_budget.validate()?;
+    validate_work_item_id(&self.work_item_id)?;
 
-        if self.entries.len() > requested_budget.max_entries {
-            return Err(validation_error("compiled context exceeds max_entries"));
-        }
+    if self.entries.len() > requested_budget.max_entries {
+        return Err(validation_error("compiled context exceeds max_entries"));
+    }
 
-        if self.budget.max_output_bytes != requested_budget.max_output_bytes
-            || self.budget.max_entries != requested_budget.max_entries
-        {
-            return Err(validation_error(
-                "context budget report does not match the request",
-            ));
-        }
+    if self.budget.max_output_bytes != requested_budget.max_output_bytes
+        || self.budget.max_entries != requested_budget.max_entries
+    {
+        return Err(validation_error(
+            "context budget report does not match the request",
+        ));
+    }
 
-        if self.budget.entries_included != self.entries.len() {
-            return Err(validation_error(
-                "entries_included does not match entries length",
-            ));
-        }
+    if self.budget.entries_included != self.entries.len() {
+        return Err(validation_error(
+            "entries_included does not match entries length",
+        ));
+    }
 
-        if self.truncated != (self.budget.entries_omitted > 0) {
-            return Err(validation_error("truncated must match entries_omitted"));
-        }
+    if self.truncated != (self.budget.entries_omitted > 0) {
+        return Err(validation_error("truncated must match entries_omitted"));
+    }
 
-        if !self.truncated && self.truncation_reason != TruncationReason::None {
-            return Err(validation_error(
-                "untruncated result must use truncation_reason none",
-            ));
-        }
-        if self.truncated && self.truncation_reason == TruncationReason::None {
-            return Err(validation_error(
-                "truncated result must specify a truncation reason",
-            ));
-        }
+    if !self.truncated && self.truncation_reason != TruncationReason::None {
+        return Err(validation_error(
+            "untruncated result must use truncation_reason none",
+        ));
+    }
 
-        for entry in &self.entries {
-            // Hard invariant: a Reviewer result containing any Finding is
-            // rejected, regardless of Finding status or source.
-            entry.validate_for_role(self.role)?;
-            if let CompiledContextItem::Finding(finding) = entry {
-                if finding.anchor_id != self.anchor_id {
-                    return Err(validation_error(
-                        "compiled finding ExactAnchor mismatch",
-                    ));
-                }
+    if self.truncated && self.truncation_reason == TruncationReason::None {
+        return Err(validation_error(
+            "truncated result must specify a truncation reason",
+        ));
+    }
+
+    for entry in &self.entries {
+        entry.validate_for_role(self.role)?;
+
+        if let CompiledContextItem::Finding(finding) = entry {
+            if finding.anchor_id != self.anchor_id {
+                return Err(AdapterError::AnchorMismatch(
+                    "compiled finding ExactAnchor does not match result anchor_id".into(),
+                ));
             }
         }
-
-        let actual_bytes = serde_json::to_vec(self)?.len();
-        if actual_bytes > requested_budget.max_output_bytes {
-            return Err(validation_error(
-                "CONTEXT_BUDGET_EXCEEDED: serialized result exceeds max_output_bytes",
-            ));
-        }
-        if self.budget.output_bytes != actual_bytes {
-            return Err(validation_error(
-                "output_bytes does not match serialized result byte length",
-            ));
-        }
-
-        Ok(())
     }
+
+    let actual_bytes = serde_json::to_vec(self)?.len();
+
+    if actual_bytes > requested_budget.max_output_bytes {
+        return Err(AdapterError::ContextBudgetExceeded(
+            "serialized result exceeds max_output_bytes".into(),
+        ));
+    }
+
+    if self.budget.output_bytes != actual_bytes {
+        return Err(validation_error(
+            "output_bytes does not match serialized result byte length",
+        ));
+    }
+
+    Ok(())
+}
 }
 
 /// Validate the canonical v0.1 WorkItem identifier form.
