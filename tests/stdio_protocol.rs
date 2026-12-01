@@ -2488,6 +2488,7 @@ fn compile_request(request_id: &str, work_item: &str) -> Value {
         "payload": {
             "capability": "compile_context",
             "scope": {
+                "repository": "oahcom/ai-memory-adapter",
                 "work_item_id": work_item
             }
         }
