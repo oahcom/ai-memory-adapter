@@ -94,7 +94,7 @@ pub async fn compile_context(
         )
         .await?;
 
-    let mut candidates = Vec::new();
+        let mut candidates = Vec::new();
 
     for record in records {
         if record.work_item_id != request.work_item_id || record.anchor_id != request.anchor_id {
@@ -103,10 +103,15 @@ pub async fn compile_context(
             ));
         }
 
-        // session_id identifies the compiling session; it is not a record filter.
-        // Storage applies normal role filtering. This is the final trust boundary:
-        // a prohibited record that crossed that filter is an explicit violation.
-        record.validate_for_role(request.role)?;
+        // Invalid eligible records are fatal. Only the storage layer's
+        // explicit role allowlist exclusion is allowed to omit a record.
+        record.validate()?;
+
+        if request.role == CompileRole::Reviewer && !record.record_type.is_reviewer_visible() {
+            return Err(AdapterError::ReviewerScopeViolation(
+                "typed source returned a prohibited record for reviewer context".into(),
+            ));
+        }
 
         let priority = ContextPriority::for_record(record.record_type, request.role)?;
         let stable_id = record.record_id.to_string();

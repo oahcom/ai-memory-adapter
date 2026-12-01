@@ -154,61 +154,69 @@ pub struct TypedMemoryRecord {
 
 impl TypedMemoryRecord {
     pub fn validate(&self) -> AdapterResult<()> {
-        validate_work_item_id(&self.work_item_id)?;
+        validate_work_item_id(&self.work_item_id).map_err(|error| {
+            AdapterError::InvalidRecord(error.to_string())
+        })?;
 
         if self
             .session_id
             .as_ref()
             .is_some_and(|value| value.trim().is_empty())
         {
-            return Err(validation_error(
-                "session_id must not be empty when provided",
+            return Err(AdapterError::InvalidRecord(
+                "session_id must not be empty when provided".into(),
             ));
         }
 
         if self.source_ref.trim().is_empty() {
-            return Err(validation_error("source_ref must not be empty"));
+            return Err(AdapterError::InvalidRecord(
+                "source_ref must not be empty".into(),
+            ));
         }
 
         if self.content.trim().is_empty() {
-            return Err(validation_error("content must not be empty"));
+            return Err(AdapterError::InvalidRecord(
+                "content must not be empty".into(),
+            ));
         }
 
         if self.content.len() > MAX_TYPED_CONTENT_BYTES {
-            return Err(validation_error(format!(
+            return Err(AdapterError::InvalidRecord(format!(
                 "content exceeds the {MAX_TYPED_CONTENT_BYTES}-byte UTF-8 limit"
             )));
         }
 
         if !self.structured_data.is_object() {
-            return Err(validation_error(
-                "structured_data must be a JSON object",
+            return Err(AdapterError::InvalidRecord(
+                "structured_data must be a JSON object".into(),
             ));
         }
 
         if structured_data_contains_anchor_authority(&self.structured_data) {
-            return Err(validation_error(
-                "structured_data must reference anchor_id and must not duplicate ExactAnchor fields",
+            return Err(AdapterError::InvalidRecord(
+                "structured_data must reference anchor_id and must not duplicate ExactAnchor fields"
+                    .into(),
             ));
         }
 
-        self.provenance.validate()?;
+        self.provenance.validate().map_err(|error| {
+            AdapterError::InvalidRecord(error.to_string())
+        })?;
 
         Ok(())
     }
 
-    /// Enforce the reviewer allowlist independently of caller-supplied data.
     pub fn validate_for_role(&self, role: CompileRole) -> AdapterResult<()> {
-    self.validate()?;
+        self.validate()?;
 
-    if role == CompileRole::Reviewer && !self.record_type.is_reviewer_visible() {
-        return Err(AdapterError::ReviewerScopeViolation(
-            "record type is not reviewer-visible".into(),
-        ));
+        if role == CompileRole::Reviewer && !self.record_type.is_reviewer_visible() {
+            return Err(AdapterError::ReviewerScopeViolation(
+                "record type is not reviewer-visible".into(),
+            ));
+        }
+
+        Ok(())
     }
-
-    Ok(())
-}
 }
 
 /// Context compiler role.
@@ -230,13 +238,13 @@ pub struct ContextBudget {
 impl ContextBudget {
     pub fn validate(&self) -> AdapterResult<()> {
         if !(1..=MAX_COMPILED_CONTEXT_BYTES).contains(&self.max_output_bytes) {
-            return Err(validation_error(format!(
+            return Err(AdapterError::ContextBudgetInvalid(format!(
                 "max_output_bytes must be between 1 and {MAX_COMPILED_CONTEXT_BYTES}"
             )));
         }
 
         if !(1..=MAX_COMPILED_CONTEXT_ENTRIES).contains(&self.max_entries) {
-            return Err(validation_error(format!(
+            return Err(AdapterError::ContextBudgetInvalid(format!(
                 "max_entries must be between 1 and {MAX_COMPILED_CONTEXT_ENTRIES}"
             )));
         }
@@ -346,6 +354,20 @@ pub enum FindingStatus {
     Closed,
 }
 
+/// Only lifecycle transition permitted by v0.2 outside the explicit close action.
+/// Same-state updates are permitted and are not lifecycle transitions.
+pub const ALLOWED_FINDING_TRANSITIONS: &[(FindingStatus, FindingStatus)] =
+    &[(FindingStatus::Open, FindingStatus::InProgress)];
+
+impl FindingStatus {
+    pub fn allows_transition_to(self, target: Self) -> bool {
+        self == target
+            || ALLOWED_FINDING_TRANSITIONS
+                .iter()
+                .any(|(from, to)| *from == self && *to == target)
+    }
+}
+
 /// First-class engineering finding.
 ///
 /// A closed finding must carry the exact closing head and at least one
@@ -369,19 +391,25 @@ pub struct Finding {
 
 impl Finding {
     pub fn validate(&self) -> AdapterResult<()> {
-        validate_work_item_id(&self.work_item_id)?;
+        validate_work_item_id(&self.work_item_id).map_err(|error| {
+            AdapterError::InvalidFinding(error.to_string())
+        })?;
 
         if self.finding_key.trim().is_empty() {
-            return Err(validation_error("finding_key must not be empty"));
+            return Err(AdapterError::InvalidFinding(
+                "finding_key must not be empty".into(),
+            ));
         }
 
         if self.description.trim().is_empty() {
-            return Err(validation_error("finding description must not be empty"));
+            return Err(AdapterError::InvalidFinding(
+                "finding description must not be empty".into(),
+            ));
         }
 
         if self.source_refs.iter().any(|value| value.trim().is_empty()) {
-            return Err(validation_error(
-                "finding source_refs must not contain empty references",
+            return Err(AdapterError::InvalidFinding(
+                "finding source_refs must not contain empty references".into(),
             ));
         }
 
@@ -391,31 +419,37 @@ impl Finding {
                     || self.close_evidence_refs.is_some()
                     || self.closed_at.is_some()
                 {
-                    return Err(validation_error(
-                        "non-closed finding must not contain closure fields",
+                    return Err(AdapterError::InvalidFinding(
+                        "non-closed finding must not contain closure fields".into(),
                     ));
                 }
             }
             FindingStatus::Closed => {
                 let closing_head_sha = self.closing_head_sha.as_deref().ok_or_else(|| {
-                    validation_error("closed finding requires closing_head_sha")
+                    AdapterError::FindingCloseEvidenceRequired(
+                        "closed finding requires closing_head_sha".into(),
+                    )
                 })?;
 
-                validate_git_sha(closing_head_sha, "closing_head_sha")?;
+                validate_git_sha(closing_head_sha, "closing_head_sha").map_err(|error| {
+                    AdapterError::FindingCloseEvidenceRequired(error.to_string())
+                })?;
 
                 let evidence = self.close_evidence_refs.as_ref().ok_or_else(|| {
-                    validation_error("closed finding requires close_evidence_refs")
+                    AdapterError::FindingCloseEvidenceRequired(
+                        "closed finding requires close_evidence_refs".into(),
+                    )
                 })?;
 
                 if evidence.is_empty() || evidence.iter().any(|value| value.trim().is_empty()) {
-                    return Err(validation_error(
-                        "closed finding requires non-empty close evidence references",
+                    return Err(AdapterError::FindingCloseEvidenceRequired(
+                        "closed finding requires non-empty close evidence references".into(),
                     ));
                 }
 
                 if self.closed_at.is_none() {
-                    return Err(validation_error(
-                        "closed finding requires closed_at",
+                    return Err(AdapterError::FindingCloseEvidenceRequired(
+                        "closed finding requires closed_at".into(),
                     ));
                 }
             }

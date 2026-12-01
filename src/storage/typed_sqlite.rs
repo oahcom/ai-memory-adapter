@@ -211,9 +211,9 @@ impl TypedSqliteStorage {
     pub async fn create_finding(&self, finding: &Finding) -> AdapterResult<()> {
     finding.validate()?;
 
-    if finding.status == FindingStatus::Closed {
+    if finding.status != FindingStatus::Open {
         return Err(AdapterError::InvalidFindingTransition(
-            "create_finding cannot create an already-closed finding".into(),
+            "new findings must be created with status open".into(),
         ));
     }
 
@@ -247,7 +247,7 @@ impl TypedSqliteStorage {
         finding,
         "created",
         None,
-        finding.status,
+        FindingStatus::Open,
         None,
         None,
         json!({"finding_key": finding.finding_key}),
@@ -255,7 +255,6 @@ impl TypedSqliteStorage {
     .await?;
 
     tx.commit().await.map_err(storage_error)?;
-
     Ok(())
 }
 
@@ -270,8 +269,12 @@ impl TypedSqliteStorage {
 
     let mut tx = self.pool.begin().await.map_err(storage_error)?;
 
-    let previous: String = sqlx::query_scalar(
-        "SELECT status FROM findings WHERE finding_id = ? AND work_item_id = ?",
+    let row = sqlx::query(
+        "SELECT finding_id, work_item_id, anchor_id, finding_key, severity, status,
+                description, source_refs, opened_at, closing_head_sha,
+                close_evidence_refs, closed_at
+         FROM findings
+         WHERE finding_id = ? AND work_item_id = ?",
     )
     .bind(finding.finding_id.to_string())
     .bind(&finding.work_item_id)
@@ -279,15 +282,38 @@ impl TypedSqliteStorage {
     .await
     .map_err(storage_error)?
     .ok_or_else(|| {
-        AdapterError::Validation("finding not found".into())
+        AdapterError::FindingNotFound(format!(
+            "finding {} does not exist in WorkItem {}",
+            finding.finding_id, finding.work_item_id
+        ))
     })?;
 
-    let previous_status = parse_status(&previous)?;
+    let previous = decode_finding(&row)?;
 
-    if previous_status == FindingStatus::Closed {
+    if previous.status == FindingStatus::Closed {
         return Err(AdapterError::InvalidFindingTransition(
             "a closed finding is immutable".into(),
         ));
+    }
+
+    // The only mutable fields are description, severity, source_refs, and
+    // the one permitted lifecycle transition. Identity and anchor are fixed.
+    if previous.finding_id != finding.finding_id
+        || previous.work_item_id != finding.work_item_id
+        || previous.anchor_id != finding.anchor_id
+        || previous.finding_key != finding.finding_key
+        || previous.opened_at != finding.opened_at
+    {
+        return Err(AdapterError::InvalidFindingTransition(
+            "update cannot change finding identity, WorkItem, anchor, key, or opened_at".into(),
+        ));
+    }
+
+    if !previous.status.allows_transition_to(finding.status) {
+        return Err(AdapterError::InvalidFindingTransition(format!(
+            "transition from {:?} to {:?} is not permitted",
+            previous.status, finding.status
+        )));
     }
 
     sqlx::query(
@@ -308,12 +334,12 @@ impl TypedSqliteStorage {
     insert_finding_event(
         &mut tx,
         finding,
-        if previous_status == finding.status {
+        if previous.status == finding.status {
             "updated"
         } else {
             "transitioned"
         },
-        Some(previous_status),
+        Some(previous.status),
         finding.status,
         None,
         None,
@@ -322,7 +348,6 @@ impl TypedSqliteStorage {
     .await?;
 
     tx.commit().await.map_err(storage_error)?;
-
     Ok(())
 }
 
@@ -342,7 +367,10 @@ impl TypedSqliteStorage {
     .await
     .map_err(storage_error)?
     .ok_or_else(|| {
-        AdapterError::Validation("finding not found".into())
+        AdapterError::FindingNotFound(format!(
+            "finding {} does not exist",
+            action.finding_id
+        ))
     })?;
 
     let finding = decode_finding_open(&row)?;
@@ -387,41 +415,56 @@ impl TypedSqliteStorage {
 }
 
     pub async fn list_records_for_anchor(
-        &self,
-        work_item_id: &str,
-        anchor_id: Uuid,
-        role: CompileRole,
-    ) -> AdapterResult<Vec<TypedMemoryRecord>> {
-        validate_work_item_id(work_item_id)?;
-        let rows = sqlx::query(
-            "SELECT record_id, work_item_id, session_id, record_type, anchor_id,
-                    source_ref, content, structured_data, provenance, created_at
-             FROM typed_memory_records
-             WHERE work_item_id = ? AND anchor_id = ?
-             ORDER BY record_id ASC",
-        )
-        .bind(work_item_id)
-        .bind(anchor_id.to_string())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(storage_error)?;
+    &self,
+    work_item_id: &str,
+    anchor_id: Uuid,
+    role: CompileRole,
+) -> AdapterResult<Vec<TypedMemoryRecord>> {
+    validate_work_item_id(work_item_id)?;
 
-        let mut records = Vec::new();
-        for row in rows {
-            let record = decode_record(&row)?;
-            if record.validate_for_role(role).is_ok() {
-                records.push(record);
-            }
+    let rows = sqlx::query(
+        "SELECT record_id, work_item_id, session_id, record_type, anchor_id,
+                source_ref, content, structured_data, provenance, created_at
+         FROM typed_memory_records
+         WHERE work_item_id = ? AND anchor_id = ?
+         ORDER BY record_id ASC",
+    )
+    .bind(work_item_id)
+    .bind(anchor_id.to_string())
+    .fetch_all(&self.pool)
+    .await
+    .map_err(storage_error)?;
+
+    let mut records = Vec::new();
+
+    for row in rows {
+        // decode_record validates the record's content/provenance and returns
+        // its error. Invalid eligible candidates must never be silently omitted.
+        let record = decode_record(&row)?;
+
+        // This is the only silent exclusion: a valid record whose type is
+        // explicitly outside the requested role's allowlist.
+        if role == CompileRole::Reviewer && !record.record_type.is_reviewer_visible() {
+            continue;
         }
-        records.sort_by_key(|record| {
-            (
-                crate::adapter::typed::ContextPriority::for_record(record.record_type, role)
-                    .unwrap_or(crate::adapter::typed::ContextPriority::OtherImplementerReference),
-                record.record_id,
-            )
-        });
-        Ok(records)
+
+        // Keep this explicit even though decode_record validates today. It
+        // preserves fail-closed behavior if the decoder is later refactored.
+        record.validate()?;
+
+        records.push(record);
     }
+
+    records.sort_by_key(|record| {
+        (
+            crate::adapter::typed::ContextPriority::for_record(record.record_type, role)
+                .unwrap_or(crate::adapter::typed::ContextPriority::OtherImplementerReference),
+            record.record_id,
+        )
+    });
+
+    Ok(records)
+}
 
     pub async fn list_findings_for_anchor(
         &self,
@@ -600,7 +643,7 @@ fn parse_record_type(value: &str) -> AdapterResult<RecordType> {
         "deterministic_check" => Ok(RecordType::DeterministicCheck),
         "decision_record" => Ok(RecordType::DecisionRecord),
         "reference_material" => Ok(RecordType::ReferenceMaterial),
-        _ => Err(AdapterError::Storage(format!("unknown record_type: {value}"))),
+        _ => Err(AdapterError::InvalidRecordType(value.to_owned())),
     }
 }
 fn severity_str(value: FindingSeverity) -> &'static str {

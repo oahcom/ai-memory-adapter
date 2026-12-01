@@ -566,10 +566,13 @@ async fn handle_v02_operation(
                 .ok_or_else(|| Failure::new("INVALID_REQUEST", "payload.record is required"))?;
             let record: TypedMemoryRecord =
                 serde_json::from_value(with_default_timestamp(raw, "created_at"))
-                    .map_err(|error| Failure::new("INVALID_REQUEST", error.to_string()))?;
+                    .map_err(|error| Failure::new("INVALID_RECORD", error.to_string()))?;
 
             storage.create_record(&record).await.map_err(storage_failure)?;
-            Ok(json!({"record_id": record.record_id}))
+            Ok(json!({
+                "record_id": record.record_id,
+                "anchor_id": record.anchor_id,
+            }))
         }
         "finding" => {
             let action = payload
@@ -585,7 +588,7 @@ async fn handle_v02_operation(
                     let finding: Finding =
                         serde_json::from_value(with_default_timestamp(raw, "opened_at"))
                             .map_err(|error| {
-                                Failure::new("INVALID_REQUEST", error.to_string())
+                                Failure::new("INVALID_FINDING", error.to_string())
                             })?;
 
                     if action == "create" {
@@ -602,10 +605,17 @@ async fn handle_v02_operation(
                     let close: FindingCloseAction =
                         serde_json::from_value(with_default_timestamp(raw, "closed_at"))
                             .map_err(|error| {
-                                Failure::new("INVALID_REQUEST", error.to_string())
+                                Failure::new(
+                                    "FINDING_CLOSE_EVIDENCE_REQUIRED",
+                                    error.to_string(),
+                                )
                             })?;
+
                     storage.close_finding(&close).await.map_err(storage_failure)?;
-                    Ok(json!({"finding_id": close.finding_id, "status": "closed"}))
+                    Ok(json!({
+                        "finding_id": close.finding_id,
+                        "closing_head_sha": close.closing_head_sha,
+                    }))
                 }
                 _ => Err(Failure::new(
                     "INVALID_OPERATION",
@@ -1019,11 +1029,28 @@ fn storage_failure(error: AdapterError) -> Failure {
             Reason::ContextBudgetExceeded,
             message,
         ),
-        AdapterError::Duplicate(message) => {
-            Failure::new("DUPLICATE_RECORD", message)
+        AdapterError::InvalidRecord(message) => Failure::new("INVALID_RECORD", message),
+        AdapterError::InvalidFinding(message) => Failure::new("INVALID_FINDING", message),
+        AdapterError::ContextBudgetInvalid(message) => {
+            Failure::new("CONTEXT_BUDGET_INVALID", message)
         }
+        AdapterError::FindingNotFound(message) => Failure::new("FINDING_NOT_FOUND", message),
+        AdapterError::RecordNotFound(message) => Failure::new("RECORD_NOT_FOUND", message),
+        AdapterError::InvalidRecordType(message) => {
+            Failure::new("INVALID_RECORD_TYPE", message)
+        }
+        AdapterError::Duplicate(message) => Failure::new("DUPLICATE_RECORD", message),
         AdapterError::Storage(message) => Failure::new("STORAGE_ERROR", message),
-        other => Failure::new("STORAGE_ERROR", other.to_string()),
+
+        // Generic validation is an input/contract failure, not a storage failure.
+        AdapterError::Validation(message) => Failure::new("INVALID_REQUEST", message),
+
+        // These variants are not SQLite failures either.
+        AdapterError::Vector(message) => Failure::new("STORAGE_ERROR", message),
+        AdapterError::Serialization(error) => {
+            Failure::new("SERIALIZATION_ERROR", error.to_string())
+        }
+        AdapterError::Internal(message) => Failure::new("INTERNAL_ERROR", message),
     }
 }
 

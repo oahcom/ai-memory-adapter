@@ -10,6 +10,24 @@ pub enum AdapterError {
     Storage(String),
     #[error("Duplicate record: {0}")]
     Duplicate(String),
+
+    #[error("Invalid typed record: {0}")]
+    InvalidRecord(String),
+
+    #[error("Invalid finding: {0}")]
+    InvalidFinding(String),
+
+    #[error("Context budget is invalid: {0}")]
+    ContextBudgetInvalid(String),
+
+    #[error("Finding not found: {0}")]
+    FindingNotFound(String),
+
+    #[error("Typed record not found: {0}")]
+    RecordNotFound(String),
+
+    #[error("Unsupported typed record type: {0}")]
+    InvalidRecordType(String),
     #[error("Vector backend error: {0}")]
     Vector(String),
     #[error("Serialization error: {0}")]

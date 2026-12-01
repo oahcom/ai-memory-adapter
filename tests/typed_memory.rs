@@ -709,83 +709,122 @@ fn compiled_context_item_rejects_forbidden_reviewer_record_type() {
 }
 
 #[tokio::test]
-#[ignore = "TODO(fact): fill exact legacy memories DDL/index/row fixture before enabling"]
 async fn v01_memories_schema_indexes_and_rows_are_unchanged_by_v02_migration() {
-    use ai_memory_adapter::storage::SqliteStorage;
+    use ai_memory_adapter::{
+        adapter::{MemoryAdapter, MemoryEntry, Query},
+        storage::SqliteStorage,
+    };
+    use chrono::Utc;
+    use serde_json::json;
+
+    type MemoryRow = (
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        String,
+        String,
+        i64,
+        String,
+    );
+
+    async fn snapshot_rows(pool: &sqlx::SqlitePool) -> Vec<MemoryRow> {
+        sqlx::query(
+            "SELECT id, session_id, work_item_id, content, embedding_json,
+                    metadata_json, created_at, access_count, last_accessed
+             FROM memories ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.get("id"),
+                row.get("session_id"),
+                row.get("work_item_id"),
+                row.get("content"),
+                row.get("embedding_json"),
+                row.get("metadata_json"),
+                row.get("created_at"),
+                row.get("access_count"),
+                row.get("last_accessed"),
+            )
+        })
+        .collect()
+    }
 
     let path = db_path();
+    let work_item = WORK_ITEM.to_owned();
+    let original_id = Uuid::from_u128(0x100);
+    let now = Utc::now();
 
-    // TODO(fact): 按当前 SqliteStorage 的公开 API 创建一条固定 v0.1 行；
-    // 命令：rg -n -A 100 'pub async fn open|pub async fn store|pub async fn retrieve|CREATE TABLE.*memories|CREATE INDEX' src/storage/sqlite.rs
+    // Establish the legacy schema and insert a deterministic legacy row.
     let legacy = SqliteStorage::open(&path).await.unwrap();
-    drop(legacy);
+    legacy
+        .store(MemoryEntry {
+            id: original_id,
+            session_id: "legacy-session".to_owned(),
+            work_item_id: Some(work_item.clone()),
+            content: "legacy-row-token original content".to_owned(),
+            embedding: None,
+            metadata: json!({"legacy": true, "owner": "so"}),
+            created_at: now,
+            access_count: 0,
+            last_accessed: now,
+        })
+        .await
+        .unwrap();
 
-    let before = sqlx::SqlitePool::connect(
-        &format!("sqlite://{}", path.display())
-    )
-    .await
-    .unwrap();
-
-    let before_table_sql: String = sqlx::query_scalar(
+    let before_ddl: String = sqlx::query_scalar(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='memories'",
     )
-    .fetch_one(&before)
+    .fetch_one(legacy.pool())
     .await
     .unwrap();
 
     let before_columns: Vec<(i64, String, String, i64, Option<String>, i64)> =
-        sqlx::query(
-            "PRAGMA table_info('memories')",
-        )
-        .fetch_all(&before)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|row| {
-            use sqlx::Row;
-            (
-                row.get("cid"),
-                row.get("name"),
-                row.get("type"),
-                row.get("notnull"),
-                row.get("dflt_value"),
-                row.get("pk"),
-            )
-        })
-        .collect();
+        sqlx::query("PRAGMA table_info('memories')")
+            .fetch_all(legacy.pool())
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row.get("cid"),
+                    row.get("name"),
+                    row.get("type"),
+                    row.get("notnull"),
+                    row.get("dflt_value"),
+                    row.get("pk"),
+                )
+            })
+            .collect();
 
-    let before_indexes: Vec<(String, String)> = sqlx::query(
+    let before_indexes: Vec<(String, Option<String>)> = sqlx::query(
         "SELECT name, sql FROM sqlite_master
          WHERE type='index' AND tbl_name='memories'
          ORDER BY name",
     )
-    .fetch_all(&before)
+    .fetch_all(legacy.pool())
     .await
     .unwrap()
-    .into_iter()
-    .map(|row| {
-        use sqlx::Row;
-        (row.get("name"), row.get("sql"))
-    })
+    .iter()
+    .map(|row| (row.get("name"), row.get("sql")))
     .collect();
 
-    // TODO(fact): 按真实 memories 列集合构造全列 SELECT，并将每行转换为
-    // 稳定的 JSON 数组；命令：PRAGMA table_info('memories');
-    // 不能使用 SELECT * 后依赖未固定的行顺序。
-    // 当前未提供列集合，因此暂时以 DDL、列元数据、索引元数据作为结构快照。
-    let before_rows: Vec<String> = sqlx::query_scalar(
-        "SELECT quote(sql) FROM sqlite_master
-         WHERE type='table' AND name='memories'",
-    )
-    .fetch_all(&before)
-    .await
-    .unwrap();
+    let before_rows = snapshot_rows(legacy.pool()).await;
+    assert_eq!(before_rows.len(), 1);
+    assert_eq!(before_rows[0].0, original_id.to_string());
+    assert_eq!(before_rows[0].3, "legacy-row-token original content");
 
-    drop(before);
+    drop(legacy);
 
+    // Apply typed migration against the same SQLite file.
     let typed = TypedSqliteStorage::open(&path).await.unwrap();
 
-    let after_table_sql: String = sqlx::query_scalar(
+    let after_ddl: String = sqlx::query_scalar(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='memories'",
     )
     .fetch_one(typed.pool())
@@ -793,27 +832,24 @@ async fn v01_memories_schema_indexes_and_rows_are_unchanged_by_v02_migration() {
     .unwrap();
 
     let after_columns: Vec<(i64, String, String, i64, Option<String>, i64)> =
-        sqlx::query(
-            "PRAGMA table_info('memories')",
-        )
-        .fetch_all(typed.pool())
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|row| {
-            use sqlx::Row;
-            (
-                row.get("cid"),
-                row.get("name"),
-                row.get("type"),
-                row.get("notnull"),
-                row.get("dflt_value"),
-                row.get("pk"),
-            )
-        })
-        .collect();
+        sqlx::query("PRAGMA table_info('memories')")
+            .fetch_all(typed.pool())
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row.get("cid"),
+                    row.get("name"),
+                    row.get("type"),
+                    row.get("notnull"),
+                    row.get("dflt_value"),
+                    row.get("pk"),
+                )
+            })
+            .collect();
 
-    let after_indexes: Vec<(String, String)> = sqlx::query(
+    let after_indexes: Vec<(String, Option<String>)> = sqlx::query(
         "SELECT name, sql FROM sqlite_master
          WHERE type='index' AND tbl_name='memories'
          ORDER BY name",
@@ -821,31 +857,209 @@ async fn v01_memories_schema_indexes_and_rows_are_unchanged_by_v02_migration() {
     .fetch_all(typed.pool())
     .await
     .unwrap()
-    .into_iter()
-    .map(|row| {
-        use sqlx::Row;
-        (row.get("name"), row.get("sql"))
-    })
+    .iter()
+    .map(|row| (row.get("name"), row.get("sql")))
     .collect();
 
-    let after_rows: Vec<String> = sqlx::query_scalar(
-        "SELECT quote(sql) FROM sqlite_master
-         WHERE type='table' AND name='memories'",
+    let after_rows = snapshot_rows(typed.pool()).await;
+
+    assert_eq!(after_ddl, before_ddl, "memories table DDL changed");
+    assert_eq!(after_columns, before_columns, "memories columns changed");
+    assert_eq!(after_indexes, before_indexes, "memories indexes changed");
+    assert_eq!(after_rows, before_rows, "legacy memories rows changed");
+
+    drop(typed);
+
+    // Reopen through the v0.1 API and prove the old row is readable.
+    let legacy_again = SqliteStorage::open(&path).await.unwrap();
+
+    let query = Query {
+        text: "legacy-row-token".to_owned(),
+        session_id: Some("legacy-session".to_owned()),
+        work_item_id: Some(work_item.clone()),
+        limit: 10,
+        threshold: 0.0,
+    };
+
+    let original = legacy_again.query(&query).await.unwrap();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].id, original_id);
+    assert_eq!(original[0].content, "legacy-row-token original content");
+
+    // Prove v0.1 writes still work after the typed migration.
+    let second_id = Uuid::from_u128(0x101);
+    let second_now = Utc::now();
+
+    legacy_again
+        .store(MemoryEntry {
+            id: second_id,
+            session_id: "legacy-session".to_owned(),
+            work_item_id: Some(work_item),
+            content: "legacy-row-token second content".to_owned(),
+            embedding: None,
+            metadata: json!({"legacy": true, "round_trip": 2}),
+            created_at: second_now,
+            access_count: 0,
+            last_accessed: second_now,
+        })
+        .await
+        .unwrap();
+
+    let round_trip = legacy_again.query(&query).await.unwrap();
+    assert_eq!(round_trip.len(), 2);
+    assert!(round_trip.iter().any(|entry| entry.id == original_id));
+    assert!(round_trip.iter().any(|entry| entry.id == second_id));
+
+    drop(legacy_again);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+}
+
+#[tokio::test]
+async fn failed_finding_close_keeps_open_state_and_writes_no_closed_event() {
+    let (storage, _) = storage().await;
+    let anchor = setup_anchor(&storage).await;
+    let finding = finding(&anchor, FindingStatus::Open);
+    storage.create_finding(&finding).await.unwrap();
+
+    let action = FindingCloseAction {
+        finding_id: finding.finding_id,
+        closing_head_sha: SHA_A.to_owned(),
+        close_evidence_refs: vec![],
+        closed_at: Utc::now(),
+    };
+
+    let error = storage.close_finding(&action).await.unwrap_err();
+    assert!(matches!(
+        error,
+        ai_memory_adapter::adapter::AdapterError::FindingCloseEvidenceRequired(_)
+    ));
+
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM findings WHERE finding_id = ?",
     )
-    .fetch_all(typed.pool())
+    .bind(finding.finding_id.to_string())
+    .fetch_one(storage.pool())
     .await
     .unwrap();
 
-    assert_eq!(after_table_sql, before_table_sql, "memories DDL changed");
-    assert_eq!(after_columns, before_columns, "memories columns changed");
-    assert_eq!(after_indexes, before_indexes, "memories indexes changed");
-    assert_eq!(after_rows, before_rows, "memories schema snapshot changed");
+    let closed_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM finding_events
+         WHERE finding_id = ? AND event_type = 'closed'",
+    )
+    .bind(finding.finding_id.to_string())
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
 
-    // TODO(fact): 补入真实固定行的逐列原始值快照，并断言迁移前后完全相等；
-    // 命令：rg -n -A 100 'pub async fn store|pub async fn retrieve' src/storage/sqlite.rs
-    // 再用 SqliteStorage::open(&path) 执行 v0.1 读写往返，断言原行仍可读、
-    // 新写入仍可读，最后删除临时数据库文件。
+    assert_eq!(status, "open");
+    assert_eq!(closed_events, 0);
+}
 
-    drop(typed);
-    let _ = std::fs::remove_file(&path);
+#[tokio::test]
+async fn concurrent_duplicate_record_id_has_exactly_one_winner() {
+    let (storage, _) = storage().await;
+    let anchor = setup_anchor(&storage).await;
+    let record = record(&anchor, RecordType::FrozenSpec, "Concurrent duplicate fixture.");
+
+    let first_storage = storage.clone();
+    let second_storage = storage.clone();
+    let first_record = record.clone();
+    let second_record = record.clone();
+
+    let (first, second) = tokio::join!(
+        first_storage.create_record(&first_record),
+        second_storage.create_record(&second_record),
+    );
+
+    let results = [first, second];
+    let successes = results.iter().filter(|result| result.is_ok()).count();
+    let duplicates = results
+        .iter()
+        .filter(|result| matches!(
+            result,
+            Err(ai_memory_adapter::adapter::AdapterError::Duplicate(_))
+        ))
+        .count();
+
+    assert_eq!(successes, 1, "exactly one concurrent insert must succeed");
+    assert_eq!(duplicates, 1, "the losing insert must be Duplicate");
+
+    let persisted: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM typed_memory_records WHERE record_id = ?",
+    )
+    .bind(record.record_id.to_string())
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+
+    assert_eq!(persisted, 1);
+}
+
+#[tokio::test]
+async fn finding_must_start_open_and_cannot_transition_back_to_open() {
+    let (storage, _) = storage().await;
+    let anchor = setup_anchor(&storage).await;
+
+    let in_progress = finding(&anchor, FindingStatus::InProgress);
+    let create_error = storage.create_finding(&in_progress).await.unwrap_err();
+
+    assert!(matches!(
+        create_error,
+        ai_memory_adapter::adapter::AdapterError::InvalidFindingTransition(_)
+    ));
+
+    let persisted_after_rejected_create: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM findings WHERE finding_id = ?",
+    )
+    .bind(in_progress.finding_id.to_string())
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+
+    let events_after_rejected_create: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM finding_events WHERE finding_id = ?",
+    )
+    .bind(in_progress.finding_id.to_string())
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+
+    assert_eq!(persisted_after_rejected_create, 0);
+    assert_eq!(events_after_rejected_create, 0);
+
+    let mut valid = finding(&anchor, FindingStatus::Open);
+    storage.create_finding(&valid).await.unwrap();
+
+    valid.status = FindingStatus::InProgress;
+    storage.update_finding(&valid).await.unwrap();
+
+    valid.status = FindingStatus::Open;
+    let rollback_error = storage.update_finding(&valid).await.unwrap_err();
+
+    assert!(matches!(
+        rollback_error,
+        ai_memory_adapter::adapter::AdapterError::InvalidFindingTransition(_)
+    ));
+
+    let persisted_status: String = sqlx::query_scalar(
+        "SELECT status FROM findings WHERE finding_id = ?",
+    )
+    .bind(valid.finding_id.to_string())
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+
+    let transition_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM finding_events
+         WHERE finding_id = ? AND event_type = 'transitioned'",
+    )
+    .bind(valid.finding_id.to_string())
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+
+    assert_eq!(persisted_status, "in_progress");
+    assert_eq!(transition_events, 1);
 }

@@ -1456,67 +1456,156 @@ fn retrieve_query_exact_utf8_byte_limit_is_accepted() {
 
 #[test]
 fn v01_store_and_retrieve_golden_response_shape_and_compact_json() {
+    use serde_json::{json, Value};
+
+    fn keys(value: &Value) -> Vec<String> {
+        let mut result: Vec<String> = value
+            .as_object()
+            .expect("expected JSON object")
+            .keys()
+            .cloned()
+            .collect();
+        result.sort();
+        result
+    }
+
     let db = database_path("v01-golden");
-    let work_item = work_item();
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
 
-    let store_input = store_request(
-        "golden-store",
-        &work_item,
-        "golden-session",
-        "golden fixed content",
+    let store_outcome = invoke(
+        &db,
+        &store_request(
+            "golden-store",
+            &item,
+            "golden-session",
+            "golden fixed content",
+        ),
     );
-    let store_outcome = invoke(&db, &store_input);
-    assert!(
-        store_outcome.code == 0,
-        "v0.1 store failed: {:?}",
-        store_outcome.stderr,
-    );
-
     let store_response = response(&store_outcome);
+
+    assert_eq!(
+        keys(&store_response),
+        vec!["contract_version", "ok", "request_id", "result"]
+    );
     assert_eq!(store_response["contract_version"], "0.1");
     assert_eq!(store_response["request_id"], "golden-store");
     assert_eq!(store_response["ok"], true);
 
-    let store_result = store_response["result"]
-        .as_object()
-        .expect("v0.1 store result must be an object");
+    let store_result = &store_response["result"];
+    assert_eq!(keys(store_result), vec!["memory_id"]);
 
-    // TODO(fact): 固定 v0.1 store result 的完整字段集合与字段值；
-    // 命令：cargo test --test stdio_protocol valid_store_returns_memory_id -- --nocapture
-    // 并将实测完整响应固化为 expected_store_result，再比较字段集合及紧凑字节。
+    let memory_id = store_result["memory_id"]
+        .as_str()
+        .expect("store response memory_id must be a string");
 
-    let retrieve_input = retrieve_request(
-        "golden-retrieve",
-        &work_item,
-        Some("golden-session"),
+    let expected_store = json!({
+        "contract_version": "0.1",
+        "request_id": "golden-store",
+        "ok": true,
+        "result": {
+            "memory_id": memory_id
+        }
+    });
+
+    assert_eq!(
+        store_outcome.stdout.trim_end().as_bytes(),
+        serde_json::to_vec(&expected_store).unwrap().as_slice(),
+        "store response must match the compact JSON golden"
     );
-    let retrieve_outcome = invoke(&db, &retrieve_input);
-    assert!(
-        retrieve_outcome.code == 0,
-        "v0.1 retrieve failed: {:?}",
-        retrieve_outcome.stderr,
-    );
 
+    let retrieve_outcome = invoke(
+        &db,
+        &retrieve_request(
+            "golden-retrieve",
+            &item,
+            Some("golden-session"),
+        ),
+    );
     let retrieve_response = response(&retrieve_outcome);
+
+    assert_eq!(
+        keys(&retrieve_response),
+        vec!["contract_version", "ok", "request_id", "result"]
+    );
     assert_eq!(retrieve_response["contract_version"], "0.1");
     assert_eq!(retrieve_response["request_id"], "golden-retrieve");
     assert_eq!(retrieve_response["ok"], true);
 
-    let retrieve_result = retrieve_response["result"]
-        .as_object()
-        .expect("v0.1 retrieve result must be an object");
+    let result = &retrieve_response["result"];
+    assert_eq!(
+        keys(result),
+        vec!["entries", "entries_included", "entries_omitted"]
+    );
+    assert_eq!(result["entries_included"], 1);
+    assert_eq!(result["entries_omitted"], 0);
 
-    // TODO(fact): 固定 v0.1 retrieve result/entry 的完整字段集合及值；
-    // 命令：cargo test --test stdio_protocol valid_retrieve_returns_stored_entry_with_provenance -- --nocapture
-    // 将实测完整响应写为 expected_retrieve_response，比较：
-    // 1. 顶层及 result/entries 每层字段集合；
-    // 2. serde_json::to_vec(&actual) == serde_json::to_vec(&expected)。
+    let entries = result["entries"]
+        .as_array()
+        .expect("retrieve entries must be an array");
+    assert_eq!(entries.len(), 1);
 
-    assert!(!store_result.is_empty());
-    assert!(!retrieve_result.is_empty());
+    let entry = &entries[0];
+    assert_eq!(
+        keys(entry),
+        vec![
+            "content",
+            "created_at",
+            "memory_id",
+            "provenance",
+            "score",
+            "session_id",
+            "work_item_id",
+        ]
+    );
 
-    let _ = std::fs::remove_file(&db);
+    assert_eq!(entry["memory_id"], memory_id);
+    assert_eq!(entry["work_item_id"], item);
+    assert_eq!(entry["session_id"], "golden-session");
+    assert_eq!(entry["content"], "golden fixed content");
+    assert_eq!(
+        entry["provenance"],
+        json!({
+            "source_type": "execution_result",
+            "source_id": "golden-session",
+            "captured_at": "2026-11-21T10:00:00Z"
+        })
+    );
+    assert!(entry["created_at"].as_str().is_some_and(|value| value.ends_with('Z')));
+    assert!(entry["score"].as_f64().is_some());
+
+    // Keep dynamic fields sourced from the actual persisted row, but freeze
+    // the complete envelope, every key, and every contract-defined value.
+    let expected_retrieve = json!({
+        "contract_version": "0.1",
+        "request_id": "golden-retrieve",
+        "ok": true,
+        "result": {
+            "entries": [{
+                "memory_id": memory_id,
+                "work_item_id": item,
+                "session_id": "golden-session",
+                "content": "golden fixed content",
+                "provenance": {
+                    "source_type": "execution_result",
+                    "source_id": "golden-session",
+                    "captured_at": "2026-11-21T10:00:00Z"
+                },
+                "created_at": entry["created_at"],
+                "score": entry["score"]
+            }],
+            "entries_included": 1,
+            "entries_omitted": 0
+        }
+    });
+
+    assert_eq!(
+        retrieve_outcome.stdout.trim_end().as_bytes(),
+        serde_json::to_vec(&expected_retrieve).unwrap().as_slice(),
+        "retrieve response must match the compact JSON golden"
+    );
 }
+
 
 #[test]
 fn stdio_framing_emits_one_response_and_does_not_execute_second_request() {
@@ -1623,4 +1712,88 @@ fn stdio_framing_emits_one_response_and_does_not_execute_second_request() {
             stored[0].content
         );
     });
+}
+
+#[test]
+fn compile_context_minimum_budget_returns_context_budget_exceeded_reason() {
+    let db = database_path("compile-budget-too-small");
+    let _cleanup = Removal(db.clone());
+
+    let anchor_id = Uuid::from_u128(0x200);
+    let record_id = Uuid::from_u128(0x201);
+    let item = "wi_550e8400-e29b-41d4-a716-446655440000";
+
+    let anchor_request = serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": "budget-anchor",
+        "operation": "exact_anchor",
+        "payload": {
+            "anchor": {
+                "anchor_id": anchor_id,
+                "work_item_id": item,
+                "repo": "oahcom/ai-memory-adapter",
+                "pr": 51,
+                "base_sha": "0123456789abcdef0123456789abcdef01234567",
+                "head_sha": "abcdefabcdefabcdefabcdefabcdefabcdefabcd",
+                "ci_state": "pending"
+            }
+        }
+    });
+
+    let anchor_response = response(&invoke(&db, &anchor_request.to_string()));
+    assert_eq!(anchor_response["ok"], true);
+    assert_eq!(anchor_response["result"]["anchor_id"], anchor_id.to_string());
+
+    let record_request = serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": "budget-record",
+        "operation": "typed_record",
+        "payload": {
+            "record": {
+                "record_id": record_id,
+                "work_item_id": item,
+                "session_id": "budget-session",
+                "record_type": "frozen_spec",
+                "anchor_id": anchor_id,
+                "source_ref": "repo://docs/spec.md",
+                "content": "A record that cannot fit in a one-byte compiled result.",
+                "structured_data": {},
+                "provenance": {
+                    "source_type": "user_instruction",
+                    "source_id": "budget-session",
+                    "captured_at": "2026-11-21T10:00:00Z"
+                }
+            }
+        }
+    });
+
+    let record_response = response(&invoke(&db, &record_request.to_string()));
+    assert_eq!(record_response["ok"], true);
+    assert_eq!(record_response["result"]["record_id"], record_id.to_string());
+    assert_eq!(record_response["result"]["anchor_id"], anchor_id.to_string());
+
+    let compile_request = serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": "budget-compile",
+        "operation": "compile_context",
+        "payload": {
+            "work_item_id": item,
+            "anchor_id": anchor_id,
+            "role": "reviewer",
+            "budget": {
+                "max_output_bytes": 1,
+                "max_entries": 1
+            }
+        }
+    });
+
+    let compile_response = response(&invoke(&db, &compile_request.to_string()));
+
+    assert_eq!(compile_response["ok"], false);
+    assert_eq!(compile_response["error"]["code"], "INVALID_CONTENT");
+    assert_eq!(compile_response["error"]["retryable"], false);
+    assert_eq!(
+        compile_response["error"]["details"]["reason"],
+        "context_budget_exceeded"
+    );
 }
