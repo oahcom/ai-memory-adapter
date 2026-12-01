@@ -3,6 +3,13 @@
 //! This module never authorizes publication or performs GitHub mutations.
 //! An OUTCOME_UNKNOWN record is reconciled explicitly and is never retried
 //! automatically by this module.
+//!
+//! Advisory prechecks are not atomic publication authorization. The local
+//! authority snapshot is only a cache and cannot establish current SO-MCP
+//! lease or fencing validity. SO-MCP authority is obtained asynchronously
+//! and becomes usable only after its signed receipt is verified and
+//! conditionally persisted. Never combine local snapshot evaluation and
+//! outbox insertion into an API named or documented as granting authority.
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};

@@ -278,6 +278,11 @@ impl GitHubPort for MemoryGitHubPort {
 }
 
 /// Legacy synchronous facade. Its semantics remain unchanged.
+/// This is a non-atomic advisory path: idempotency lookup, snapshot read,
+/// and evaluation are separate operations. Concurrent callers can pass
+/// the duplicate check against the same snapshot. An Approved result is
+/// not publication authorization; production authority requires a verified
+/// SO-MCP receipt persisted through BrokerStore.
 pub fn plan_with_ports<W: WorkItemPort, G: GitHubPort>(
     request: &PublishRequest,
     work_items: &W,
