@@ -489,3 +489,48 @@ async fn old_v01_memories_table_remains_independent() {
     assert!(typed_fk.is_empty());
     cleanup(storage, path).await;
 }
+
+#[test]
+fn content_hash_matches_exact_flat_preimage() {
+    use sha2::{Digest, Sha256};
+
+    let value = request("request-flat-preimage", "invariant", "inv-flat-001");
+
+    let expected_preimage = json!({
+        "schema_version": 1,
+        "kind": "invariant",
+        "work_item_id": value.scope.work_item_id,
+        "repository": value.scope.repository,
+        "payload.invariant_id": "inv-flat-001",
+        "payload.statement": "All typed reads must be WorkItem scoped.",
+        "payload.severity": "mandatory",
+        "payload.authority": "owner",
+        "payload.status": "active",
+        "payload.supersedes": null
+    });
+
+    let expected_bytes = serde_jcs::to_vec(&expected_preimage).unwrap();
+    let expected_hash = hex::encode(Sha256::digest(expected_bytes));
+
+    assert_eq!(value.memory.content_hash, expected_hash);
+    assert_eq!(
+        calculate_content_hash(&value.scope, &value.memory).unwrap(),
+        expected_hash
+    );
+}
+
+#[test]
+fn content_hash_excludes_created_by_provenance_and_verification_status() {
+    let value = request("request-excluded-fields", "invariant", "inv-excluded-001");
+    let original_hash = calculate_content_hash(&value.scope, &value.memory).unwrap();
+
+    let mut changed_metadata = value.memory.clone();
+    changed_metadata.created_by["actor_id"] = json!("different-actor");
+    changed_metadata.provenance["source_id"] = json!("different-source");
+    changed_metadata.verification_status = "verified".into();
+
+    assert_eq!(
+        calculate_content_hash(&value.scope, &changed_metadata).unwrap(),
+        original_hash
+    );
+}
