@@ -6,6 +6,8 @@ use sha2::Digest;
 use sqlx::{sqlite::SqliteRow, Row};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use crate::context::policy::REVIEWER_POLICY_VERSION;
+
 use crate::{
     adapter::{AdapterError, AdapterResult},
     capability::VerifiedCapability,
@@ -25,7 +27,6 @@ use crate::{
 pub type MemoryRole = AuthorRole;
 
 pub const MAX_STRUCTURED_RECORDS: usize = 50;
-pub const REVIEWER_POLICY_VERSION: &str = "reviewer-isolation-v1";
 
 #[derive(Clone, Debug)]
 pub struct StructuredPrincipal {
@@ -401,6 +402,14 @@ impl StructuredMemoryStore {
                    AND author_role != 'implementer'
                    AND memory_type NOT IN ('attempt', 'anti_pattern')
                    AND NOT (
+                     author_role = 'reviewer'
+                     AND source_type = 'execution_result'
+                     AND COALESCE(
+                       json_extract(metadata_json, '$.verification_state'),
+                       'unverified'
+                     ) != 'verified'
+                   )
+                   AND NOT (
                      author_role = 'implementer'
                      AND source_type = 'execution_result'
                      AND COALESCE(
@@ -443,6 +452,9 @@ impl StructuredMemoryStore {
                         MemoryType::Attempt | MemoryType::AntiPattern
                     )
                     || (memory.author_role == AuthorRole::Implementer
+                        && memory.source_type == SourceType::ExecutionResult
+                        && entry.verification_state != "verified")
+                    || (memory.author_role == AuthorRole::Reviewer
                         && memory.source_type == SourceType::ExecutionResult
                         && entry.verification_state != "verified")
                     || memory.metadata.get("composite_summary") == Some(&Value::Bool(true))
@@ -490,11 +502,15 @@ fn decode_structured_row(row: &SqliteRow) -> AdapterResult<StructuredMemory> {
     let metadata_json: String = row.try_get("metadata_json").map_err(db_error)?;
     let metadata: Value = serde_json::from_str(&metadata_json).map_err(db_error)?;
 
-    let verification_state = metadata
-        .get("verification_state")
-        .and_then(Value::as_str)
-        .unwrap_or("unverified")
-        .to_owned();
+    let verification_state = match metadata.get("verification_state") {
+        None => "unverified".to_owned(),
+        Some(Value::String(value)) => value.clone(),
+        Some(_) => {
+            return Err(AdapterError::Storage(
+                "verification_state must be a string".to_owned(),
+            ));
+        }
+    };
 
     let memory = EngineeringMemory {
         memory_id: row.try_get("memory_id").map_err(db_error)?,
@@ -996,6 +1012,79 @@ mod tests {
             .unwrap();
 
         assert!(reviewer.is_empty());
+        drop(store);
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn reviewer_authored_unverified_execution_result_is_hidden_from_reviewer_only() {
+        let (store, path) = store().await;
+
+        assert!(store
+            .insert(
+                execution(
+                    "reviewer-unverified",
+                    json!({"verification_state": "unverified"}),
+                    finding(),
+                ),
+                &StructuredPrincipal::test_verified(AuthorRole::Reviewer),
+            )
+            .await
+            .unwrap());
+
+        for role in [AuthorRole::Implementer, AuthorRole::Coordinator] {
+            let rows = store
+                .load_for_role("WI-TEST", role, &StructuredPrincipal::test_verified(role))
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].memory().author_role, AuthorRole::Reviewer);
+            assert_eq!(rows[0].verification_state, "unverified");
+        }
+
+        let reviewer = store
+            .load_for_role(
+                "WI-TEST",
+                AuthorRole::Reviewer,
+                &StructuredPrincipal::test_verified(AuthorRole::Reviewer),
+            )
+            .await
+            .unwrap();
+        assert!(reviewer.is_empty());
+
+        drop(store);
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn reviewer_authored_verified_execution_result_is_visible_to_reviewer() {
+        let (store, path) = store().await;
+
+        assert!(store
+            .insert(
+                execution(
+                    "reviewer-verified",
+                    json!({"verification_state": "verified"}),
+                    finding(),
+                ),
+                &StructuredPrincipal::test_verified(AuthorRole::Reviewer),
+            )
+            .await
+            .unwrap());
+
+        let reviewer = store
+            .load_for_role(
+                "WI-TEST",
+                AuthorRole::Reviewer,
+                &StructuredPrincipal::test_verified(AuthorRole::Reviewer),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(reviewer.len(), 1);
+        assert_eq!(reviewer[0].memory().author_role, AuthorRole::Reviewer);
+        assert_eq!(reviewer[0].verification_state, "verified");
+
         drop(store);
         let _ = fs::remove_file(path);
     }
