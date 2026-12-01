@@ -8,6 +8,10 @@ on:
       - synchronize
       - edited
       - ready_for_review
+      - labeled
+  pull_request_review:
+    types:
+      - submitted
 
 permissions:
   contents: read
@@ -28,38 +32,25 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
 
-      - name: Validate concern registration
+      - name: Classify and validate carrier registration
         uses: actions/github-script@v7
+        env:
+          CARRIER_GOVERNANCE_REVIEWERS: ${{ vars.CARRIER_GOVERNANCE_REVIEWERS }}
         with:
           script: |
             const fs = require("fs");
-
-            const registryPath =
-              "docs/governance/carrier-registry.json";
-
-            if (!fs.existsSync(registryPath)) {
-              core.setFailed(
-                "CARRIER-000: Carrier Registry does not exist on the base branch."
-              );
-              return;
-            }
-
-            let registry;
-
-            try {
-              registry = JSON.parse(
-                fs.readFileSync(registryPath, "utf8")
-              );
-            } catch (error) {
-              core.setFailed(
-                `CARRIER-000: Carrier Registry is not valid JSON: ${error.message}`
-              );
-              return;
-            }
+            const util = require("util");
 
             const pr = context.payload.pull_request;
             const owner = context.repo.owner;
             const repo = context.repo.repo;
+
+            const registryPath =
+              "docs/governance/carrier-registry.json";
+            const workflowPath =
+              ".github/workflows/carrier-registry.yml";
+            const templatePath =
+              ".github/pull_request_template.md";
 
             const fail = message => {
               core.setFailed(message);
@@ -81,25 +72,26 @@ jobs:
               return match ? match[1].trim() : null;
             };
 
-            if (registry.repository !== `${owner}/${repo}`) {
-              fail(
-                `CARRIER-000: Registry repository mismatch; expected ${owner}/${repo}.`
-              );
-              return;
-            }
+            const body = pr.body || "";
 
-            if (!registry.policy ||
-                !Number.isInteger(
-                  registry.policy.revival_window_days
-                ) ||
-                registry.policy.revival_window_days < 0 ||
-                !registry.concerns ||
-                typeof registry.concerns !== "object") {
-              fail(
-                "CARRIER-000: Registry policy or concerns structure is invalid."
-              );
-              return;
-            }
+            const carrierFieldNames = [
+              "Concern",
+              "Carrier-Role",
+              "Carrier-PR",
+              "Protocol-Parent",
+              "Previous-Carrier",
+              "Delta-Evidence"
+            ];
+
+            const hasCarrierField = carrierFieldNames.some(
+              name => new RegExp(
+                "^" + name.replace(
+                  /[.*+?^${}()|[\]\\]/g,
+                  "\\$&"
+                ) + "\\s*:",
+                "mi"
+              ).test(body)
+            );
 
             const changedFiles = await github.paginate(
               github.rest.pulls.listFiles,
@@ -115,8 +107,23 @@ jobs:
               file => file.filename
             );
 
-            const labels = new Set(
-              (pr.labels || []).map(label => label.name)
+            const governancePathChanged = changedPaths.some(
+              path =>
+                path === registryPath ||
+                path.startsWith("docs/governance/") ||
+                path === workflowPath ||
+                path === templatePath
+            );
+
+            if (!hasCarrierField && !governancePathChanged) {
+              core.info(
+                "CARRIER-SKIP: Ordinary PR; no carrier registration fields or carrier-governance paths were detected."
+              );
+              return;
+            }
+
+            core.info(
+              `CARRIER-SCOPE: PR #${pr.number} requires strict carrier validation.`
             );
 
             const registryChanged = changedPaths.includes(
@@ -124,23 +131,149 @@ jobs:
             );
 
             const workflowChanged = changedPaths.includes(
-              ".github/workflows/carrier-registry.yml"
+              workflowPath
             );
 
-            if (registryChanged &&
-                !labels.has("carrier-registry-approved")) {
+            const labels = new Set(
+              (pr.labels || []).map(label => label.name)
+            );
+
+            if (!fs.existsSync(registryPath)) {
               fail(
-                "CARRIER-015: Registry changes require the carrier-registry-approved label from a trusted maintainer."
+                "CARRIER-000: Carrier Registry does not exist on the trusted base SHA."
               );
               return;
             }
 
-            if (workflowChanged &&
-                !labels.has("carrier-governance-approved")) {
+            let registry;
+
+            try {
+              registry = JSON.parse(
+                fs.readFileSync(registryPath, "utf8")
+              );
+            } catch (error) {
               fail(
-                "CARRIER-016: Carrier governance workflow changes require the carrier-governance-approved label from a trusted maintainer."
+                `CARRIER-000: Carrier Registry is not valid JSON: ${error.message}`
               );
               return;
+            }
+
+            if (registry.repository !== `${owner}/${repo}`) {
+              fail(
+                `CARRIER-000: Registry repository mismatch; expected ${owner}/${repo}.`
+              );
+              return;
+            }
+
+            if (!registry.policy ||
+                !Number.isInteger(
+                  registry.policy.revival_window_days
+                ) ||
+                registry.policy.revival_window_days < 0 ||
+                !registry.concerns ||
+                typeof registry.concerns !== "object" ||
+                Array.isArray(registry.concerns)) {
+              fail(
+                "CARRIER-000: Registry policy or concerns structure is invalid."
+              );
+              return;
+            }
+
+            const reviewerAllowlist = new Set(
+              (process.env.CARRIER_GOVERNANCE_REVIEWERS || "")
+                .split(",")
+                .map(value => value.trim().toLowerCase())
+                .filter(Boolean)
+            );
+
+            const requireTrustedApproval = async (
+              requiredLabel,
+              changeDescription
+            ) => {
+              if (!labels.has(requiredLabel)) {
+                fail(
+                  `CARRIER-016: ${changeDescription} requires the ${requiredLabel} label.`
+                );
+                return false;
+              }
+
+              if (reviewerAllowlist.size === 0) {
+                fail(
+                  "CARRIER-017: CARRIER_GOVERNANCE_REVIEWERS repository variable is missing or empty; trusted approval cannot be verified."
+                );
+                return false;
+              }
+
+              const reviews = await github.paginate(
+                github.rest.pulls.listReviews,
+                {
+                  owner,
+                  repo,
+                  pull_number: pr.number,
+                  per_page: 100
+                }
+              );
+
+              const latestReviewByUser = new Map();
+
+              for (const review of reviews) {
+                const login = review.user &&
+                  review.user.login
+                  ? review.user.login.toLowerCase()
+                  : null;
+
+                if (!login || !review.submitted_at) {
+                  continue;
+                }
+
+                const previous =
+                  latestReviewByUser.get(login);
+
+                if (!previous ||
+                    Date.parse(review.submitted_at) >
+                    Date.parse(previous.submitted_at)) {
+                  latestReviewByUser.set(login, review);
+                }
+              }
+
+              const trustedApproval = [
+                ...latestReviewByUser.entries()
+              ].some(([login, review]) =>
+                reviewerAllowlist.has(login) &&
+                review.state === "APPROVED" &&
+                review.commit_id === pr.head.sha
+              );
+
+              if (!trustedApproval) {
+                fail(
+                  `CARRIER-017: ${changeDescription} requires an APPROVED review on the current head SHA from a reviewer listed in CARRIER_GOVERNANCE_REVIEWERS.`
+                );
+                return false;
+              }
+
+              core.info(
+                `CARRIER-REVIEW-OK: Trusted approval verified for ${changeDescription}.`
+              );
+
+              return true;
+            };
+
+            if (registryChanged) {
+              const approved = await requireTrustedApproval(
+                "carrier-registry-approved",
+                "Carrier Registry changes"
+              );
+
+              if (!approved) return;
+            }
+
+            if (workflowChanged) {
+              const approved = await requireTrustedApproval(
+                "carrier-governance-approved",
+                "Carrier governance workflow changes"
+              );
+
+              if (!approved) return;
             }
 
             let approvedHeadConcerns = null;
@@ -205,8 +338,6 @@ jobs:
 
               const baseConcerns = registry.concerns;
               const headConcerns = headRegistry.concerns;
-              const isDeepStrictEqual =
-                require("util").isDeepStrictEqual;
 
               // Every concern already present on base must remain
               // present and deeply identical on the PR head.
@@ -216,7 +347,7 @@ jobs:
                       headConcerns,
                       existingId
                     ) ||
-                    !isDeepStrictEqual(
+                    !util.isDeepStrictEqual(
                       headConcerns[existingId],
                       baseConcern
                     )) {
@@ -230,8 +361,6 @@ jobs:
               approvedHeadConcerns = headConcerns;
             }
 
-            const body = pr.body || "";
-
             const concernId = field(body, "Concern");
             const role = field(body, "Carrier-Role");
             const carrierPR = field(body, "Carrier-PR");
@@ -242,6 +371,31 @@ jobs:
             if (!concernId) {
               fail(
                 "CARRIER-001: Missing required Concern field."
+              );
+              return;
+            }
+
+            if (!role) {
+              fail(
+                "CARRIER-008: Missing required Carrier-Role field."
+              );
+              return;
+            }
+
+            if (!carrierPR ||
+                !/^\d+$/.test(carrierPR)) {
+              fail(
+                "CARRIER-009: Missing or invalid Carrier-PR."
+              );
+              return;
+            }
+
+            const carrierNumber = Number(carrierPR);
+
+            if (!Number.isSafeInteger(carrierNumber) ||
+                carrierNumber !== pr.number) {
+              fail(
+                "CARRIER-014: Carrier-PR does not match the current PR number."
               );
               return;
             }
@@ -281,28 +435,9 @@ jobs:
             }
 
             if (!Array.isArray(concern.allowed_roles) ||
-                !role ||
                 !concern.allowed_roles.includes(role)) {
               fail(
                 `CARRIER-008: Invalid Carrier-Role for ${concernId}.`
-              );
-              return;
-            }
-
-            if (!carrierPR ||
-                !/^\d+$/.test(carrierPR)) {
-              fail(
-                "CARRIER-009: Missing or invalid Carrier-PR."
-              );
-              return;
-            }
-
-            const carrierNumber = Number(carrierPR);
-
-            if (!Number.isSafeInteger(carrierNumber) ||
-                carrierNumber !== pr.number) {
-              fail(
-                "CARRIER-014: Carrier-PR does not match the current PR number."
               );
               return;
             }
@@ -415,11 +550,14 @@ jobs:
               const revivalWindowDays =
                 registry.policy.revival_window_days;
 
-              const previousAgeDays =
-                (now - Date.parse(previous.closed_at)) /
-                86400000;
+              const previousClosedAt =
+                Date.parse(previous.closed_at);
 
-              if (previousAgeDays < 0 ||
+              const previousAgeDays =
+                (now - previousClosedAt) / 86400000;
+
+              if (!Number.isFinite(previousClosedAt) ||
+                  previousAgeDays < 0 ||
                   previousAgeDays > revivalWindowDays) {
                 fail(
                   "CARRIER-013: Previous-Carrier is outside the configured revival window."
@@ -429,7 +567,16 @@ jobs:
 
               const recentSameConcern = closedPRs.filter(
                 item => {
-                  if (!item.closed_at || item.merged_at) return false;
+                  if (!item.closed_at || item.merged_at) {
+                    return false;
+                  }
+
+                  const itemClosedAt =
+                    Date.parse(item.closed_at);
+
+                  if (!Number.isFinite(itemClosedAt)) {
+                    return false;
+                  }
 
                   const itemConcern = field(
                     item.body || "",
@@ -449,8 +596,7 @@ jobs:
                   }
 
                   const ageDays =
-                    (now - Date.parse(item.closed_at)) /
-                    86400000;
+                    (now - itemClosedAt) / 86400000;
 
                   return ageDays >= 0 &&
                     ageDays <= revivalWindowDays;
