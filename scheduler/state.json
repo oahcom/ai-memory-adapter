@@ -1,6 +1,58 @@
 {
-  "schema_version": 1,
+  "events": {
+    "consumed": {
+      "evt-bd1d92f81c83b2222aa0489dd5e41901daae578c41bf1090ed9454f844646ec0": {
+        "consumed_revision": 4,
+        "event": {
+          "event_id": "evt-bd1d92f81c83b2222aa0489dd5e41901daae578c41bf1090ed9454f844646ec0",
+          "event_type": "WORK_ITEM_MERGED",
+          "occurred_at": "2026-12-01T00:46:56+00:00",
+          "payload": {
+            "merge_sha": "bd8e7e1578e6ef70cc49f49bc888861dc9244bbd"
+          },
+          "schema_version": 1,
+          "work_item_id": "AID-2026-002"
+        },
+        "result": {
+          "event_id": "evt-bd1d92f81c83b2222aa0489dd5e41901daae578c41bf1090ed9454f844646ec0",
+          "merge_sha": "bd8e7e1578e6ef70cc49f49bc888861dc9244bbd",
+          "revision": 4,
+          "status": "APPLIED",
+          "work_item_id": "AID-2026-002"
+        }
+      }
+    },
+    "dead_letters": [],
+    "failures": [],
+    "failures_history_complete": true,
+    "pending": null,
+    "schema_version": 1
+  },
   "leases": {},
-  "events": {},
-  "reports": {}
+  "reports": {
+    "AID-2026-002": {
+      "classifications": [],
+      "new_base": "f16a8f3f93eac92ffcec5ff834bd499f05124e66",
+      "new_files": [
+        "scripts/loop_status.py",
+        "scripts/test_loop_status.py",
+        "scripts/test_workitem_scheduler.py",
+        "scripts/workitem_scheduler.py"
+      ],
+      "new_head": "f6303ad53cc0760c30799582717ede778ad7f0e6",
+      "original_base": "f16a8f3f93eac92ffcec5ff834bd499f05124e66",
+      "original_files": [
+        "scripts/loop_status.py",
+        "scripts/test_loop_status.py",
+        "scripts/test_workitem_scheduler.py",
+        "scripts/workitem_scheduler.py"
+      ],
+      "original_head": "f6303ad53cc0760c30799582717ede778ad7f0e6",
+      "result": "PASS",
+      "schema_version": 1,
+      "work_item_id": "AID-2026-002"
+    }
+  },
+  "revision": 5,
+  "schema_version": 2
 }
