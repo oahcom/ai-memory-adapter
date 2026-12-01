@@ -1206,6 +1206,94 @@ impl SqliteStorage {
         .map_err(storage)?;
         row.map(|row| decode_receipt(&row)).transpose()
     }
+
+    pub async fn get_typed_memory_in_scope(
+        &self,
+        work_item_id: &str,
+        repository: Option<&str>,
+        memory_id: &str,
+    ) -> Result<Option<TypedMemoryEnvelope>, TypedMemoryError> {
+        let row = sqlx::query(
+            "SELECT * FROM typed_memories
+             WHERE work_item_id = ?
+               AND (? IS NULL OR repository = ?)
+               AND memory_id = ?",
+        )
+        .bind(work_item_id)
+        .bind(repository)
+        .bind(repository)
+        .bind(memory_id)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(storage)?;
+        row.map(|r| decode_envelope(&r)).transpose()
+    }
+
+    pub async fn list_typed_memories_in_scope(
+        &self,
+        work_item_id: &str,
+        repository: Option<&str>,
+        filter: TypedMemoryFilter,
+    ) -> Result<Vec<TypedMemoryEnvelope>, TypedMemoryError> {
+        if let Some(kind) = &filter.kind {
+            TypedMemoryKind::parse(kind)?;
+        }
+        if let Some(status) = &filter.verification_status {
+            if !["unverified", "verified", "rejected"].contains(&status.as_str()) {
+                return Err(invalid("invalid verification_status filter"));
+            }
+        }
+        let limit = if filter.limit == 0 { 50 } else { filter.limit };
+        if limit > 100 {
+            return Err(invalid("limit must not exceed 100"));
+        }
+        let rows = sqlx::query(
+            "SELECT * FROM typed_memories
+             WHERE work_item_id = ?
+               AND (? IS NULL OR repository = ?)
+               AND (? IS NULL OR kind = ?)
+               AND (? IS NULL OR verification_status = ?)
+             ORDER BY created_at DESC, memory_id ASC LIMIT ? OFFSET ?",
+        )
+        .bind(work_item_id)
+        .bind(repository)
+        .bind(repository)
+        .bind(filter.kind.as_deref())
+        .bind(filter.kind.as_deref())
+        .bind(filter.verification_status.as_deref())
+        .bind(filter.verification_status.as_deref())
+        .bind(limit as i64)
+        .bind(filter.offset as i64)
+        .fetch_all(self.pool())
+        .await
+        .map_err(storage)?;
+        rows.iter().map(decode_envelope).collect()
+    }
+
+    pub async fn get_store_receipt_in_scope(
+        &self,
+        work_item_id: &str,
+        repository: Option<&str>,
+        request_id: &str,
+    ) -> Result<Option<StoreReceipt>, TypedMemoryError> {
+        let row = sqlx::query(
+            "SELECT sr.request_id, sr.request_digest, sr.scope_key,
+                    sr.memory_id, sr.created_at
+             FROM store_receipts AS sr
+             INNER JOIN typed_memories AS tm ON tm.memory_id = sr.memory_id
+             WHERE tm.work_item_id = ?
+               AND (? IS NULL OR tm.repository = ?)
+               AND sr.request_id = ?",
+        )
+        .bind(work_item_id)
+        .bind(repository)
+        .bind(repository)
+        .bind(request_id)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(storage)?;
+        row.map(|row| decode_receipt(&row)).transpose()
+    }
 }
 
 #[cfg(test)]

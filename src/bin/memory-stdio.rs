@@ -498,7 +498,12 @@ async fn handle(
             }
         };
 
-        if let Err(failure) = ai_memory_adapter::capability::authorize_request(&request, &key) {
+        let authorization = if version == CONTRACT_VERSION_V2 {
+            ai_memory_adapter::capability::authorize_typed_request(&request, &key)
+        } else {
+            ai_memory_adapter::capability::authorize_request(&request, &key)
+        };
+        if let Err(failure) = authorization {
             return error_response_with_envelope(
                 version,
                 request_id_value,
@@ -811,6 +816,45 @@ async fn retrieve_typed(
     let scope = typed_scope(payload)?;
     let storage = open_storage(db_path, slot).await?;
 
+    if let Some(session_id) = payload.get("session_id") {
+        if !session_id
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            return Err(Failure::new(
+                "INVALID_TYPED_MEMORY",
+                "session_id must be a non-empty string when provided",
+            ));
+        }
+    }
+
+    if let Some(receipt_request_id) = payload.get("receipt_request_id") {
+        let receipt_request_id = receipt_request_id
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                Failure::new(
+                    "INVALID_TYPED_MEMORY",
+                    "receipt_request_id must be a non-empty string when provided",
+                )
+            })?;
+        if payload.contains_key("memory_id") || payload.contains_key("filter") {
+            return Err(Failure::new(
+                "INVALID_TYPED_MEMORY",
+                "receipt_request_id cannot be combined with memory_id or filter",
+            ));
+        }
+        let receipt = storage
+            .get_store_receipt_in_scope(
+                &scope.work_item_id,
+                Some(&scope.repository),
+                receipt_request_id,
+            )
+            .await
+            .map_err(typed_memory_failure)?;
+        return Ok(json!({ "receipt": receipt }));
+    }
+
     if let Some(memory_id) = payload.get("memory_id") {
         let memory_id = memory_id
             .as_str()
@@ -823,18 +867,12 @@ async fn retrieve_typed(
             })?;
 
         let memory = storage
-            .get_typed_memory(&scope.work_item_id, memory_id)
+            .get_typed_memory_in_scope(&scope.work_item_id, Some(&scope.repository), memory_id)
             .await
             .map_err(typed_memory_failure)?;
 
         let memories = match memory {
-            Some(memory) if memory.repository == scope.repository => vec![memory],
-            Some(_) => {
-                return Err(Failure::new(
-                    "INVALID_TYPED_MEMORY",
-                    "stored memory repository does not match the requested scope",
-                ))
-            }
+            Some(memory) => vec![memory],
             None => Vec::new(),
         };
 
@@ -941,21 +979,9 @@ async fn retrieve_typed(
     };
 
     let memories = storage
-        .list_typed_memories(&scope.work_item_id, filter)
+        .list_typed_memories_in_scope(&scope.work_item_id, Some(&scope.repository), filter)
         .await
         .map_err(typed_memory_failure)?;
-
-    // Repository is part of the typed scope identity. Never return records
-    // outside the requested repository even if a storage regression occurs.
-    if memories
-        .iter()
-        .any(|memory| memory.repository != scope.repository)
-    {
-        return Err(Failure::new(
-            "INVALID_TYPED_MEMORY",
-            "typed retrieval returned a memory outside the requested repository scope",
-        ));
-    }
 
     let count = memories.len();
     Ok(json!({

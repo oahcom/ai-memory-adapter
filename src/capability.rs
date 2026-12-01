@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
 
@@ -11,7 +11,7 @@ const EXPECTED_ISSUER: &str = "SO";
 const EXPECTED_AUDIENCE: &str = "ma.memory-adapter";
 const SIGNING_DOMAIN: &[u8] = b"MA-CAPABILITY-V1\0";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capability {
     pub capability_id: String,
@@ -167,6 +167,18 @@ fn operation_allowed(capability: &Capability, operation: &str) -> bool {
 }
 
 pub fn authorize_request(request: &Value, key: &[u8]) -> Result<(), CapabilityFailure> {
+    authorize_request_inner(request, key, false)
+}
+
+pub fn authorize_typed_request(request: &Value, key: &[u8]) -> Result<(), CapabilityFailure> {
+    authorize_request_inner(request, key, true)
+}
+
+fn authorize_request_inner(
+    request: &Value,
+    key: &[u8],
+    typed: bool,
+) -> Result<(), CapabilityFailure> {
     let object = request.as_object().ok_or_else(|| {
         CapabilityFailure::new("CAPABILITY_INVALID", "capability request must be an object")
     })?;
@@ -290,12 +302,17 @@ pub fn authorize_request(request: &Value, key: &[u8]) -> Result<(), CapabilityFa
         .and_then(Value::as_object)
         .ok_or_else(|| CapabilityFailure::new("CAPABILITY_INVALID", "payload must be an object"))?;
 
-    let work_item_id = payload
-        .get("work_item_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            CapabilityFailure::new("CAPABILITY_SCOPE_DENIED", "work_item_id is not authorized")
-        })?;
+    let work_item_id = if typed {
+        payload
+            .get("scope")
+            .and_then(|scope| scope.get("work_item_id"))
+    } else {
+        payload.get("work_item_id")
+    }
+    .and_then(Value::as_str)
+    .ok_or_else(|| {
+        CapabilityFailure::new("CAPABILITY_SCOPE_DENIED", "work_item_id is not authorized")
+    })?;
 
     if !capability
         .work_item_ids
@@ -308,16 +325,26 @@ pub fn authorize_request(request: &Value, key: &[u8]) -> Result<(), CapabilityFa
         ));
     }
 
-    let session_id = payload
-        .get("session_id")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            CapabilityFailure::new(
-                "CAPABILITY_SESSION_DENIED",
-                "session_id is required for capability-authorized memory access",
-            )
-        })?;
+    let session_id = if typed {
+        match operation {
+            "store" => payload
+                .get("memory")
+                .and_then(|memory| memory.get("created_by"))
+                .and_then(|created_by| created_by.get("session_id")),
+            "retrieve" => payload.get("session_id"),
+            _ => None,
+        }
+    } else {
+        payload.get("session_id")
+    }
+    .and_then(Value::as_str)
+    .filter(|value| !value.trim().is_empty())
+    .ok_or_else(|| {
+        CapabilityFailure::new(
+            "CAPABILITY_SESSION_DENIED",
+            "session_id is required for capability-authorized memory access",
+        )
+    })?;
 
     if !capability
         .session_ids
@@ -347,6 +374,47 @@ pub fn authorize_request(request: &Value, key: &[u8]) -> Result<(), CapabilityFa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn signed_capability(role: &str, operations: &[&str], key: &[u8]) -> Capability {
+        let mut capability = Capability {
+            capability_id: "cap-typed-test".into(),
+            issuer: EXPECTED_ISSUER.into(),
+            audience: EXPECTED_AUDIENCE.into(),
+            subject: "typed-test".into(),
+            role: role.into(),
+            work_item_ids: vec!["wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into()],
+            session_ids: vec!["worker-session".into(), "reviewer-session".into()],
+            operations: operations.iter().map(|value| (*value).into()).collect(),
+            expires_at: 4_102_444_800,
+            max_spawn_depth: 0,
+            current_spawn_depth: 0,
+            signature: String::new(),
+        };
+        let mut mac = HmacSha256::new_from_slice(key).expect("valid test key");
+        mac.update(&canonical_signing_bytes(&capability));
+        capability.signature = hex::encode(mac.finalize().into_bytes());
+        capability
+    }
+
+    fn typed_request(capability: Capability, operation: &str) -> Value {
+        let mut request = serde_json::json!({
+            "operation": operation,
+            "payload": {
+                "scope": {
+                    "work_item_id": "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                    "repository": "oahcom/ai-memory-adapter"
+                },
+                "session_id": "reviewer-session",
+                "memory": {
+                    "created_by": {
+                        "session_id": "worker-session"
+                    }
+                }
+            }
+        });
+        request["capability"] = serde_json::to_value(capability).expect("serialize capability");
+        request
+    }
 
     #[test]
     fn fixed_hmac_sha256_vector_is_verified() {
@@ -405,6 +473,74 @@ mod tests {
                 .err()
                 .map(|error| error.code),
             Some("CAPABILITY_INVALID")
+        );
+    }
+
+    #[test]
+    fn typed_worker_can_store_and_retrieve_in_scope() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        for operation in ["store", "retrieve"] {
+            let capability = signed_capability("Worker", &["memory.store", "memory.retrieve"], key);
+            let request = typed_request(capability, operation);
+            assert!(authorize_typed_request(&request, key).is_ok());
+        }
+    }
+
+    #[test]
+    fn typed_reviewer_can_retrieve_but_cannot_store() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let retrieve = typed_request(
+            signed_capability("Reviewer", &["memory.retrieve"], key),
+            "retrieve",
+        );
+        assert!(authorize_typed_request(&retrieve, key).is_ok());
+
+        let store = typed_request(
+            signed_capability("Reviewer", &["memory.store"], key),
+            "store",
+        );
+        assert_eq!(
+            authorize_typed_request(&store, key)
+                .expect_err("Reviewer cannot store")
+                .code,
+            "CAPABILITY_OPERATION_DENIED"
+        );
+    }
+
+    #[test]
+    fn typed_scope_and_session_are_checked_at_v02_paths() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let capability = signed_capability("Worker", &["memory.store", "memory.retrieve"], key);
+
+        let mut wrong_scope = typed_request(capability, "retrieve");
+        wrong_scope["payload"]["scope"]["work_item_id"] =
+            Value::String("wi_bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into());
+        assert_eq!(
+            authorize_typed_request(&wrong_scope, key)
+                .expect_err("scope must be checked")
+                .code,
+            "CAPABILITY_SCOPE_DENIED"
+        );
+
+        let capability = signed_capability("Worker", &["memory.store", "memory.retrieve"], key);
+        let mut wrong_session = typed_request(capability, "store");
+        wrong_session["payload"]["memory"]["created_by"]["session_id"] =
+            Value::String("unauthorized-session".into());
+        assert_eq!(
+            authorize_typed_request(&wrong_session, key)
+                .expect_err("store session must be checked at created_by")
+                .code,
+            "CAPABILITY_SESSION_DENIED"
+        );
+
+        let capability = signed_capability("Worker", &["memory.store", "memory.retrieve"], key);
+        let mut missing_session = typed_request(capability, "retrieve");
+        missing_session["payload"]["session_id"] = Value::String("".into());
+        assert_eq!(
+            authorize_typed_request(&missing_session, key)
+                .expect_err("retrieve session must be non-empty")
+                .code,
+            "CAPABILITY_SESSION_DENIED"
         );
     }
 }
