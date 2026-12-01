@@ -1180,7 +1180,7 @@ mod tests {
         use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
         let db_path = std::env::temp_dir().join(format!(
             "ma-trust-root-restart-{}.sqlite",
-            std::process::id()
+            uuid::Uuid::new_v4()
         ));
         let _ = std::fs::remove_file(&db_path);
         let options = SqliteConnectOptions::new()
