@@ -159,25 +159,6 @@ The following example shows a v0.2 typed Retrieve list request:
   "contract_version": "0.2",
   "operation": "retrieve",
   "request_id": "req-20261130-context-source-0001",
-<<<<<<< HEAD
-  "payload": {
-    "scope": {
-      "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
-      "repository": "oahcom/ai-memory-adapter"
-    },
-    "filter": {
-      "kinds": [
-        "invariant",
-        "ruling",
-        "open_finding",
-        "attempt_record",
-        "anti_pattern",
-        "exact_anchor",
-        "frozen_spec",
-        "deterministic_check_output"
-      ]
-    }
-=======
   "scope": {
     "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
     "repository": "oahcom/ai-memory-adapter"
@@ -188,7 +169,6 @@ The following example shows a v0.2 typed Retrieve list request:
     "verification_status": "verified",
     "limit": 50,
     "offset": 0
->>>>>>> 5190a0f (docs(contract): state the v0.2 typed Retrieve wire shape and pin the flat content_hash preimage)
   }
 }
 ```
@@ -1733,9 +1713,6 @@ A v0.2 typed Store request MUST have this shape:
 
 The top-level `scope` object MUST contain exactly `work_item_id` and `repository`. Both fields MUST be validated according to V2-CANON-05.
 
-<<<<<<< HEAD
-MA MUST generate `memory_id` as a UUIDv4 and `created_at` as a UTC RFC3339 timestamp. MA MUST set the persisted envelope `work_item_id` to the validated `scope.work_item_id`. MA MUST validate the complete type-specific payload before persistence and MUST verify `content_hash` according to V2-TM-66 through V2-TM-71 and V2-CANON-10.
-=======
 The top-level `memory` object MUST contain exactly the seven request fields defined by `StoreMemory` in §4.2:
 
 - `kind`
@@ -1751,7 +1728,6 @@ Unknown fields MUST be rejected. The request MUST NOT contain `memory_id`, `crea
 The `payload` field inside `memory` MUST contain the type-specific record payload. It MUST NOT be interpreted as an envelope-level wrapper. A v0.2 typed Store request that supplies `scope` and `memory` only inside an envelope-level `payload` MUST be rejected.
 
 MA MUST generate `memory_id` as a UUIDv4 and `created_at` as a UTC RFC3339 timestamp at first successful persistence. MA MUST set the persisted envelope `work_item_id` to the validated top-level `scope.work_item_id`. MA MUST validate the complete type-specific payload before persistence and MUST verify `content_hash` according to V2-TM-66 through V2-TM-71 and the applicable canonicalization rules.
->>>>>>> 5190a0f (docs(contract): state the v0.2 typed Retrieve wire shape and pin the flat content_hash preimage)
 
 The existing `memories` table is the v0.1 compatibility store for ordinary memories. A v0.2 typed Store request MUST NOT insert, update or otherwise depend on a row in `memories`. The complete persisted typed envelope MUST be stored in `typed_memories`, and its receipt MUST be stored in `store_receipts`, in the same SQLite transaction.
 
