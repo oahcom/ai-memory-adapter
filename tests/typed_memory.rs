@@ -261,19 +261,20 @@ async fn request_id_reuse_with_different_request_digest_conflicts_without_writes
 }
 
 #[tokio::test]
-async fn different_request_ids_for_same_logical_record_share_row_but_keep_receipts() {
+async fn different_request_ids_for_same_logical_record_conflict_without_writes() {
     let (storage, path) = open_db("logical-dedup").await;
-    let first = storage
+    storage
         .store_typed_memory(request("request-001", "invariant", "inv-001"))
         .await
         .unwrap();
-    let second = storage
+
+    let error = storage
         .store_typed_memory(request("request-002", "invariant", "inv-001"))
         .await
-        .unwrap();
+        .unwrap_err();
 
-    assert_eq!(first.memory.memory_id, second.memory.memory_id);
-    assert!(second.duplicate);
+    assert!(error.to_string().contains("IDENTITY_CONFLICT"));
+
     let memories: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM typed_memories")
         .fetch_one(storage.pool())
         .await
@@ -282,8 +283,15 @@ async fn different_request_ids_for_same_logical_record_share_row_but_keep_receip
         .fetch_one(storage.pool())
         .await
         .unwrap();
+
     assert_eq!(memories, 1);
-    assert_eq!(receipts, 2);
+    assert_eq!(receipts, 1);
+    assert!(storage
+        .get_store_receipt("request-002")
+        .await
+        .unwrap()
+        .is_none());
+
     cleanup(storage, path).await;
 }
 

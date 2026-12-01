@@ -1055,21 +1055,10 @@ impl SqliteStorage {
         .await
         .map_err(storage)?;
 
-        let (memory_id, memory, duplicate) = if let Some(row) = existing {
-            let old = decode_envelope(&row)?;
-            let same = old.kind == request.memory.kind
-                && old.schema_version == request.memory.schema_version
-                && old.content_hash == request.memory.content_hash
-                && old.created_by == request.memory.created_by
-                && old.provenance == request.memory.provenance
-                && old.verification_status == request.memory.verification_status
-                && old.payload == request.memory.payload;
-            if !same {
-                return Err(TypedMemoryError::IdentityConflict(
-                    "logical identity already exists with different immutable content".into(),
-                ));
-            }
-            (old.memory_id.clone(), old, true)
+        let (memory_id, memory, duplicate) = if let Some(_row) = existing {
+            return Err(TypedMemoryError::IdentityConflict(
+                "logical identity already exists for a different request_id".into(),
+            ));
         } else {
             let memory_id = Uuid::new_v4().to_string();
             let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
