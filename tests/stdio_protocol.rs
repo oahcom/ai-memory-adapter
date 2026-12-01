@@ -2227,6 +2227,73 @@ fn v01_v02_version_separation() {
 }
 
 #[test]
+fn v01_store_is_idempotent_and_scoped_by_work_item() {
+    let db = database_path("v01-store-idempotent");
+    let _cleanup = Removal(db.clone());
+    let first_item = work_item();
+    let second_item = work_item();
+    let request = store_request("v01_stable_request", &first_item, "session", "same payload");
+
+    let first = response(&invoke(&db, &request));
+    assert_eq!(first["ok"], Value::Bool(true));
+    let first_id = first["result"]["memory_id"].as_str().unwrap().to_owned();
+    let replay = response(&invoke(&db, &request));
+    assert_eq!(replay["result"]["memory_id"], first_id);
+
+    let mut conflict: Value = serde_json::from_str(&request).unwrap();
+    conflict["payload"]["content"] = Value::String("different payload".into());
+    assert_eq!(
+        error_code(&response(&invoke(&db, &conflict.to_string()))),
+        "IDEMPOTENCY_CONFLICT"
+    );
+
+    let cross_scope = store_request(
+        "v01_stable_request",
+        &second_item,
+        "session",
+        "same payload",
+    );
+    assert_eq!(
+        error_code(&response(&invoke(&db, &cross_scope))),
+        "IDEMPOTENCY_CONFLICT"
+    );
+
+    let isolated = response(&invoke(
+        &db,
+        &store_request(
+            "v01_other_work_item",
+            &second_item,
+            "session",
+            "same payload",
+        ),
+    ));
+    assert_eq!(isolated["ok"], Value::Bool(true));
+    assert_ne!(isolated["result"]["memory_id"], first_id);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let storage = SqliteStorage::open(&db).await.expect("storage");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(storage.pool())
+            .await
+            .expect("memory count");
+        assert_eq!(count, 2, "replay and conflicts must not add rows");
+        for item in [&first_item, &second_item] {
+            let scoped: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE work_item_id = ?")
+                    .bind(item)
+                    .fetch_one(storage.pool())
+                    .await
+                    .expect("scoped memory count");
+            assert_eq!(scoped, 1, "each WorkItem must retain only its own row");
+        }
+    });
+}
+
+#[test]
 fn v02_typed_store_is_idempotent_per_request_id() {
     let db = database_path("v02-store-idempotent");
     let _cleanup = Removal(db.clone());
