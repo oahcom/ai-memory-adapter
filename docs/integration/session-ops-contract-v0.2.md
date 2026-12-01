@@ -1,7 +1,7 @@
 
 # SO–MA Direct Memory Integration Contract
 
-Version: 0.2.0  
+Version: 0.2.1  
 Protocol version: 0.2  
 Status: PROPOSED — INCREMENTAL DEVELOPMENT CONTRACT  
 Owner: Session Ops (protocol consumer)  
@@ -1745,9 +1745,11 @@ V2-OPS-11: The v0.2 `retrieve` operation MUST retrieve typed records from `typed
 
 ### 9.3 Typed-memory tool surface
 
-The following eight identifiers define the frozen v0.2.1 typed-memory tool surface. They are capability identifiers, not memory-stdio wire operation names.
+The following seven identifiers define the frozen v0.2.1 typed-memory tool surface. They are capability identifiers, not memory-stdio wire operation names.
 
-All eight capabilities MUST be exposed through the existing `store` or `retrieve` wire operation. Implementations MUST NOT accept these identifiers as values of the wire-level `operation` field. The capability identifier MUST determine the requested typed-memory action within the corresponding operation's request payload.
+All seven capabilities MUST be exposed through the existing `store` or `retrieve` wire operation. Implementations MUST NOT accept these identifiers as values of the wire-level `operation` field. The capability identifier MUST determine the requested typed-memory action within the corresponding operation's request payload.
+
+Context compilation is deliberately excluded from this wire tool surface. The `compile_context` identifier MUST NOT be treated as a memory-stdio capability, a `retrieve` payload action, or a wire-level operation. Context compilation remains an internal MA library capability as specified in §6.2. Its caller invokes the internal Rust API and receives a typed `CompileResult` in process. No compile request or response envelope exists.
 
 The capability-to-wire-operation mapping and current implementation status are:
 
@@ -1757,10 +1759,10 @@ The capability-to-wire-operation mapping and current implementation status are:
 | `get_typed_record` | `retrieve` | 存储层已有 `get_engineering_memory`；尚未通过 wire 暴露。 |
 | `list_typed_records` | `retrieve` | 存储层已有 `list_engineering_memories`；尚未通过 wire 暴露。 |
 | `get_store_receipt` | `retrieve` | 存储层已有 `get_engineering_memory_receipt`；但现有回执身份不符合 v0.2.1 §9.4，且尚未通过 wire 暴露。 |
-| `compile_context` | `retrieve` | 已有 `ContextCompiler` 及 `CompileRequest`、`CompileBudget`、`CompileAnchors`、`CompileResult` 类型；尚未证明冻结能力已完整实现，且尚未通过 wire 暴露。 |
 | `validate_anchor` | `retrieve` | 未发现对应实现；尚未通过 wire 暴露。 |
 | `get_work_item_state` | `retrieve` | 未发现对应实现；尚未通过 wire 暴露。 |
 | `record_supersession` | `store` | 未发现对应实现；尚未通过 wire 暴露。 |
+
 The implementation status above describes the measured implementation state, not a relaxation of the normative requirements in this contract.
 
 The following constraints apply to the frozen tool surface:
@@ -1769,12 +1771,13 @@ The following constraints apply to the frozen tool surface:
 2. `get_typed_record` MUST retrieve one typed-memory record through `retrieve`, subject to the requested scope and record identity.
 3. `list_typed_records` MUST retrieve typed-memory records through `retrieve`, subject to the requested scope and supported filtering constraints.
 4. `get_store_receipt` MUST retrieve the original receipt using the complete write identity defined in §9.4.
-5. `compile_context` MUST compile a context from eligible typed-memory records under the requested scope and applicable compilation constraints.
-6. `validate_anchor` MUST validate an anchor against the applicable persisted record and authority constraints.
-7. `get_work_item_state` MUST retrieve the typed-memory state associated with the requested work item and scope.
-8. `record_supersession` MUST record a supersession relationship through `store`, preserving the applicable record identity, authority and immutability constraints.
+5. `validate_anchor` MUST validate an anchor against the applicable persisted record and authority constraints.
+6. `get_work_item_state` MUST retrieve the typed-memory state associated with the requested work item and scope.
+7. `record_supersession` MUST record a supersession relationship through `store`, preserving the applicable record identity, authority and immutability constraints.
 
-The request and response payloads for these capabilities MUST remain extensions of the existing `store` and `retrieve` request and response contracts. They MUST NOT change the operation inventory established in §9.1.
+The request and response payloads for these seven capabilities MUST remain extensions of the existing `store` and `retrieve` request and response contracts. They MUST NOT change the operation inventory established in §9.1.
+
+The internal context-compilation API defined in §6.2 is not governed by this wire tool-surface mapping. Its input, output, authorization and deterministic compilation requirements remain those specified in §6.2. It MUST NOT be implemented by adding a compilation action to a `retrieve` request or response.
 
 ### 9.4 Store receipt identity and idempotency
 
@@ -1851,20 +1854,25 @@ The existing content-based receipt lookup MUST NOT remain an alternative idempot
 
 The memory-stdio operation allowlist currently permits only `store` and `retrieve`. This is consistent with §9.1 and MUST remain unchanged.
 
-However, none of the eight frozen typed-memory capability identifiers is currently exposed through the wire request path. The existing storage-layer methods for storing, retrieving and listing engineering-memory records and retrieving their receipts, and the existing context compiler foundation, do not constitute wire-level exposure.
+However, none of the seven frozen typed-memory wire capability identifiers is currently fully exposed through the wire request path. The existing storage-layer methods for storing, retrieving and listing engineering-memory records and retrieving their receipts do not, by themselves, constitute wire-level exposure.
 
-The implementation MUST expose the eight capabilities through the existing `store` and `retrieve` operations according to §9.3, without introducing additional wire operations.
+The internal context compiler foundation is a separate library capability defined in §6.2. It is not part of the seven-capability wire surface, MUST NOT be counted as a wire capability, and MUST NOT be exposed through the `retrieve` wire operation.
+
+The implementation MUST expose the seven frozen wire capabilities through the existing `store` and `retrieve` operations according to §9.3, without introducing additional wire operations.
 
 **V2-OPS-25 — Typed-memory capability implementation incomplete**
 
 The following capabilities have no corresponding implementation identified in `src/`:
+
 - `validate_anchor`
 - `get_work_item_state`
 - `record_supersession`
 
-A context compiler foundation exists in `src/context/compile.rs`, including `ContextCompiler`, `CompileRequest`, `CompileBudget`, `CompileAnchors` and `CompileResult`. This establishes implementation foundations only; it does not establish that the frozen `compile_context` capability is complete or exposed through the `retrieve` wire operation.
+The existing implementations of typed-memory storage, retrieval, listing and receipt retrieval provide implementation foundations, but do not establish complete wire-level exposure of the seven frozen capabilities defined in §9.3.
 
-The implementation MUST complete and expose all four capabilities according to their responsibilities in §9.3 through their designated existing wire operations.
+A context compiler foundation exists in `src/context/compile.rs`, including `ContextCompiler`, `CompileRequest`, `CompileBudget`, `CompileAnchors` and `CompileResult`. This establishes an internal MA library capability under §6.2 only. The `compile_context` capability is not part of the frozen wire capability surface, MUST NOT be exposed through the `retrieve` wire operation, and is not included in the incomplete wire-capability count.
+
+The implementation MUST complete and expose the three capabilities listed above according to their responsibilities in §9.3 through their designated existing wire operations. The remaining seven-capability wire surface MUST be implemented without introducing additional memory-stdio operations.
 
 **V2-OPS-26 — Receipt persistence alignment**
 
@@ -2337,6 +2345,11 @@ Contract versions use:
 
 `MAJOR.MINOR`
 
+The contract document revision and protocol version are distinct:
+
+- Contract document version identifies the revision of this normative document.
+- Protocol version identifies the wire protocol declared in JSONL request and response envelopes.
+
 v0.1 introduced the original direct-memory protocol.
 
 v0.2 introduces:
@@ -2349,6 +2362,8 @@ v0.2 introduces:
 
 v0.2 does not introduce additional memory-stdio operations.
 
+v0.2.1 is an erratum revision of this document. It clarifies the distinction between the internal context-compilation API and the frozen typed-memory wire tool surface. It does not introduce a new protocol version or a new wire capability.
+
 V2-VERSION-01: v0.2 MUST preserve v0.1 framing and existing operation semantics.
 
 V2-VERSION-02: A compatible minor version MAY add optional fields and typed payload schemas to the existing `store` and `retrieve` operations. It MUST NOT add a memory-stdio operation.
@@ -2360,6 +2375,10 @@ V2-VERSION-04: Every persisted typed record MUST identify its schema version ind
 V2-VERSION-05: Unknown typed schema versions MUST fail closed.
 
 V2-VERSION-06: Implementations MUST NOT silently reinterpret a record written under a newer schema version.
+
+V2-VERSION-13: Internal MA library capabilities MUST NOT be interpreted as wire operations merely because they are callable by an in-process consumer.
+
+V2-VERSION-14: Context compilation MUST remain an internal MA Rust API capability. It MUST NOT be exposed as a memory-stdio operation or as a compilation action in a `retrieve` request or response.
 
 ### 17.2 Cross-repository change control
 
@@ -2376,6 +2395,29 @@ V2-VERSION-10: No unilateral semantic change to shared fields, operations, error
 V2-VERSION-11: The v0.1 document MUST remain unchanged by this v0.2 deliverable.
 
 V2-VERSION-12: Adoption of v0.2 MUST be recorded through the applicable SO and MA governance records.
+
+V2-VERSION-15: An erratum that changes no wire semantics MAY update the contract document revision without changing the protocol version. Such an erratum MUST NOT be used to introduce a new operation, required field, response envelope or authorization rule.
+
+### 17.3 Erratum history
+
+**v0.2.1 — 2026-12-01 — Context-compilation boundary clarification**
+
+This erratum resolves the conflicting descriptions of context compilation in §6.2, §9.3 and §18 WI-06.
+
+The authoritative decision is:
+
+1. Context compilation is an internal MA Rust library capability.
+2. The caller obtains eligible records through the existing authorized storage API and invokes the internal compiler.
+3. The compiler returns a typed `CompileResult` directly to its in-process caller.
+4. No `compile_context` memory-stdio request or response envelope exists.
+5. `compile_context` is removed from the frozen typed-memory wire tool surface in §9.3.
+6. The seven remaining typed-memory wire capabilities continue to use the existing `store` or `retrieve` operations.
+7. WI-06 no longer requires changes to `src/bin/memory-stdio.rs`.
+8. The existing `memory-stdio` operation inventory remains exactly `store` and `retrieve`.
+9. The existing version-independent rejection of `compile_context` remains mandatory.
+10. The v0.1 protocol contract and v0.2 JSONL framing remain unchanged.
+
+This erratum changes the normative interpretation of the existing v0.2 contract document. It does not introduce a new protocol operation or a new protocol version.
 
 ---
 
@@ -2583,24 +2625,38 @@ Adversarial Reviewer-isolation tests pass against the real SQLite query path.
 
 **Scope**
 
-Implement deterministic priority ordering, whole-record admission, deduplication and compilation response metadata.
+Implement and verify deterministic role-scoped context compilation through the internal MA Rust library API.
+
+The compiler MUST use an authorized storage retrieval path, apply the role-specific allowlist projection, deterministic priority ordering, stable deduplication and whole-record CharBudget admission, and return deterministic compilation metadata.
+
+The internal API MUST return a typed `CompileResult` to its in-process caller.
+
+Compilation MUST NOT be exposed as a memory-stdio operation. This work item MUST NOT add a `compile_context` wire operation, a `compile_context` action to the `retrieve` payload, a compilation response envelope, or a standalone compilation binary.
+
+The existing `ContextCompiler::compile()` implementation and the existing in-process `loop-driver` integration are the implementation baseline. Remaining work under this item is limited to completing and verifying the compilation contract and its acceptance criteria.
 
 **Expected file changes**
 
-- `src/context/injector.rs`
+- `src/context/compile.rs`
 - `src/context/mod.rs`
-- `src/adapter/models.rs`
-- `src/bin/memory-stdio.rs`
 - `tests/context_injector.rs`
-- New compilation integration tests under `tests/`
+- New compilation-specific integration tests under `tests/`
+
+`src/bin/memory-stdio.rs` MUST NOT be modified for this work item.
 
 **Acceptance tests**
 
 - V2-AT-048 through V2-AT-059.
 - Unicode scalar counting is exact.
-- Identical inputs produce identical context content.
+- Identical authorized inputs produce identical compiled context content and deterministic compilation metadata.
 - Mandatory constraints cannot be silently dropped.
 - Deduplication is stable and WorkItem-scoped.
+- Role-specific allowlist projection is applied before context admission.
+- Unauthorized records cannot enter the compiled result.
+- Whole-record admission is enforced; records are not partially truncated to fit the budget.
+- The returned `CompileResult` is an in-process Rust value and contains no wire response envelope.
+- The compiler is callable through the internal Rust API without launching `memory-stdio`.
+- `memory-stdio` continues to reject `compile_context` under both supported protocol versions.
 
 **Dependencies**
 
@@ -2616,10 +2672,16 @@ Implement deterministic priority ordering, whole-record admission, deduplication
 - Partial record truncation.
 - Starving mandatory constraints.
 - Accidental global retrieval fallback.
+- Role projection occurring after unauthorized content has already entered the compilation pipeline.
+- Reintroducing a wire-level compilation action through `retrieve`.
 
 **Merge condition**
 
-All budget, deduplication and role-specific compilation tests pass.
+All budget, deduplication, role-specific compilation and authorization tests pass against the real storage path.
+
+The internal API returns a deterministic typed `CompileResult`.
+
+The `memory-stdio` operation inventory remains exactly `store` and `retrieve`, and the existing unsupported-operation regression test continues to pass.
 
 ### WI-07 — Convergence snapshots, fix rounds and fuse history
 
