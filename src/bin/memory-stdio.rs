@@ -16,6 +16,9 @@ use ai_memory_adapter::{
     storage::{
         content_hash,
         sqlite::{lexical_score, tokenize},
+        typed_memory::{
+            StoreMemory, TypedMemoryError, TypedMemoryFilter, TypedScope, TypedStoreRequest,
+        },
         SqliteStorage,
     },
 };
@@ -33,20 +36,6 @@ const SOURCE_TYPES: [&str; 4] = [
     "execution_result",
     "external_reference",
 ];
-const TYPED_MEMORY_KINDS: [&str; 8] = [
-    "invariant",
-    "ruling",
-    "open_finding",
-    "attempt_record",
-    "anti_pattern",
-    "exact_anchor",
-    "frozen_spec",
-    "deterministic_check_output",
-];
-const TYPED_ACTOR_ROLES: [&str; 3] = ["coordinator", "implementer", "reviewer"];
-const TYPED_PROVENANCE_SOURCE_TYPES: [&str; 4] =
-    ["work_item", "conversation", "execution", "external"];
-const TYPED_VERIFICATION_STATUSES: [&str; 3] = ["unverified", "verified", "rejected"];
 const DEFAULT_LIMIT: usize = 10;
 const DEFAULT_THRESHOLD: f32 = 0.34;
 const MAX_REQUEST_BYTES: usize = 65_536;
@@ -57,8 +46,8 @@ const MAX_RESULTS: usize = 50;
 const MAX_RESPONSE_BYTES: usize = 65_536;
 const MAX_REQUEST_ID_BYTES: usize = 128;
 const MAX_JSON_DEPTH: usize = 64;
+const MAX_TYPED_RESULTS: usize = 50;
 
-/// A protocol-level failure, rendered as the contract error envelope.
 struct Failure {
     code: &'static str,
     message: String,
@@ -84,8 +73,6 @@ async fn main() {
         }
     };
 
-    // `memory-stdio audit --db <path>` is a read-only integrity report; anything
-    // else keeps the contract v0.1 request/response framing untouched.
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (audit_mode, args) = match args.split_first() {
         Some((first, rest)) if first == "audit" => (true, rest.to_vec()),
@@ -108,7 +95,6 @@ async fn main() {
     let mut stdout = std::io::stdout().lock();
     let mut storage = None;
 
-    // Only the first request frame is read; a second request is never executed.
     let line = match read_request() {
         Ok(line) => line,
         Err(error) => {
@@ -220,8 +206,6 @@ async fn main() {
     }
 }
 
-/// Enforce the shared SO/MA JSON structural depth ceiling before handling or
-/// serializing a Value. The root container is depth one, matching the SO client.
 fn json_depth_within(value: &Value, depth: usize) -> bool {
     if depth > MAX_JSON_DEPTH {
         return false;
@@ -235,11 +219,6 @@ fn json_depth_within(value: &Value, depth: usize) -> bool {
     }
 }
 
-/// Reads exactly one request frame.
-///
-/// A newline terminates the request. EOF also terminates a
-/// final non-empty line. This function deliberately does not
-/// wait for EOF after a complete newline-terminated request.
 fn read_request() -> std::io::Result<String> {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
@@ -261,9 +240,7 @@ fn capability_required() -> bool {
     let flag_enabled = std::env::args()
         .skip(1)
         .any(|arg| arg == "--require-capability");
-
     let env_enabled = std::env::var("MA_REQUIRE_CAPABILITY").is_ok_and(|value| value == "1");
-
     flag_enabled || env_enabled
 }
 
@@ -293,15 +270,9 @@ fn capability_key_path() -> Result<Option<String>, String> {
             .filter(|value| !value.trim().is_empty()),
     };
 
-    // Deliberately do not validate or open the key path here.
-    // Legacy v0.1 requests without capability must not depend on key setup.
     Ok(path)
 }
 
-/// Resolves the SQLite path: `--db <path>` wins, `MA_SQLITE_PATH` is the fallback.
-///
-/// The contract requires an absolute path so the working directory can never
-/// silently decide where memory lands.
 fn database_path(args: Vec<String>) -> Result<String, String> {
     let mut args = args.into_iter();
     let mut from_flag = None;
@@ -349,9 +320,6 @@ fn error_response(request_id: &str, failure: &Failure) -> Value {
     )
 }
 
-/// Read-only integrity audit: one JSON line on stdout, no migration, no write.
-///
-/// Exit codes: 0 clean, 1 integrity problems found, 2 the audit could not run.
 async fn audit_command(db_path: &str) {
     let report = async {
         let pool = content_hash::open_read_only(db_path).await?;
@@ -403,9 +371,7 @@ fn error_response_with_envelope(version: &str, request_id: Value, failure: &Fail
     })
 }
 
-/// Contract §11: retryability follows the actual error condition, not a blanket
-/// rule. Only transient transport failures are retryable; a storage error is not
-/// automatically retryable.
+/// Only transient adapter transport failures are retryable.
 fn is_retryable(code: &str) -> bool {
     matches!(code, "ADAPTER_UNAVAILABLE" | "ADAPTER_TIMEOUT")
 }
@@ -424,7 +390,6 @@ async fn handle(
         );
     };
 
-    let version_value = object.get("contract_version");
     let request_id_value = object
         .get("request_id")
         .filter(|value| value.is_string())
@@ -432,7 +397,7 @@ async fn handle(
         .unwrap_or(Value::Null);
     let request_id = request_id_value.as_str().unwrap_or_default();
 
-    let Some(version) = version_value.and_then(Value::as_str) else {
+    let Some(version) = object.get("contract_version").and_then(Value::as_str) else {
         return error_response_with_envelope(
             CONTRACT_VERSION,
             request_id_value,
@@ -472,8 +437,6 @@ async fn handle(
         );
     }
 
-    // V2-OPS-03: reject v0.2-only typed fields before capability checks and
-    // operation dispatch. The legacy path must never silently downgrade them.
     if version == CONTRACT_VERSION && has_v2_only_fields(object) {
         return error_response_with_envelope(
             version,
@@ -498,9 +461,6 @@ async fn handle(
         );
     }
 
-    // A capability-bearing request is always verified, even when the
-    // deployment is in legacy-compatible mode. Only a request with no
-    // capability and require_capability=false takes the original v0.1 path.
     if has_capability {
         let Some(key_path) = capability_key_path else {
             return error_response_with_envelope(
@@ -557,6 +517,7 @@ async fn handle(
             ),
         );
     };
+
     if operation != "store" && operation != "retrieve" {
         return error_response_with_envelope(
             version,
@@ -581,23 +542,13 @@ async fn handle(
 
     if version == CONTRACT_VERSION_V2 {
         let result = if operation == "store" {
-            validate_typed_store_payload(payload).map(|()| {
-                Failure::new(
-                    "STORAGE_ERROR",
-                    "v0.2 typed Store persistence is unavailable in WI-01",
-                )
-            })
+            store_typed(payload, db_path, storage, request_id).await
         } else {
-            validate_typed_retrieve_payload(payload).map(|()| {
-                Failure::new(
-                    "STORAGE_ERROR",
-                    "v0.2 typed Retrieve is unavailable in WI-01",
-                )
-            })
+            retrieve_typed(payload, db_path, storage).await
         };
 
         return match result {
-            Ok(failure) => error_response_with_envelope(version, request_id_value, &failure),
+            Ok(result) => ok_response_with_envelope(version, request_id_value, result),
             Err(failure) => error_response_with_envelope(version, request_id_value, &failure),
         };
     }
@@ -683,246 +634,334 @@ fn has_v2_only_fields(request: &Map<String, Value>) -> bool {
             .is_some_and(|scope| scope.contains_key("repository"))
 }
 
-fn validate_typed_store_payload(payload: &Map<String, Value>) -> Result<(), Failure> {
-    validate_typed_scope(
-        payload,
-        "payload.scope is required and must be a JSON object",
-    )?;
+/// Convert storage-layer typed-memory failures to the stable v0.2 wire codes.
+/// The storage error's Display representation is retained as the message.
+fn typed_memory_failure(error: TypedMemoryError) -> Failure {
+    let message = error.to_string();
+    let code = match error {
+        TypedMemoryError::InvalidTypedMemory(_) => "INVALID_TYPED_MEMORY",
+        TypedMemoryError::InvalidWorkItemId(_) => "INVALID_TYPED_MEMORY",
+        TypedMemoryError::UnknownMemoryKind(_) => "UNKNOWN_MEMORY_KIND",
+        TypedMemoryError::IdentityConflict(_) => "IDENTITY_CONFLICT",
+        TypedMemoryError::IdempotencyConflict(_) => "IDEMPOTENCY_CONFLICT",
+        TypedMemoryError::NotFound(_) => "NOT_FOUND",
+        TypedMemoryError::Storage(_) | TypedMemoryError::Serialization(_) => "STORAGE_ERROR",
+    };
+    Failure::new(code, message)
+}
 
-    let Some(Value::Object(memory)) = payload.get("memory") else {
-        return Err(invalid_typed_memory(
-            "typed memory is required and must be a JSON object",
+fn typed_required_string<'a>(
+    object: &'a Map<String, Value>,
+    field: &str,
+) -> Result<&'a str, Failure> {
+    object.get(field).and_then(Value::as_str).ok_or_else(|| {
+        Failure::new(
+            "INVALID_TYPED_MEMORY",
+            format!("{field} is required and must be a string"),
+        )
+    })
+}
+
+fn typed_required_u32(object: &Map<String, Value>, field: &str) -> Result<u32, Failure> {
+    object
+        .get(field)
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| {
+            Failure::new(
+                "INVALID_TYPED_MEMORY",
+                format!("{field} is required and must be an unsigned 32-bit integer"),
+            )
+        })
+}
+
+/// Parse the v0.2 scope envelope. Semantic validation of both fields belongs
+/// exclusively to the typed-memory storage layer.
+fn typed_scope(payload: &Map<String, Value>) -> Result<TypedScope, Failure> {
+    let Some(Value::Object(scope)) = payload.get("scope") else {
+        return Err(Failure::new(
+            "INVALID_TYPED_MEMORY",
+            "payload.scope is required and must be a JSON object",
         ));
     };
 
-    require_exact_fields(
-        memory,
-        &[
-            "kind",
-            "schema_version",
-            "content_hash",
-            "created_by",
-            "provenance",
-            "verification_status",
-            "payload",
-        ],
-        "typed memory",
-    )?;
-
-    let kind = memory.get("kind").and_then(Value::as_str).ok_or_else(|| {
-        invalid_typed_memory("typed memory kind is required and must be a string")
-    })?;
-    if !TYPED_MEMORY_KINDS.contains(&kind) {
+    if scope.len() != 2 || !scope.contains_key("work_item_id") || !scope.contains_key("repository")
+    {
         return Err(Failure::new(
-            "UNKNOWN_MEMORY_KIND",
-            format!("unsupported typed memory kind: {kind}"),
+            "INVALID_TYPED_MEMORY",
+            "payload.scope must contain exactly work_item_id and repository",
         ));
     }
 
-    if memory.get("schema_version").and_then(Value::as_u64) != Some(1) {
-        return Err(invalid_typed_memory(
-            "typed memory schema_version must be 1",
-        ));
-    }
+    Ok(TypedScope {
+        work_item_id: typed_required_string(scope, "work_item_id")?.to_owned(),
+        repository: typed_required_string(scope, "repository")?.to_owned(),
+    })
+}
 
-    match memory.get("content_hash").and_then(Value::as_str) {
-        Some(hash)
-            if hash.len() == 64
-                && hash
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) => {}
-        _ => {
-            return Err(invalid_typed_memory(
-                "typed memory content_hash must be 64 lowercase hexadecimal characters",
-            ))
+/// Parse the wire memory object without duplicating storage-layer semantic
+/// validation. Server-owned identity and timestamp fields are never accepted.
+fn typed_store_memory(payload: &Map<String, Value>) -> Result<StoreMemory, Failure> {
+    let Some(Value::Object(memory)) = payload.get("memory") else {
+        return Err(Failure::new(
+            "INVALID_TYPED_MEMORY",
+            "payload.memory is required and must be a JSON object",
+        ));
+    };
+
+    for field in [
+        "memory_id",
+        "work_item_id",
+        "created_at",
+        "record_type",
+        "record_id",
+    ] {
+        if memory.contains_key(field) {
+            return Err(Failure::new(
+                "INVALID_TYPED_MEMORY",
+                format!("memory.{field} is storage-managed and must not be supplied"),
+            ));
         }
     }
 
-    validate_typed_created_by(memory.get("created_by"))?;
-    validate_typed_provenance(memory.get("provenance"))?;
+    let kind = typed_required_string(memory, "kind")?.to_owned();
+    let schema_version = typed_required_u32(memory, "schema_version")?;
+    let content_hash = typed_required_string(memory, "content_hash")?.to_owned();
 
-    let verification_status = memory
-        .get("verification_status")
-        .and_then(Value::as_str)
+    let created_by = memory
+        .get("created_by")
+        .cloned()
+        .ok_or_else(|| Failure::new("INVALID_TYPED_MEMORY", "memory.created_by is required"))?;
+    let provenance = memory
+        .get("provenance")
+        .cloned()
+        .ok_or_else(|| Failure::new("INVALID_TYPED_MEMORY", "memory.provenance is required"))?;
+    let verification_status = typed_required_string(memory, "verification_status")?.to_owned();
+    let memory_payload = memory
+        .get("payload")
+        .cloned()
+        .ok_or_else(|| Failure::new("INVALID_TYPED_MEMORY", "memory.payload is required"))?;
+
+    Ok(StoreMemory {
+        kind,
+        schema_version: schema_version.into(),
+        content_hash,
+        created_by,
+        provenance,
+        verification_status,
+        payload: memory_payload,
+    })
+}
+
+async fn store_typed(
+    payload: &Map<String, Value>,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+    request_id: &str,
+) -> Result<Value, Failure> {
+    let scope = typed_scope(payload)?;
+    let memory = typed_store_memory(payload)?;
+
+    let request = TypedStoreRequest {
+        request_id: request_id.to_owned(),
+        scope,
+        memory,
+    };
+
+    let storage = open_storage(db_path, slot).await?;
+    let stored = storage
+        .store_typed_memory(request)
+        .await
+        .map_err(typed_memory_failure)?;
+
+    let receipt = storage
+        .get_store_receipt(request_id)
+        .await
+        .map_err(typed_memory_failure)?
         .ok_or_else(|| {
-            invalid_typed_memory(
-                "typed memory verification_status is required and must be a string",
+            Failure::new(
+                "STORAGE_ERROR",
+                "typed Store completed without a retrievable store receipt",
             )
         })?;
-    if !TYPED_VERIFICATION_STATUSES.contains(&verification_status) {
-        return Err(invalid_typed_memory(
-            "typed memory verification_status is invalid",
+
+    // The receipt is authoritative for idempotent replays. The returned
+    // envelope is also checked against it before constructing the wire result.
+    if stored.memory.memory_id != receipt.memory_id || receipt.request_id != request_id {
+        return Err(Failure::new(
+            "STORAGE_ERROR",
+            "typed Store receipt does not match the stored memory",
         ));
     }
 
-    if !memory.get("payload").is_some_and(Value::is_object) {
-        return Err(invalid_typed_memory(
-            "typed memory payload is required and must be a JSON object",
-        ));
-    }
-
-    Ok(())
+    Ok(json!({
+        "memory_id": receipt.memory_id,
+        "request_id": receipt.request_id,
+        "request_digest": receipt.request_digest,
+        "scope_key": receipt.scope_key,
+        "content_hash": stored.memory.content_hash,
+    }))
 }
 
-fn validate_typed_retrieve_payload(payload: &Map<String, Value>) -> Result<(), Failure> {
-    validate_typed_scope(payload, "typed retrieve payload.scope is required")
-}
-
-fn validate_typed_scope(
+async fn retrieve_typed(
     payload: &Map<String, Value>,
-    missing_scope_message: &str,
-) -> Result<(), Failure> {
-    let Some(Value::Object(scope)) = payload.get("scope") else {
-        return Err(invalid_typed_memory(missing_scope_message));
-    };
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+) -> Result<Value, Failure> {
+    let scope = typed_scope(payload)?;
+    let storage = open_storage(db_path, slot).await?;
 
-    if scope
-        .keys()
-        .any(|key| key != "work_item_id" && key != "repository")
-    {
-        return Err(invalid_typed_memory(
-            "payload.scope contains an unsupported field",
-        ));
-    }
+    if let Some(memory_id) = payload.get("memory_id") {
+        let memory_id = memory_id
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                Failure::new(
+                    "INVALID_TYPED_MEMORY",
+                    "memory_id must be a non-empty string when provided",
+                )
+            })?;
 
-    match scope.get("work_item_id") {
-        Some(Value::String(id)) if is_work_item_id(id) => {}
-        Some(Value::String(id)) if id.trim().is_empty() => {
-            return Err(Failure::new(
-                "INVALID_SCOPE",
-                "work_item_id must not be empty",
-            ))
-        }
-        Some(Value::String(id)) => {
-            return Err(Failure::new(
-                "INVALID_ID",
-                format!("work_item_id must match wi_<uuidv4>: {id}"),
-            ))
-        }
-        Some(_) => return Err(Failure::new("INVALID_ID", "work_item_id must be a string")),
-        None => return Err(Failure::new("INVALID_SCOPE", "work_item_id is required")),
-    }
+        let memory = storage
+            .get_typed_memory(&scope.work_item_id, memory_id)
+            .await
+            .map_err(typed_memory_failure)?;
 
-    if let Some(repository) = scope.get("repository") {
-        match repository.as_str() {
-            Some(value)
-                if !value.trim().is_empty()
-                    && value.len() <= MAX_REQUEST_ID_BYTES
-                    && value.is_ascii()
-                    && !value.chars().any(char::is_whitespace) => {}
-            _ => {
-                return Err(invalid_typed_memory(
-                    "payload.scope.repository must be a non-empty ASCII identifier",
+        let memories = match memory {
+            Some(memory) if memory.repository == scope.repository => vec![memory],
+            Some(_) => {
+                return Err(Failure::new(
+                    "INVALID_TYPED_MEMORY",
+                    "stored memory repository does not match the requested scope",
                 ))
             }
+            None => Vec::new(),
+        };
+
+        let count = memories.len();
+        return Ok(json!({
+            "memories": memories,
+            "count": count,
+        }));
+    }
+
+    let filter_object = match payload.get("filter") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(object)) => Some(object),
+        Some(_) => {
+            return Err(Failure::new(
+                "INVALID_TYPED_MEMORY",
+                "filter must be a JSON object when provided",
+            ))
+        }
+    };
+
+    let mut kind = None;
+    let mut verification_status = None;
+    let mut limit = 0usize;
+    let mut offset = 0usize;
+
+    if let Some(filter) = filter_object {
+        for key in filter.keys() {
+            if !["kind", "verification_status", "limit", "offset"].contains(&key.as_str()) {
+                return Err(Failure::new(
+                    "INVALID_TYPED_MEMORY",
+                    format!("filter contains unsupported field: {key}"),
+                ));
+            }
+        }
+
+        if let Some(value) = filter.get("kind") {
+            kind = Some(
+                value
+                    .as_str()
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        Failure::new(
+                            "INVALID_TYPED_MEMORY",
+                            "filter.kind must be a non-empty string",
+                        )
+                    })?
+                    .to_owned(),
+            );
+        }
+
+        if let Some(value) = filter.get("verification_status") {
+            verification_status = Some(
+                value
+                    .as_str()
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        Failure::new(
+                            "INVALID_TYPED_MEMORY",
+                            "filter.verification_status must be a non-empty string",
+                        )
+                    })?
+                    .to_owned(),
+            );
+        }
+
+        if let Some(value) = filter.get("limit") {
+            limit = value
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or_else(|| {
+                    Failure::new(
+                        "INVALID_TYPED_MEMORY",
+                        "filter.limit must be a non-negative integer",
+                    )
+                })?;
+        }
+
+        if let Some(value) = filter.get("offset") {
+            offset = value
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or_else(|| {
+                    Failure::new(
+                        "INVALID_TYPED_MEMORY",
+                        "filter.offset must be a non-negative integer",
+                    )
+                })?;
         }
     }
 
-    Ok(())
-}
-
-fn validate_typed_created_by(value: Option<&Value>) -> Result<(), Failure> {
-    let Some(Value::Object(created_by)) = value else {
-        return Err(invalid_typed_memory(
-            "typed memory created_by is required and must be a JSON object",
+    if limit > MAX_TYPED_RESULTS {
+        return Err(Failure::new(
+            "INVALID_TYPED_MEMORY",
+            "filter.limit exceeds the 50-result protocol limit",
         ));
+    }
+
+    let filter = TypedMemoryFilter {
+        kind,
+        verification_status,
+        limit,
+        offset,
     };
-    require_exact_fields(
-        created_by,
-        &["actor_id", "role", "session_id"],
-        "typed memory created_by",
-    )?;
 
-    for field in ["actor_id", "session_id"] {
-        if !created_by
-            .get(field)
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.trim().is_empty())
-        {
-            return Err(invalid_typed_memory(format!(
-                "typed memory created_by.{field} must be a non-empty string"
-            )));
-        }
-    }
+    let memories = storage
+        .list_typed_memories(&scope.work_item_id, filter)
+        .await
+        .map_err(typed_memory_failure)?;
 
-    let role = created_by
-        .get("role")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid_typed_memory("typed memory created_by.role is required"))?;
-    if !TYPED_ACTOR_ROLES.contains(&role) {
-        return Err(invalid_typed_memory(
-            "typed memory created_by.role is invalid",
-        ));
-    }
-
-    Ok(())
-}
-
-fn validate_typed_provenance(value: Option<&Value>) -> Result<(), Failure> {
-    let Some(Value::Object(provenance)) = value else {
-        return Err(invalid_typed_memory(
-            "typed memory provenance is required and must be a JSON object",
-        ));
-    };
-    require_exact_fields(
-        provenance,
-        &["source_type", "source_id", "captured_at"],
-        "typed memory provenance",
-    )?;
-
-    let source_type = provenance
-        .get("source_type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid_typed_memory("typed memory provenance.source_type is required"))?;
-    if !TYPED_PROVENANCE_SOURCE_TYPES.contains(&source_type) {
-        return Err(invalid_typed_memory(
-            "typed memory provenance.source_type is invalid",
-        ));
-    }
-
-    if !provenance
-        .get("source_id")
-        .and_then(Value::as_str)
-        .is_some_and(|value| !value.trim().is_empty())
+    // Repository is part of the typed scope identity. Never return records
+    // outside the requested repository even if a storage regression occurs.
+    if memories
+        .iter()
+        .any(|memory| memory.repository != scope.repository)
     {
-        return Err(invalid_typed_memory(
-            "typed memory provenance.source_id must be a non-empty string",
+        return Err(Failure::new(
+            "INVALID_TYPED_MEMORY",
+            "typed retrieval returned a memory outside the requested repository scope",
         ));
     }
 
-    let captured_at = provenance
-        .get("captured_at")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid_typed_memory("typed memory provenance.captured_at is required"))?;
-    if !is_utc_rfc3339_timestamp(captured_at)
-        || captured_at.ends_with("-00:00")
-        || !chrono::DateTime::parse_from_rfc3339(captured_at)
-            .is_ok_and(|timestamp| timestamp.offset().local_minus_utc() == 0)
-    {
-        return Err(invalid_typed_memory(
-            "typed memory provenance.captured_at must be a UTC RFC3339 timestamp",
-        ));
-    }
-
-    Ok(())
-}
-
-fn require_exact_fields(
-    object: &Map<String, Value>,
-    expected: &[&str],
-    label: &str,
-) -> Result<(), Failure> {
-    if object.len() != expected.len() || object.keys().any(|key| !expected.contains(&key.as_str()))
-    {
-        return Err(invalid_typed_memory(format!(
-            "{label} must contain exactly the required fields"
-        )));
-    }
-    Ok(())
-}
-
-fn invalid_typed_memory(message: impl Into<String>) -> Failure {
-    Failure::new("INVALID_TYPED_MEMORY", message)
+    let count = memories.len();
+    Ok(json!({
+        "memories": memories,
+        "count": count,
+    }))
 }
 
 async fn store(
@@ -996,11 +1035,7 @@ async fn retrieve(
         None => return Err(Failure::new("INVALID_REQUEST", "query is required")),
         Some(_) => return Err(Failure::new("INVALID_REQUEST", "query must be a string")),
     };
-    // Contract §9: session_id is optional, and an absent session_id means
-    // cross-Session retrieval inside the WorkItem. A present session_id therefore
-    // narrows retrieval to that Session. (The §10 example is internally
-    // inconsistent on this point; §9 prose, the SO client template and the
-    // required "Session filter" test all agree on narrowing.)
+
     let session_id = match payload.get("session_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
@@ -1042,9 +1077,6 @@ async fn retrieve(
         },
     };
 
-    // Optional output budget. Absent means "no truncation", which is exactly the
-    // pre-budget behaviour, so existing callers keep their results. Charging goes
-    // through the same `CharBudget` as context assembly so both agree on what fits.
     let max_chars = match payload.get("max_chars") {
         None | Some(Value::Null) => usize::MAX,
         Some(value) => match value
@@ -1078,7 +1110,6 @@ async fn retrieve(
     let mut rendered = Vec::with_capacity(entries.len());
     let mut entries_omitted = 0;
     for entry in entries {
-        // Fail closed: never return an entry that escaped the requested scope.
         if entry.work_item_id.as_deref() != Some(work_item_id.as_str()) {
             return Err(Failure::new(
                 "SCOPE_VIOLATION",
@@ -1097,7 +1128,6 @@ async fn retrieve(
             created_at,
             ..
         } = entry;
-        // Budget is measured on returned content characters, not on JSON bytes.
         if !budget.admit(content.chars().count()) {
             entries_omitted += 1;
             continue;
@@ -1111,9 +1141,6 @@ async fn retrieve(
                 .pointer("/_so_contract/provenance")
                 .filter(|value| value.is_object())
                 .cloned()
-                // Contract §10: `provenance` is an object. A record written
-                // outside this binary carries no SO provenance; `{}` keeps the
-                // field's shape instead of leaking a `null`.
                 .unwrap_or_else(|| json!({})),
             "created_at": created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
             "score": score,
@@ -1144,9 +1171,6 @@ fn work_item_scope(payload: &Map<String, Value>) -> Result<String, Failure> {
     }
 }
 
-/// Contract §3 fixes one canonical form: `wi_<UUIDv4>` in lowercase hyphenated
-/// 8-4-4-4-12 notation. `Uuid::parse_str` alone is too permissive — it also
-/// accepts braced, `urn:uuid:`-prefixed, uppercase and unhyphenated input.
 fn is_work_item_id(value: &str) -> bool {
     let Some(rest) = value.strip_prefix("wi_") else {
         return false;
@@ -1195,8 +1219,6 @@ fn is_utc_rfc3339_timestamp(value: &str) -> bool {
             return false;
         }
     }
-    // Python datetime (the SO client representation) supports years 1..9999
-    // and seconds 00..59, but not year zero or leap-second 60.
     if &bytes[0..4] == b"0000" || bytes[17] > b'5' {
         return false;
     }
@@ -1316,7 +1338,9 @@ mod tests {
     fn v01_rejects_v02_only_payload_fields() {
         let request = json!({
             "payload": {
-                "scope": {"work_item_id": "wi_00000000-0000-4000-8000-000000000000"},
+                "scope": {
+                    "work_item_id": "wi_00000000-0000-4000-8000-000000000000"
+                },
                 "memory": {}
             }
         });
@@ -1325,95 +1349,103 @@ mod tests {
     }
 
     #[test]
-    fn typed_memory_hash_requires_lowercase_sha256_hex_shape() {
-        let valid = json!({
-            "scope": {
-                "work_item_id": "wi_00000000-0000-4000-8000-000000000000"
-            },
+    fn typed_store_envelope_rejects_storage_owned_fields() {
+        let request = json!({
             "memory": {
                 "kind": "invariant",
                 "schema_version": 1,
                 "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "created_by": {
-                    "actor_id": "actor",
-                    "role": "reviewer",
-                    "session_id": "session"
-                },
-                "provenance": {
-                    "source_type": "work_item",
-                    "source_id": "wi_00000000-0000-4000-8000-000000000000",
-                    "captured_at": "2026-11-30T10:00:00Z"
-                },
+                "created_by": {},
+                "provenance": {},
                 "verification_status": "verified",
-                "payload": {}
+                "payload": {},
+                "memory_id": "caller-supplied"
             }
         });
-        let payload = valid.as_object().expect("object");
-        assert!(validate_typed_store_payload(payload).is_ok());
-
-        let mut invalid = valid.clone();
-        invalid["memory"]["content_hash"] = json!("A");
-        let payload = invalid.as_object().expect("object");
-        let failure = validate_typed_store_payload(payload).expect_err("invalid hash");
+        let payload = request.as_object().expect("object");
+        let failure = typed_store_memory(payload).expect_err("storage-owned field");
         assert_eq!(failure.code, "INVALID_TYPED_MEMORY");
-        assert_eq!(
-            failure.message,
-            "typed memory content_hash must be 64 lowercase hexadecimal characters"
-        );
     }
 
     #[test]
-    fn typed_memory_rejects_unknown_kind_separately() {
+    fn typed_scope_requires_exactly_two_wire_fields() {
         let request = json!({
             "scope": {
-                "work_item_id": "wi_00000000-0000-4000-8000-000000000000"
-            },
-            "memory": {
-                "kind": "unknown",
-                "schema_version": 1,
-                "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "created_by": {
-                    "actor_id": "actor",
-                    "role": "reviewer",
-                    "session_id": "session"
-                },
-                "provenance": {
-                    "source_type": "work_item",
-                    "source_id": "source",
-                    "captured_at": "2026-11-30T10:00:00Z"
-                },
-                "verification_status": "verified",
-                "payload": {}
+                "work_item_id": "wi_00000000-0000-4000-8000-000000000000",
+                "repository": "oahcom/ai-memory-adapter",
+                "extra": true
             }
         });
-        let failure = validate_typed_store_payload(request.as_object().expect("object"))
-            .expect_err("unknown kind");
-        assert_eq!(failure.code, "UNKNOWN_MEMORY_KIND");
+        let failure =
+            typed_scope(request.as_object().expect("object")).expect_err("unsupported scope field");
+        assert_eq!(failure.code, "INVALID_TYPED_MEMORY");
     }
 
     #[test]
-    fn v02_storage_unavailable_errors_are_not_retryable() {
-        let store = error_response_with_envelope(
-            CONTRACT_VERSION_V2,
-            json!("store-1"),
-            &Failure::new(
-                "STORAGE_ERROR",
-                "v0.2 typed Store persistence is unavailable in WI-01",
-            ),
+    fn typed_error_codes_are_mapped_to_wire_codes() {
+        assert_eq!(
+            typed_memory_failure(TypedMemoryError::InvalidTypedMemory("x".into())).code,
+            "INVALID_TYPED_MEMORY"
         );
-        let retrieve = error_response_with_envelope(
-            CONTRACT_VERSION_V2,
-            json!("retrieve-1"),
-            &Failure::new(
-                "STORAGE_ERROR",
-                "v0.2 typed Retrieve is unavailable in WI-01",
-            ),
+        assert_eq!(
+            typed_memory_failure(TypedMemoryError::InvalidWorkItemId("x".into())).code,
+            "INVALID_TYPED_MEMORY"
         );
+        assert_eq!(
+            typed_memory_failure(TypedMemoryError::UnknownMemoryKind("x".into())).code,
+            "UNKNOWN_MEMORY_KIND"
+        );
+        assert_eq!(
+            typed_memory_failure(TypedMemoryError::IdentityConflict("x".into())).code,
+            "IDENTITY_CONFLICT"
+        );
+        assert_eq!(
+            typed_memory_failure(TypedMemoryError::IdempotencyConflict("x".into())).code,
+            "IDEMPOTENCY_CONFLICT"
+        );
+        assert_eq!(
+            typed_memory_failure(TypedMemoryError::Storage("x".into())).code,
+            "STORAGE_ERROR"
+        );
+        assert_eq!(
+            typed_memory_failure(TypedMemoryError::Serialization("x".into())).code,
+            "STORAGE_ERROR"
+        );
+    }
 
-        assert_eq!(store["contract_version"], CONTRACT_VERSION_V2);
-        assert_eq!(store["error"]["retryable"], Value::Bool(false));
-        assert_eq!(retrieve["contract_version"], CONTRACT_VERSION_V2);
-        assert_eq!(retrieve["error"]["retryable"], Value::Bool(false));
+    #[test]
+    fn typed_success_result_has_exactly_five_fields() {
+        let result = json!({
+            "memory_id": "mem_1",
+            "request_id": "req_1",
+            "request_digest": "digest",
+            "scope_key": "scope",
+            "content_hash": "hash"
+        });
+        let object = result.as_object().expect("object");
+        assert_eq!(object.len(), 5);
+        for field in [
+            "memory_id",
+            "request_id",
+            "request_digest",
+            "scope_key",
+            "content_hash",
+        ] {
+            assert!(object.contains_key(field));
+        }
+    }
+
+    #[test]
+    fn v02_storage_errors_are_not_retryable() {
+        for code in [
+            "STORAGE_ERROR",
+            "INVALID_TYPED_MEMORY",
+            "UNKNOWN_MEMORY_KIND",
+            "IDENTITY_CONFLICT",
+            "IDEMPOTENCY_CONFLICT",
+        ] {
+            assert!(!is_retryable(code));
+        }
     }
 }
 

@@ -145,18 +145,21 @@ fn error_code(response: &Value) -> &str {
 }
 
 fn typed_store_request(request_id: &str, work_item: &str) -> Value {
-    serde_json::json!({
+    use ai_memory_adapter::storage::typed_memory::{calculate_content_hash, TypedStoreRequest};
+
+    let mut request = serde_json::json!({
         "contract_version": "0.2",
         "request_id": request_id,
         "operation": "store",
         "payload": {
             "scope": {
-                "work_item_id": work_item
+                "work_item_id": work_item,
+                "repository": "oahcom/ai-memory-adapter"
             },
             "memory": {
                 "kind": "invariant",
                 "schema_version": 1,
-                "content_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
                 "created_by": {
                     "actor_id": "actor-001",
                     "role": "coordinator",
@@ -169,11 +172,30 @@ fn typed_store_request(request_id: &str, work_item: &str) -> Value {
                 },
                 "verification_status": "verified",
                 "payload": {
-                    "statement": "typed memory fixture"
+                    "invariant_id": "invariant-typed-fixture-001",
+                    "statement": "typed memory fixture",
+                    "severity": "mandatory",
+                    "authority": "owner",
+                    "status": "active",
+                    "supersedes": null
                 }
             }
         }
-    })
+    });
+
+    let typed: TypedStoreRequest = serde_json::from_value(serde_json::json!({
+        "request_id": request_id,
+        "scope": request["payload"]["scope"],
+        "memory": request["payload"]["memory"]
+    }))
+    .expect("typed store fixture must deserialize");
+
+    let content_hash = calculate_content_hash(&typed.scope, &typed.memory)
+        .expect("typed store fixture content hash must calculate");
+
+    request["payload"]["memory"]["content_hash"] = Value::String(content_hash);
+
+    request
 }
 
 fn typed_retrieve_request(request_id: &str, work_item: &str) -> Value {
@@ -183,7 +205,8 @@ fn typed_retrieve_request(request_id: &str, work_item: &str) -> Value {
         "operation": "retrieve",
         "payload": {
             "scope": {
-                "work_item_id": work_item
+                "work_item_id": work_item,
+                "repository": "oahcom/ai-memory-adapter"
             }
         }
     })
@@ -1800,21 +1823,96 @@ fn jsonl_stdout_protocol_only() {
 }
 
 #[test]
-fn v02_typed_store_reports_persistence_unavailable() {
-    let db = database_path("v02-store-unavailable");
+fn v02_typed_store_persists_record() {
+    let db = database_path("v02-store-persists");
     let _cleanup = Removal(db.clone());
-    let request = typed_store_request("v02_store_unavailable", &work_item());
+    let item = work_item();
+    let request_id = "v02_store_persists";
+
+    let request = typed_store_request(request_id, &item);
+    let expected_hash = request["payload"]["memory"]["content_hash"]
+        .as_str()
+        .expect("content_hash")
+        .to_owned();
 
     let parsed = response(&invoke(&db, &request.to_string()));
 
-    assert_error_message(
-        &parsed,
-        "STORAGE_ERROR",
-        "v0.2 typed Store persistence is unavailable in WI-01",
-    );
     assert_eq!(parsed["contract_version"], "0.2");
-    assert_eq!(parsed["request_id"], "v02_store_unavailable");
-    assert!(parsed.get("result").is_none());
+    assert_eq!(parsed["request_id"], request_id);
+    assert_eq!(parsed["ok"], Value::Bool(true));
+
+    let memory_id = parsed["result"]["memory_id"].as_str().expect("memory_id");
+
+    assert_eq!(memory_id.len(), 36);
+    assert_eq!(
+        Uuid::parse_str(memory_id)
+            .expect("memory_id must be UUID")
+            .to_string(),
+        memory_id
+    );
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    runtime.block_on(async {
+        use sqlx::Row;
+
+        let storage = SqliteStorage::open(&db).await.expect("storage must open");
+
+        let memory_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM typed_memories")
+            .fetch_one(storage.pool())
+            .await
+            .expect("count typed memories");
+
+        let receipt_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM store_receipts")
+            .fetch_one(storage.pool())
+            .await
+            .expect("count store receipts");
+
+        assert_eq!(memory_count, 1);
+        assert_eq!(receipt_count, 1);
+
+        let receipt = sqlx::query(
+            "SELECT request_id, request_digest, scope_key, memory_id
+             FROM store_receipts WHERE request_id = ?",
+        )
+        .bind(request_id)
+        .fetch_one(storage.pool())
+        .await
+        .expect("store receipt must exist");
+
+        assert_eq!(receipt.get::<String, _>("request_id"), request_id);
+        assert_eq!(receipt.get::<String, _>("memory_id"), memory_id);
+
+        for field in ["request_digest", "scope_key"] {
+            let value = receipt.get::<String, _>(field);
+            assert_eq!(value.len(), 64, "{field}");
+            assert!(
+                value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{field} must be lowercase hexadecimal"
+            );
+        }
+
+        let stored = storage
+            .get_typed_memory(&item, memory_id)
+            .await
+            .expect("typed memory lookup")
+            .expect("typed memory must exist");
+
+        assert_eq!(stored.memory_id, memory_id);
+        assert_eq!(stored.kind, "invariant");
+        assert_eq!(stored.content_hash, expected_hash);
+
+        assert_eq!(stored.content_hash.len(), 64);
+        assert!(stored
+            .content_hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    });
 }
 
 #[test]
@@ -1859,37 +1957,80 @@ fn v02_typed_store_rejects_malformed_content_hash() {
     assert_error_message(
         &rejected,
         "INVALID_TYPED_MEMORY",
-        "typed memory content_hash must be 64 lowercase hexadecimal characters",
+        "INVALID_TYPED_MEMORY: content_hash does not match the v0.2 flat preimage digest",
     );
 }
 
 #[test]
-fn v02_retrieve_reports_persistence_unavailable() {
-    let db = database_path("v02-retrieve-unavailable");
+fn v02_typed_retrieve_returns_stored_record() {
+    let db = database_path("v02-retrieve-stored");
     let _cleanup = Removal(db.clone());
     let item = work_item();
 
-    invoke(
-        &db,
-        &store_request(
-            "legacy_seed",
-            &item,
-            "legacy-session",
-            "legacy memories must not leak into v0.2",
-        ),
-    );
+    let store_request = typed_store_request("v02_retrieve_seed", &item);
+    let expected_hash = store_request["payload"]["memory"]["content_hash"]
+        .as_str()
+        .expect("content_hash")
+        .to_owned();
 
-    let request = typed_retrieve_request("v02_retrieve_unavailable", &item);
-    let parsed = response(&invoke(&db, &request.to_string()));
+    let stored = response(&invoke(&db, &store_request.to_string()));
 
-    assert_error_message(
-        &parsed,
-        "STORAGE_ERROR",
-        "v0.2 typed Retrieve is unavailable in WI-01",
-    );
-    assert_eq!(parsed["contract_version"], "0.2");
-    assert_eq!(parsed["request_id"], "v02_retrieve_unavailable");
-    assert!(parsed.get("result").is_none());
+    assert_eq!(stored["ok"], Value::Bool(true));
+    assert_eq!(stored["request_id"], "v02_retrieve_seed");
+
+    let memory_id = stored["result"]["memory_id"]
+        .as_str()
+        .expect("memory_id")
+        .to_owned();
+
+    let retrieve_request = typed_retrieve_request("v02_retrieve_stored", &item);
+
+    let retrieved = response(&invoke(&db, &retrieve_request.to_string()));
+
+    assert_eq!(retrieved["contract_version"], "0.2");
+    assert_eq!(retrieved["request_id"], "v02_retrieve_stored");
+    assert_eq!(retrieved["ok"], Value::Bool(true));
+
+    let memories = retrieved["result"]["memories"]
+        .as_array()
+        .expect("memories array");
+
+    assert_eq!(memories.len(), 1);
+    assert_eq!(memories[0]["memory_id"], memory_id);
+    assert_eq!(memories[0]["kind"], "invariant");
+    assert_eq!(memories[0]["content_hash"], expected_hash);
+
+    assert_eq!(memories[0]["content_hash"].as_str().unwrap().len(), 64);
+    assert!(memories[0]["content_hash"]
+        .as_str()
+        .unwrap()
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    runtime.block_on(async {
+        let storage = SqliteStorage::open(&db).await.expect("storage must open");
+
+        let records = storage
+            .list_typed_memories(
+                &item,
+                ai_memory_adapter::storage::typed_memory::TypedMemoryFilter {
+                    kind: Some("invariant".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list typed memories");
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].memory_id, memory_id);
+        assert_eq!(records[0].kind, "invariant");
+        assert_eq!(records[0].content_hash, expected_hash);
+    });
 }
 
 #[test]
@@ -1911,7 +2052,7 @@ fn v02_retrieve_requires_scope() {
     assert_error_message(
         &parsed,
         "INVALID_TYPED_MEMORY",
-        "typed retrieve payload.scope is required",
+        "payload.scope is required and must be a JSON object",
     );
 }
 
@@ -2032,19 +2173,15 @@ fn v01_v02_version_separation() {
         "v0.1 stored content"
     );
 
-    // Scenario 3: a valid v0.2 typed Store reaches the unavailable persistence boundary.
+    // Scenario 3: a valid v0.2 typed Store persists successfully.
     let v02_store = response(&invoke(
         &db,
         &typed_store_request("separation_v02_store", &item).to_string(),
     ));
     assert_eq!(v02_store["contract_version"], "0.2");
     assert_eq!(v02_store["request_id"], "separation_v02_store");
-    assert_error_message(
-        &v02_store,
-        "STORAGE_ERROR",
-        "v0.2 typed Store persistence is unavailable in WI-01",
-    );
-    assert!(v02_store.get("result").is_none());
+    assert_eq!(v02_store["ok"], Value::Bool(true));
+    assert!(v02_store["result"]["memory_id"].as_str().is_some());
 
     // Scenario 4: an invalid v0.2 typed envelope fails schema validation first.
     let mut invalid_typed = typed_store_request("separation_v02_invalid", &item);
@@ -2054,19 +2191,19 @@ fn v01_v02_version_separation() {
     assert_eq!(v02_invalid["request_id"], "separation_v02_invalid");
     assert_eq!(error_code(&v02_invalid), "INVALID_TYPED_MEMORY");
 
-    // Scenario 5: a valid v0.2 Retrieve reaches the unavailable retrieval boundary.
+    // Scenario 5: a valid v0.2 Retrieve returns the previously stored record.
     let v02_retrieve = response(&invoke(
         &db,
         &typed_retrieve_request("separation_v02_retrieve", &item).to_string(),
     ));
     assert_eq!(v02_retrieve["contract_version"], "0.2");
     assert_eq!(v02_retrieve["request_id"], "separation_v02_retrieve");
-    assert_error_message(
-        &v02_retrieve,
-        "STORAGE_ERROR",
-        "v0.2 typed Retrieve is unavailable in WI-01",
+    assert_eq!(v02_retrieve["ok"], Value::Bool(true));
+    assert_eq!(
+        v02_retrieve["result"]["memories"].as_array().map(Vec::len),
+        Some(1)
     );
-    assert!(v02_retrieve.get("result").is_none());
+    assert_eq!(v02_retrieve["result"]["memories"][0]["kind"], "invariant");
 
     // Scenario 6: v0.1 rejects v0.2-only fields before operation-specific processing.
     let mut v01_with_memory = serde_json::from_str::<Value>(&store_request(
@@ -2087,4 +2224,102 @@ fn v01_v02_version_separation() {
         "INVALID_REQUEST",
         "v0.1 request contains v0.2-only fields or typed-record semantics",
     );
+}
+
+#[test]
+fn v02_typed_store_is_idempotent_per_request_id() {
+    let db = database_path("v02-store-idempotent");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let request_id = "v02_store_idempotent";
+
+    let request = typed_store_request(request_id, &item);
+
+    let first = response(&invoke(&db, &request.to_string()));
+    assert_eq!(first["ok"], Value::Bool(true));
+    assert_eq!(first["request_id"], request_id);
+
+    let first_memory_id = first["result"]["memory_id"]
+        .as_str()
+        .expect("first memory_id")
+        .to_owned();
+
+    assert_eq!(first_memory_id.len(), 36);
+    assert_eq!(
+        Uuid::parse_str(&first_memory_id).expect("UUID").to_string(),
+        first_memory_id
+    );
+
+    let second = response(&invoke(&db, &request.to_string()));
+
+    assert_eq!(second["contract_version"], "0.2");
+    assert_eq!(second["request_id"], request_id);
+    assert_eq!(second["ok"], Value::Bool(true));
+
+    let second_memory_id = second["result"]["memory_id"]
+        .as_str()
+        .expect("replayed memory_id");
+
+    assert_eq!(
+        second_memory_id, first_memory_id,
+        "replaying the same request_id must return the original memory_id"
+    );
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    runtime.block_on(async {
+        use sqlx::Row;
+
+        let storage = SqliteStorage::open(&db).await.expect("storage must open");
+
+        let memory_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM typed_memories")
+            .fetch_one(storage.pool())
+            .await
+            .expect("count typed memories");
+
+        let receipt_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM store_receipts")
+            .fetch_one(storage.pool())
+            .await
+            .expect("count store receipts");
+
+        assert_eq!(
+            memory_count, 1,
+            "replay must not create a second typed memory"
+        );
+        assert_eq!(receipt_count, 1, "replay must not create a second receipt");
+
+        let receipt = sqlx::query(
+            "SELECT request_id, request_digest, scope_key, memory_id
+             FROM store_receipts WHERE request_id = ?",
+        )
+        .bind(request_id)
+        .fetch_one(storage.pool())
+        .await
+        .expect("receipt must exist");
+
+        assert_eq!(receipt.get::<String, _>("request_id"), request_id);
+        assert_eq!(receipt.get::<String, _>("memory_id"), first_memory_id);
+
+        for field in ["request_digest", "scope_key"] {
+            let value = receipt.get::<String, _>(field);
+            assert_eq!(value.len(), 64, "{field}");
+            assert!(
+                value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{field} must be lowercase hexadecimal"
+            );
+        }
+
+        let stored = storage
+            .get_typed_memory(&item, &first_memory_id)
+            .await
+            .expect("lookup")
+            .expect("original memory must remain");
+
+        assert_eq!(stored.memory_id, first_memory_id);
+    });
 }
