@@ -2,6 +2,7 @@
 
 pub mod content_hash;
 pub mod convergence;
+pub mod receipts;
 pub mod sqlite;
 mod sqlite_permissions;
 pub mod structured;

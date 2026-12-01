@@ -14,6 +14,10 @@ use uuid::Uuid;
 use super::sqlite_permissions::{prepare_database_path, secure_database_artifacts};
 use crate::adapter::{AdapterError, AdapterResult, MemoryAdapter, MemoryEntry, Query};
 use crate::context::injector::escape_context_content;
+use crate::{
+    adapter::typed::TypedStoreResult,
+    storage::receipts::{ReceiptWrite, CREATE_STORE_RECEIPTS, CREATE_TYPED_MEMORIES},
+};
 
 /// SQLite implementation of MemoryAdapter.
 /// Maximum number of candidate records fetched from the database for scoring.
@@ -830,6 +834,18 @@ async fn initialize_schema(
             .await
             .map_err(|error| AdapterError::Storage(error.to_string()))?;
 
+        // v0.2 typed Store is independent of legacy and engineering memories.
+        // Create the referenced memory table before the receipt table.
+        sqlx::query(CREATE_TYPED_MEMORIES)
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+        sqlx::query(CREATE_STORE_RECEIPTS)
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
         Ok::<(), AdapterError>(())
     }
     .await;
@@ -917,6 +933,115 @@ impl SqliteStorage {
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// Atomically persists one v0.2 typed memory and its idempotency receipt.
+    ///
+    /// `request_id` is globally unique. Reuse is accepted only when both
+    /// request_digest and scope_key match the original receipt.
+    pub async fn store_with_receipt(&self, write: ReceiptWrite) -> AdapterResult<TypedStoreResult> {
+        let mut connection = self.pool.acquire().await.map_err(storage_error)?;
+
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+        let outcome: AdapterResult<TypedStoreResult> = async {
+            let existing = sqlx::query(
+                "SELECT r.request_digest, r.scope_key, r.memory_id, m.content_hash
+                 FROM store_receipts r
+                 JOIN typed_memories m ON m.memory_id = r.memory_id
+                 WHERE r.request_id = ?",
+            )
+            .bind(&write.request_id)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            if let Some(row) = existing {
+                use sqlx::Row;
+
+                let old_digest: String = row.try_get("request_digest").map_err(storage_error)?;
+                let old_scope: String = row.try_get("scope_key").map_err(storage_error)?;
+                let old_memory_id: String = row.try_get("memory_id").map_err(storage_error)?;
+                let old_content_hash: String =
+                    row.try_get("content_hash").map_err(storage_error)?;
+
+                if old_digest != write.request_digest || old_scope != write.scope_key {
+                    return Err(AdapterError::Storage(
+                        "IDEMPOTENCY_CONFLICT: request_id is already bound to another request"
+                            .into(),
+                    ));
+                }
+
+                return Ok(TypedStoreResult {
+                    memory_id: old_memory_id,
+                    request_id: write.request_id.clone(),
+                    request_digest: old_digest,
+                    scope_key: old_scope,
+                    content_hash: old_content_hash,
+                });
+            }
+
+            let envelope_json = serde_json::to_string(&write.envelope)?;
+            let created_at = &write.envelope.created_at;
+
+            sqlx::query(
+                "INSERT INTO typed_memories
+                 (memory_id, work_item_id, repository, kind, schema_version,
+                  content_hash, created_at, envelope_json)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&write.envelope.memory_id)
+            .bind(&write.envelope.work_item_id)
+            .bind(&write.repository)
+            .bind(write.envelope.kind.as_str())
+            .bind(i64::from(write.envelope.schema_version))
+            .bind(&write.envelope.content_hash)
+            .bind(created_at)
+            .bind(envelope_json)
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            sqlx::query(
+                "INSERT INTO store_receipts
+                 (request_id, request_digest, scope_key, memory_id, created_at)
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&write.request_id)
+            .bind(&write.request_digest)
+            .bind(&write.scope_key)
+            .bind(&write.envelope.memory_id)
+            .bind(created_at)
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            Ok(TypedStoreResult {
+                memory_id: write.envelope.memory_id.clone(),
+                request_id: write.request_id.clone(),
+                request_digest: write.request_digest.clone(),
+                scope_key: write.scope_key.clone(),
+                content_hash: write.envelope.content_hash.clone(),
+            })
+        }
+        .await;
+
+        match outcome {
+            Ok(result) => {
+                sqlx::query("COMMIT")
+                    .execute(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+                Ok(result)
+            }
+            Err(error) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+                Err(error)
+            }
+        }
     }
 
     /// Persist a v0.1 memory and its request receipt atomically.

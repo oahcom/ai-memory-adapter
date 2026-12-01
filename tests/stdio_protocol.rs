@@ -12,7 +12,10 @@ use std::{
 use serde_json::Value;
 use uuid::Uuid;
 
-use ai_memory_adapter::{adapter::MemoryAdapter, storage::SqliteStorage};
+use ai_memory_adapter::{
+    adapter::{typed, MemoryAdapter},
+    storage::SqliteStorage,
+};
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_memory-stdio")
@@ -145,34 +148,43 @@ fn error_code(response: &Value) -> &str {
 }
 
 fn typed_store_request(request_id: &str, work_item: &str) -> Value {
+    let mut memory = serde_json::json!({
+        "kind": "invariant",
+        "schema_version": 1,
+        "content_hash": "0".repeat(64),
+        "created_by": {
+            "session_id": "session-001",
+            "role": "implementer"
+        },
+        "provenance": {
+            "source_id": work_item
+        },
+        "verification_status": "unverified",
+        "payload": {
+            "invariant_id": "INV-001",
+            "statement": "typed memory fixture",
+            "severity": "mandatory",
+            "authority": "owner",
+            "status": "active",
+            "supersedes": null
+        }
+    });
+
+    let input: ai_memory_adapter::adapter::typed::TypedMemoryInput =
+        serde_json::from_value(memory.clone()).expect("fixture must deserialize");
+    memory["content_hash"] = Value::String(
+        typed::content_hash(work_item, &input).expect("fixture content hash must be computable"),
+    );
+
     serde_json::json!({
         "contract_version": "0.2",
         "request_id": request_id,
         "operation": "store",
-        "payload": {
-            "scope": {
-                "work_item_id": work_item
-            },
-            "memory": {
-                "kind": "invariant",
-                "schema_version": 1,
-                "content_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-                "created_by": {
-                    "actor_id": "actor-001",
-                    "role": "coordinator",
-                    "session_id": "session-001"
-                },
-                "provenance": {
-                    "source_type": "work_item",
-                    "source_id": work_item,
-                    "captured_at": "2026-11-21T10:00:00Z"
-                },
-                "verification_status": "verified",
-                "payload": {
-                    "statement": "typed memory fixture"
-                }
-            }
-        }
+        "scope": {
+            "work_item_id": work_item,
+            "repository": "oahcom/ai-memory-adapter"
+        },
+        "memory": memory
     })
 }
 
@@ -181,10 +193,9 @@ fn typed_retrieve_request(request_id: &str, work_item: &str) -> Value {
         "contract_version": "0.2",
         "request_id": request_id,
         "operation": "retrieve",
-        "payload": {
-            "scope": {
-                "work_item_id": work_item
-            }
+        "scope": {
+            "work_item_id": work_item,
+            "repository": "oahcom/ai-memory-adapter"
         }
     })
 }
@@ -1800,21 +1811,44 @@ fn jsonl_stdout_protocol_only() {
 }
 
 #[test]
-fn v02_typed_store_reports_persistence_unavailable() {
-    let db = database_path("v02-store-unavailable");
+fn v02_typed_store_persists_typed_record() {
+    let db = database_path("v02-store-persists");
     let _cleanup = Removal(db.clone());
-    let request = typed_store_request("v02_store_unavailable", &work_item());
+    let request = typed_store_request("v02_store_ok", &work_item());
+
+    let parsed = response(&invoke(&db, &request.to_string()));
+
+    assert_eq!(parsed["ok"], Value::Bool(true), "{parsed}");
+    assert_eq!(parsed["contract_version"], "0.2");
+    assert_eq!(parsed["request_id"], "v02_store_ok");
+    assert_eq!(parsed["result"]["request_id"], "v02_store_ok");
+    assert!(parsed["result"]["memory_id"].as_str().is_some());
+    assert_eq!(
+        parsed["result"]["request_digest"].as_str().map(str::len),
+        Some(64)
+    );
+    assert_eq!(
+        parsed["result"]["scope_key"].as_str().map(str::len),
+        Some(64)
+    );
+}
+
+#[test]
+fn v02_typed_store_rejects_payload_wrapper() {
+    let db = database_path("v02-store-payload-wrapper");
+    let _cleanup = Removal(db.clone());
+    let mut request = typed_store_request("v02_wrapper", &work_item());
+    let scope = request["scope"].take();
+    let memory = request["memory"].take();
+    request["payload"] = serde_json::json!({"scope": scope, "memory": memory});
 
     let parsed = response(&invoke(&db, &request.to_string()));
 
     assert_error_message(
         &parsed,
-        "STORAGE_ERROR",
-        "v0.2 typed Store persistence is unavailable in WI-01",
+        "INVALID_REQUEST",
+        "v0.2 store uses top-level scope and memory; payload is not allowed",
     );
-    assert_eq!(parsed["contract_version"], "0.2");
-    assert_eq!(parsed["request_id"], "v02_store_unavailable");
-    assert!(parsed.get("result").is_none());
 }
 
 #[test]
@@ -1824,14 +1858,14 @@ fn v02_typed_store_rejects_invalid_envelope() {
     let item = work_item();
 
     let mut invalid_schema = typed_store_request("v02_schema_invalid", &item);
-    invalid_schema["payload"]["memory"]["schema_version"] = Value::from(2);
+    invalid_schema["memory"]["schema_version"] = Value::from(2);
     let rejected = response(&invoke(&db, &invalid_schema.to_string()));
-    assert_eq!(error_code(&rejected), "INVALID_TYPED_MEMORY");
+    assert_eq!(error_code(&rejected), "INVALID_MEMORY");
 
     let mut forbidden_field = typed_store_request("v02_forbidden_field", &item);
-    forbidden_field["payload"]["memory"]["memory_id"] = Value::String("forbidden".to_owned());
+    forbidden_field["memory"]["memory_id"] = Value::String("forbidden".to_owned());
     let rejected = response(&invoke(&db, &forbidden_field.to_string()));
-    assert_eq!(error_code(&rejected), "INVALID_TYPED_MEMORY");
+    assert_eq!(error_code(&rejected), "INVALID_MEMORY");
 }
 
 #[test]
@@ -1839,11 +1873,11 @@ fn v02_typed_store_rejects_unknown_kind() {
     let db = database_path("v02-store-unknown-kind");
     let _cleanup = Removal(db.clone());
     let mut request = typed_store_request("v02_unknown_kind", &work_item());
-    request["payload"]["memory"]["kind"] = Value::String("unknown_kind".to_owned());
+    request["memory"]["kind"] = Value::String("unknown_kind".to_owned());
 
     let rejected = response(&invoke(&db, &request.to_string()));
 
-    assert_eq!(error_code(&rejected), "UNKNOWN_MEMORY_KIND");
+    assert_eq!(error_code(&rejected), "INVALID_MEMORY");
 }
 
 #[test]
@@ -1851,21 +1885,20 @@ fn v02_typed_store_rejects_malformed_content_hash() {
     let db = database_path("v02-store-invalid-content-hash");
     let _cleanup = Removal(db.clone());
     let mut request = typed_store_request("v02_bad_hash", &work_item());
-    request["payload"]["memory"]["content_hash"] =
-        Value::String("ABCDEF-not-a-valid-hash".to_owned());
+    request["memory"]["content_hash"] = Value::String("ABCDEF-not-a-valid-hash".to_owned());
 
     let rejected = response(&invoke(&db, &request.to_string()));
 
     assert_error_message(
         &rejected,
-        "INVALID_TYPED_MEMORY",
-        "typed memory content_hash must be 64 lowercase hexadecimal characters",
+        "INVALID_MEMORY",
+        "content_hash must be 64 lowercase hexadecimal characters",
     );
 }
 
 #[test]
-fn v02_retrieve_reports_persistence_unavailable() {
-    let db = database_path("v02-retrieve-unavailable");
+fn v02_retrieve_is_an_invalid_operation() {
+    let db = database_path("v02-retrieve-invalid-operation");
     let _cleanup = Removal(db.clone());
     let item = work_item();
 
@@ -1879,40 +1912,19 @@ fn v02_retrieve_reports_persistence_unavailable() {
         ),
     );
 
-    let request = typed_retrieve_request("v02_retrieve_unavailable", &item);
-    let parsed = response(&invoke(&db, &request.to_string()));
+    let parsed = response(&invoke(
+        &db,
+        &typed_retrieve_request("v02_retrieve_unavailable", &item).to_string(),
+    ));
 
     assert_error_message(
         &parsed,
-        "STORAGE_ERROR",
-        "v0.2 typed Retrieve is unavailable in WI-01",
+        "INVALID_OPERATION",
+        "v0.2 retrieve is not implemented in the M1 Store milestone",
     );
     assert_eq!(parsed["contract_version"], "0.2");
     assert_eq!(parsed["request_id"], "v02_retrieve_unavailable");
     assert!(parsed.get("result").is_none());
-}
-
-#[test]
-fn v02_retrieve_requires_scope() {
-    let db = database_path("v02-retrieve-requires-scope");
-    let _cleanup = Removal(db.clone());
-
-    let request = serde_json::json!({
-        "contract_version": "0.2",
-        "request_id": "v02_retrieve_missing_scope",
-        "operation": "retrieve",
-        "payload": {
-            "query": "typed retrieval without scope"
-        }
-    });
-
-    let parsed = response(&invoke(&db, &request.to_string()));
-
-    assert_error_message(
-        &parsed,
-        "INVALID_TYPED_MEMORY",
-        "typed retrieve payload.scope is required",
-    );
 }
 
 #[test]
@@ -1928,8 +1940,7 @@ fn v01_rejects_v02_only_fields() {
         "v0.1 request with v0.2 memory",
     ))
     .expect("store request is JSON");
-    memory_field["payload"]["memory"] =
-        typed_store_request("fixture", &item)["payload"]["memory"].clone();
+    memory_field["memory"] = typed_store_request("fixture", &item)["memory"].clone();
 
     let rejected = response(&invoke(&db, &memory_field.to_string()));
     assert_error_message(
@@ -1945,7 +1956,7 @@ fn v01_rejects_v02_only_fields() {
         "v0.1 request with repository scope",
     ))
     .expect("store request is JSON");
-    repository_field["payload"]["scope"] = serde_json::json!({
+    repository_field["scope"] = serde_json::json!({
         "work_item_id": item,
         "repository": "oahcom/ai-memory-adapter"
     });
@@ -2032,29 +2043,25 @@ fn v01_v02_version_separation() {
         "v0.1 stored content"
     );
 
-    // Scenario 3: a valid v0.2 typed Store reaches the unavailable persistence boundary.
+    // Scenario 3: a valid v0.2 typed Store persists its own record.
     let v02_store = response(&invoke(
         &db,
         &typed_store_request("separation_v02_store", &item).to_string(),
     ));
     assert_eq!(v02_store["contract_version"], "0.2");
     assert_eq!(v02_store["request_id"], "separation_v02_store");
-    assert_error_message(
-        &v02_store,
-        "STORAGE_ERROR",
-        "v0.2 typed Store persistence is unavailable in WI-01",
-    );
-    assert!(v02_store.get("result").is_none());
+    assert_eq!(v02_store["ok"], Value::Bool(true), "{v02_store}");
+    assert!(v02_store["result"]["memory_id"].as_str().is_some());
 
-    // Scenario 4: an invalid v0.2 typed envelope fails schema validation first.
+    // Scenario 4: an invalid v0.2 typed envelope fails validation first.
     let mut invalid_typed = typed_store_request("separation_v02_invalid", &item);
-    invalid_typed["payload"]["memory"]["schema_version"] = Value::from(2);
+    invalid_typed["memory"]["schema_version"] = Value::from(2);
     let v02_invalid = response(&invoke(&db, &invalid_typed.to_string()));
     assert_eq!(v02_invalid["contract_version"], "0.2");
     assert_eq!(v02_invalid["request_id"], "separation_v02_invalid");
-    assert_eq!(error_code(&v02_invalid), "INVALID_TYPED_MEMORY");
+    assert_eq!(error_code(&v02_invalid), "INVALID_MEMORY");
 
-    // Scenario 5: a valid v0.2 Retrieve reaches the unavailable retrieval boundary.
+    // Scenario 5: v0.2 Retrieve is not part of the M1 Store milestone.
     let v02_retrieve = response(&invoke(
         &db,
         &typed_retrieve_request("separation_v02_retrieve", &item).to_string(),
@@ -2063,8 +2070,8 @@ fn v01_v02_version_separation() {
     assert_eq!(v02_retrieve["request_id"], "separation_v02_retrieve");
     assert_error_message(
         &v02_retrieve,
-        "STORAGE_ERROR",
-        "v0.2 typed Retrieve is unavailable in WI-01",
+        "INVALID_OPERATION",
+        "v0.2 retrieve is not implemented in the M1 Store milestone",
     );
     assert!(v02_retrieve.get("result").is_none());
 
@@ -2076,8 +2083,7 @@ fn v01_v02_version_separation() {
         "must be rejected",
     ))
     .expect("store request is JSON");
-    v01_with_memory["payload"]["memory"] =
-        typed_store_request("fixture", &item)["payload"]["memory"].clone();
+    v01_with_memory["memory"] = typed_store_request("fixture", &item)["memory"].clone();
 
     let v01_rejected = response(&invoke(&db, &v01_with_memory.to_string()));
     assert_eq!(v01_rejected["contract_version"], "0.1");
