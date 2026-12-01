@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 pub const SCHEMA_VERSION: u64 = 1;
 pub const MAX_FIX_ROUNDS: u64 = 3;
 pub const REPEATED_FINGERPRINT_LIMIT: u64 = 2;
+pub const STAGNANT_REVIEW_ROUNDS_LIMIT: u64 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
@@ -80,6 +81,13 @@ impl DefectVector {
         next.ci_failures <= self.ci_failures
             && next.blockers <= self.blockers
             && next.majors <= self.majors
+    }
+
+    pub fn strictly_decreases(self, next: Self) -> bool {
+        self.non_increasing(next)
+            && (next.ci_failures < self.ci_failures
+                || next.blockers < self.blockers
+                || next.majors < self.majors)
     }
 
     pub fn is_zero(self) -> bool {
@@ -270,12 +278,93 @@ fn validate_rotation(event: &Value) -> Result<(), Verdict> {
     Ok(())
 }
 
+fn validate_review_statuses(event: &Value, frozen: &BTreeSet<String>) -> Result<(), Verdict> {
+    let Some(value) = event.get("finding_statuses") else {
+        return Ok(());
+    };
+
+    let statuses = value
+        .as_array()
+        .ok_or_else(|| Verdict::incomplete("REVIEW_STATUS_INVALID"))?;
+    let mut seen = BTreeSet::new();
+
+    for status in statuses {
+        let finding_identity = field(status, "identity")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| Verdict::incomplete("REVIEW_STATUS_INVALID"))?;
+        let state =
+            field(status, "status").ok_or_else(|| Verdict::incomplete("REVIEW_STATUS_INVALID"))?;
+
+        if !matches!(state, "FIXED" | "NOT_FIXED" | "REGRESSED") {
+            return Err(Verdict::violation("REVIEW_STATUS_INVALID"));
+        }
+
+        if !frozen.contains(finding_identity) {
+            return Err(Verdict::violation("REVIEW_STATUS_OUTSIDE_FROZEN_SET"));
+        }
+
+        if !seen.insert(finding_identity.to_owned()) {
+            return Err(Verdict::violation("REVIEW_STATUS_DUPLICATE"));
+        }
+
+        if state == "REGRESSED" {
+            return Err(Verdict::violation("NEW_REGRESSION_DETECTED"));
+        }
+    }
+
+    if seen != *frozen {
+        return Err(Verdict::incomplete("REVIEW_STATUS_MISSING"));
+    }
+
+    Ok(())
+}
+
+fn validate_new_findings(event: &Value) -> Result<(), Verdict> {
+    let Some(value) = event.get("new_findings") else {
+        return Ok(());
+    };
+
+    let findings = value
+        .as_array()
+        .ok_or_else(|| Verdict::incomplete("NEW_FINDINGS_INVALID"))?;
+
+    if findings.is_empty() {
+        return Ok(());
+    }
+
+    // New findings are deliberately not merged into the frozen baseline.
+    Err(Verdict::action(
+        "OPEN_NEW_WORK_ITEM",
+        "NEW_FINDING_REQUIRES_NEW_WORK_ITEM",
+    ))
+}
+
+fn validate_regressions(event: &Value) -> Result<(), Verdict> {
+    let Some(value) = event.get("regressions") else {
+        return Ok(());
+    };
+
+    let regressions = value
+        .as_array()
+        .ok_or_else(|| Verdict::incomplete("REGRESSION_EVIDENCE_INVALID"))?;
+
+    if !regressions.is_empty() {
+        return Err(Verdict::violation("NEW_REGRESSION_DETECTED"));
+    }
+
+    Ok(())
+}
+
 #[derive(Default)]
 struct EvaluationState {
     state: String,
     previous_vector: Option<DefectVector>,
+    previous_review_vector: Option<DefectVector>,
+    stagnant_review_rounds: u64,
     frozen_identities: Option<BTreeSet<String>>,
     frozen_paths: BTreeSet<String>,
+    frozen_head_sha: Option<String>,
+    freeze_event_id: Option<String>,
     previous_fix_round: u64,
     previous_fingerprint: Option<(u64, String)>,
     previous_event_id: Option<String>,
@@ -292,7 +381,7 @@ impl EvaluationState {
     }
 
     fn process(&mut self, event: &Value) -> Result<(), Verdict> {
-        // Priority: evidence completeness, structural violations, then convergence breakers before generic regression.
+        // Priority: evidence completeness, structural violations, then convergence breakers.
         validate_event_shape(event)?;
 
         let from = field(event, "from").unwrap();
@@ -340,6 +429,43 @@ impl EvaluationState {
                 .collect();
 
             self.frozen_identities = Some(identities);
+
+            // Optional fields preserve compatibility with pre-v1.1 gate documents.
+            self.frozen_head_sha = field(event, "head_sha").map(str::to_owned);
+            self.freeze_event_id = field(event, "event_id")
+                .or_else(|| field(event, "freeze_event_id"))
+                .map(str::to_owned);
+        } else if to == "BOUNDED_FIX" {
+            if event.get("frozen_findings").is_some()
+                || event.get("frozen_findings_sha256").is_some()
+            {
+                let supplied = event
+                    .get("frozen_findings")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| Verdict::violation("FROZEN_FINDINGS_REPLACED"))?;
+                let supplied_identities = validate_findings(supplied)
+                    .map_err(|_| Verdict::violation("FROZEN_FINDINGS_REPLACED"))?;
+                let supplied_hash = findings_hash(supplied)
+                    .ok_or_else(|| Verdict::violation("FROZEN_FINDINGS_REPLACED"))?;
+
+                if Some(&supplied_identities) != self.frozen_identities.as_ref()
+                    || field(event, "frozen_findings_sha256") != Some(supplied_hash.as_str())
+                {
+                    return Err(Verdict::violation("FROZEN_FINDINGS_REPLACED"));
+                }
+
+                if let Some(expected_id) = self.freeze_event_id.as_deref() {
+                    if field(event, "freeze_event_id") != Some(expected_id) {
+                        return Err(Verdict::violation("FROZEN_FINDINGS_REPLACED"));
+                    }
+                }
+            }
+
+            if let Some(expected_head) = self.frozen_head_sha.as_deref() {
+                if field(event, "frozen_head_sha") != Some(expected_head) {
+                    return Err(Verdict::violation("FROZEN_HEAD_MISMATCH"));
+                }
+            }
         }
 
         if let Some(frozen) = &self.frozen_identities {
@@ -359,6 +485,15 @@ impl EvaluationState {
                 if !self.frozen_paths.contains(path) {
                     return Err(Verdict::violation("FROZEN_SCOPE_EXPANSION"));
                 }
+            }
+        }
+
+        validate_new_findings(event)?;
+        validate_regressions(event)?;
+
+        if to == "INDEPENDENT_REVIEW" {
+            if let Some(frozen) = &self.frozen_identities {
+                validate_review_statuses(event, frozen)?;
             }
         }
 
@@ -420,7 +555,9 @@ impl EvaluationState {
                 let vector = DefectVector::from_event(event)
                     .ok_or_else(|| Verdict::incomplete("DEFECT_VECTOR_INVALID"))?;
 
-                if vector.has_major_debt() {
+                if vector.has_major_debt()
+                    && self.stagnant_review_rounds < STAGNANT_REVIEW_ROUNDS_LIMIT.saturating_sub(1)
+                {
                     validate_escalation(event)?;
                     self.pending_action = Some("ESCALATE_SPLIT");
                 }
@@ -443,6 +580,31 @@ impl EvaluationState {
                     return Err(Verdict::violation("DEFECT_VECTOR_REGRESSION"));
                 }
             }
+        }
+
+        if to == "BOUNDED_FIX"
+            && self.frozen_identities.is_some()
+            && self.previous_review_vector.is_none()
+        {
+            self.previous_review_vector = Some(vector);
+        }
+
+        if to == "INDEPENDENT_REVIEW" && self.frozen_identities.is_some() {
+            if let Some(previous_review) = self.previous_review_vector {
+                if vector == previous_review {
+                    self.stagnant_review_rounds = self.stagnant_review_rounds.saturating_add(1);
+                } else if previous_review.strictly_decreases(vector) {
+                    self.stagnant_review_rounds = 0;
+                } else {
+                    return Err(Verdict::violation("DEFECT_VECTOR_REGRESSION"));
+                }
+
+                if self.stagnant_review_rounds >= STAGNANT_REVIEW_ROUNDS_LIMIT {
+                    self.pending_action = Some("CHANGE_STRATEGY");
+                }
+            }
+
+            self.previous_review_vector = Some(vector);
         }
 
         self.previous_vector = Some(vector);

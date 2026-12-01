@@ -38,6 +38,8 @@ const FAILURE_CONCLUSIONS: [&str; 6] = [
     "stale",
 ];
 
+const FINDING_STATUSES: [&str; 3] = ["FIXED", "NOT_FIXED", "REGRESSED"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntakeError {
     Invalid(String),
@@ -832,6 +834,188 @@ fn validate_reviews(
     Ok(())
 }
 
+// `STATUS: FIXED|NOT_FIXED|REGRESSED` is accepted only when the record also
+// identifies a finding and a positive round. No inferred round is permitted.
+fn body_marker(body: &str, key: &str) -> Option<String> {
+    body.lines().find_map(|line| {
+        let (marker, value) = line.trim().split_once(':')?;
+        if marker.trim().eq_ignore_ascii_case(key) {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        } else {
+            None
+        }
+    })
+}
+
+fn parse_status(value: &str) -> Result<String, IntakeError> {
+    let status = value.trim().to_ascii_uppercase();
+    if FINDING_STATUSES.contains(&status.as_str()) {
+        Ok(status)
+    } else {
+        Err(IntakeError::invalid(
+            "REVIEW_STATUS_INVALID",
+            format!("unsupported finding status {value:?}"),
+        ))
+    }
+}
+
+fn status_record(
+    identity: &str,
+    status: &str,
+    head_sha: &str,
+    round: u64,
+    transition_head_sha: &str,
+    transition_round: u64,
+    output: &mut BTreeMap<String, String>,
+) -> Result<(), IntakeError> {
+    if head_sha != transition_head_sha || round != transition_round {
+        return Ok(());
+    }
+    let status = parse_status(status)?;
+    if let Some(previous) = output.insert(identity.to_owned(), status.clone()) {
+        if previous != status {
+            return Err(IntakeError::invalid(
+                "REVIEW_STATUS_CONFLICT",
+                format!("conflicting statuses for finding {identity}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_finding_statuses(
+    snapshot: &BTreeMap<String, Value>,
+    transition: &Transition,
+) -> Result<Vec<Value>, IntakeError> {
+    let transition_head_sha = required_string(&transition.value, "head_sha")?;
+    let transition_round = transition
+        .value
+        .get("round")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| IntakeError::invalid("TRANSITION_ROUND", "transition round missing"))?;
+    let mut statuses = BTreeMap::new();
+
+    let findings = snapshot
+        .get("findings.json")
+        .ok_or_else(|| IntakeError::invalid("SNAPSHOT_MISSING", "findings.json missing"))?;
+    for finding in required_array(findings, "findings")? {
+        let Some(status) = finding.get("status").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(head_sha) = finding.get("head_sha").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(round) = finding.get("round").and_then(Value::as_u64) else {
+            continue;
+        };
+        let severity =
+            normalize_severity(required_string(finding, "severity")?).ok_or_else(|| {
+                IntakeError::invalid("FINDING_SEVERITY", "unsupported finding severity")
+            })?;
+        let identity = format!(
+            "{}|{}|{}",
+            severity,
+            required_string(finding, "code")?,
+            safe_repo_path(required_string(finding, "path")?)?
+        );
+        status_record(
+            &identity,
+            status,
+            head_sha,
+            round,
+            transition_head_sha,
+            transition_round,
+            &mut statuses,
+        )?;
+    }
+
+    // Review comments supplement findings.json. Exact commit/head and explicit
+    // round markers are required; ambiguous body text is deliberately ignored.
+    let comments = snapshot
+        .get("review-comments.json")
+        .ok_or_else(|| IntakeError::invalid("SNAPSHOT_MISSING", "review-comments.json missing"))?;
+    for comment in required_array(comments, "comments")? {
+        let body = required_string(comment, "body")?;
+        let (Some(status), Some(code), Some(round)) = (
+            body_marker(body, "STATUS"),
+            body_marker(body, "CODE"),
+            body_marker(body, "ROUND"),
+        ) else {
+            continue;
+        };
+        let Some(head_sha) = comment.get("commit_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let round = round.parse::<u64>().map_err(|_| {
+            IntakeError::invalid(
+                "REVIEW_STATUS_ROUND",
+                "review marker ROUND must be unsigned",
+            )
+        })?;
+        let severity = parse_review_markers(body)
+            .map(|(severity, _)| severity)
+            .unwrap_or_else(|| "MAJOR".to_owned());
+        let path = safe_repo_path(required_string(comment, "path")?)?;
+        let identity = format!("{severity}|{code}|{path}");
+        status_record(
+            &identity,
+            &status,
+            head_sha,
+            round,
+            transition_head_sha,
+            transition_round,
+            &mut statuses,
+        )?;
+    }
+
+    // Review bodies can supplement status only when they explicitly provide
+    // CODE, PATH, ROUND and a commit_id that exactly matches the transition.
+    let reviews = snapshot
+        .get("reviews.json")
+        .ok_or_else(|| IntakeError::invalid("SNAPSHOT_MISSING", "reviews.json missing"))?;
+    for review in required_array(reviews, "reviews")? {
+        let Some(body) = review.get("body").and_then(Value::as_str) else {
+            continue;
+        };
+        let (Some(status), Some(code), Some(path), Some(round)) = (
+            body_marker(body, "STATUS"),
+            body_marker(body, "CODE"),
+            body_marker(body, "PATH"),
+            body_marker(body, "ROUND"),
+        ) else {
+            continue;
+        };
+        let Some(head_sha) = review.get("commit_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let round = round.parse::<u64>().map_err(|_| {
+            IntakeError::invalid(
+                "REVIEW_STATUS_ROUND",
+                "review marker ROUND must be unsigned",
+            )
+        })?;
+        let severity = parse_review_markers(body)
+            .map(|(severity, _)| severity)
+            .unwrap_or_else(|| "MAJOR".to_owned());
+        let identity = format!("{severity}|{code}|{}", safe_repo_path(&path)?);
+        status_record(
+            &identity,
+            &status,
+            head_sha,
+            round,
+            transition_head_sha,
+            transition_round,
+            &mut statuses,
+        )?;
+    }
+
+    Ok(statuses
+        .into_iter()
+        .map(|(identity, status)| json!({"identity": identity, "status": status}))
+        .collect())
+}
+
 fn validate_pull_request(pr: &Value) -> Result<(), IntakeError> {
     let _ = required_string(pr, "repository_id")?;
     let _ = pr
@@ -852,6 +1036,8 @@ fn validate_pull_request(pr: &Value) -> Result<(), IntakeError> {
     Ok(())
 }
 
+// These parameters are distinct evidence inputs consumed by the event schema.
+#[allow(clippy::too_many_arguments)]
 fn build_event(
     transition: &Transition,
     artifact: &Value,
@@ -860,9 +1046,12 @@ fn build_event(
     ci_failures: &[Value],
     error_fingerprints: &[String],
     changed_paths: &[String],
+    first_freeze: bool,
+    finding_statuses: &[Value],
 ) -> Result<Value, IntakeError> {
     let from = required_string(&transition.value, "from")?;
     let to = required_string(&transition.value, "to")?;
+    let head_sha = required_string(&transition.value, "head_sha")?;
     let round = transition
         .value
         .get("round")
@@ -874,17 +1063,26 @@ fn build_event(
     event.insert("from".to_owned(), json!(from));
     event.insert("to".to_owned(), json!(to));
     event.insert("round".to_owned(), json!(round));
+    event.insert("head_sha".to_owned(), json!(head_sha));
     event.insert("artifact".to_owned(), artifact.clone());
     event.insert("findings".to_owned(), json!(findings_value));
-    event.insert("changed_paths".to_owned(), json!(changed_paths));
+    event.insert("finding_statuses".to_owned(), json!(finding_statuses));
+    event.insert(
+        "changed_paths".to_owned(),
+        if first_freeze {
+            json!(changed_paths)
+        } else {
+            json!([])
+        },
+    );
     event.insert("ci_failures".to_owned(), json!(ci_failures));
     event.insert("error_fingerprints".to_owned(), json!(error_fingerprints));
 
-    if to == "BOUNDED_FIX" {
+    if first_freeze {
         let frozen = frozen_findings.ok_or_else(|| {
             IntakeError::invalid(
                 "FROZEN_FINDINGS_MISSING",
-                "BOUNDED_FIX requires frozen findings",
+                "first BOUNDED_FIX transition requires frozen findings",
             )
         })?;
         let values: Vec<Value> = frozen.iter().map(Finding::to_value).collect();
@@ -893,6 +1091,7 @@ fn build_event(
         })?;
         event.insert("frozen_findings".to_owned(), json!(values));
         event.insert("frozen_findings_sha256".to_owned(), json!(hash));
+        event.insert("frozen_head_sha".to_owned(), json!(head_sha));
     }
 
     Ok(Value::Object(event))
@@ -974,19 +1173,22 @@ pub fn generate(
     changed_paths.sort();
     changed_paths.dedup();
 
-    let frozen_paths: BTreeSet<String> = frozen_findings
+    // Preserve the original bounded-fix path guard: every transition entering
+    // BOUNDED_FIX triggers validation, regardless of its `from` state.
+    if transitions
         .iter()
-        .map(|finding| finding.path.clone())
-        .collect();
-    for transition in &transitions {
-        if required_string(&transition.value, "to")? == "BOUNDED_FIX" {
-            for path in &changed_paths {
-                if !frozen_paths.contains(path) {
-                    return Err(IntakeError::invalid(
-                        "BOUNDED_FIX_PATH_EXPANSION",
-                        format!("changed path {path} is outside the frozen finding path set"),
-                    ));
-                }
+        .any(|transition| transition.value.get("to").and_then(Value::as_str) == Some("BOUNDED_FIX"))
+    {
+        let frozen_paths: BTreeSet<String> = frozen_findings
+            .iter()
+            .map(|finding| finding.path.clone())
+            .collect();
+        for path in &changed_paths {
+            if !frozen_paths.contains(path) {
+                return Err(IntakeError::invalid(
+                    "BOUNDED_FIX_PATH_EXPANSION",
+                    format!("changed path {path} is outside the frozen finding path set"),
+                ));
             }
         }
     }
@@ -1031,16 +1233,41 @@ pub fn generate(
     });
 
     let mut events = Vec::new();
+    let mut freeze_written = false;
     for transition in &transitions {
+        let is_first_freeze = !freeze_written
+            && transition.value.get("from").and_then(Value::as_str) == Some("INDEPENDENT_REVIEW")
+            && transition.value.get("to").and_then(Value::as_str) == Some("BOUNDED_FIX");
+
+        // Status records are conclusions of an independent review. Matching
+        // head SHA and round alone must never attach them to implementation
+        // or other non-review transitions.
+        let is_review_conclusion =
+            transition.value.get("from").and_then(Value::as_str) == Some("INDEPENDENT_REVIEW");
+        let finding_statuses = if is_review_conclusion {
+            collect_finding_statuses(&snapshot, transition)?
+        } else {
+            Vec::new()
+        };
+
         events.push(build_event(
             transition,
             &artifact,
             &findings,
-            Some(&frozen_findings),
+            if is_first_freeze {
+                Some(&frozen_findings)
+            } else {
+                None
+            },
             &ci_failures,
             &error_fingerprints,
             &changed_paths,
+            is_first_freeze,
+            &finding_statuses,
         )?);
+        if is_first_freeze {
+            freeze_written = true;
+        }
     }
 
     let gate_input = json!({

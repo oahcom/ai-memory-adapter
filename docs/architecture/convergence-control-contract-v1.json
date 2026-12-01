@@ -1,15 +1,18 @@
 {
   "schema_version": 1,
   "name": "convergence-control-contract",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "assumptions": [
     "Finding identity is severity|code|path.",
     "Repair rounds start at 1 and increase strictly.",
     "A repair round is counted when entering BOUNDED_FIX.",
-    "Changed paths during BOUNDED_FIX must be frozen finding paths.",
+    "Changed paths during the first BOUNDED_FIX freeze event must be frozen finding paths.",
     "Artifact hashes cover exact file bytes.",
     "Error fingerprints are supplied by the upstream CI or review producer.",
-    "A repeated fingerprint requires an AntiPattern artifact and a new strategy."
+    "A repeated fingerprint requires an AntiPattern artifact and a new strategy.",
+    "Finding statuses are FIXED, NOT_FIXED or REGRESSED.",
+    "Finding status attribution requires exact transition head_sha and round equality.",
+    "The intake does not read or synthesize the loop-driver failure ledger."
   ],
   "constants": {
     "SCHEMA_VERSION": {
@@ -23,6 +26,10 @@
     "REPEATED_FINGERPRINT_LIMIT": {
       "value": 2,
       "reason": "Two consecutive repair rounds with the same fingerprint require a strategy change."
+    },
+    "STAGNANT_REVIEW_ROUNDS_LIMIT": {
+      "value": 3,
+      "reason": "Three consecutive independent review vectors without improvement require a strategy change."
     },
     "SESSION_ROTATION_HTTP_STATUS": {
       "value": 413,
@@ -57,12 +64,53 @@
     "from",
     "to",
     "round",
+    "head_sha",
     "artifact",
     "findings",
+    "finding_statuses",
     "changed_paths",
     "ci_failures",
     "error_fingerprints"
   ],
+  "event_head_sha": {
+    "source": "transitions.json.transitions[].head_sha",
+    "required": true,
+    "matching": "Exact string equality; never substitute pull-request.json.head_sha."
+  },
+  "finding_statuses": {
+    "shape": [
+      {
+        "identity": "severity|code|path",
+        "status": "FIXED|NOT_FIXED|REGRESSED"
+      }
+    ],
+    "primary_source": "findings.json.findings[]",
+    "primary_source_optional_fields": [
+      "status",
+      "head_sha",
+      "round"
+    ],
+    "supplemental_sources": [
+      "review-comments.json.comments[].body",
+      "reviews.json.reviews[].body"
+    ],
+    "body_markers": [
+      "STATUS: FIXED|NOT_FIXED|REGRESSED",
+      "CODE: <finding-code>",
+      "PATH: <repository-relative-path>",
+      "ROUND: <positive-integer>"
+    ],
+    "review_comment_head_source": "review-comments.json.comments[].commit_id",
+    "review_head_source": "reviews.json.reviews[].commit_id",
+    "attribution": "Emit a status only when both head_sha and round exactly equal the transition head_sha and round.",
+    "unmatched_records": "Do not emit a status and do not infer a transition.",
+    "conflicting_statuses": "Reject conflicting statuses for the same finding identity and transition.",
+    "status_values": [
+      "FIXED",
+      "NOT_FIXED",
+      "REGRESSED"
+    ]
+  },
   "artifact": {
     "required": [
       "path",
@@ -112,8 +160,12 @@
     "freeze_transition": "INDEPENDENT_REVIEW -> BOUNDED_FIX",
     "freeze_fields": [
       "frozen_findings",
-      "frozen_findings_sha256"
+      "frozen_findings_sha256",
+      "frozen_head_sha"
     ],
+    "freeze_occurrence": "Only the first INDEPENDENT_REVIEW -> BOUNDED_FIX transition in journal order emits the freeze fields.",
+    "frozen_head_sha_source": "The head_sha of that first freeze transition.",
+    "later_event_head_sha": "Every event carries its own transition head_sha; later events do not repeat the frozen fields.",
     "immutable": true,
     "allowed_re_review": [
       "Verify original frozen finding resolution",
@@ -125,7 +177,8 @@
       "New changed path",
       "Replacing frozen finding baseline"
     ],
-    "scope_rule": "changed_paths subset of frozen finding paths"
+    "scope_rule": "On the first freeze event only, changed_paths must be a subset of frozen finding paths.",
+    "changed_paths_emission": "Only the first freeze event carries the captured changed_paths; other events carry an empty array."
   },
   "circuit_breakers": {
     "max_fix_rounds": {
@@ -156,6 +209,12 @@
       ],
       "action": "CHANGE_STRATEGY",
       "state": "BOUNDED_FIX"
+    },
+    "defect_vector_stagnation": {
+      "threshold": 3,
+      "condition": "Three consecutive independent review vectors are unchanged.",
+      "action": "CHANGE_STRATEGY",
+      "state": "CONTROL_ACTION_REQUIRED"
     },
     "session_rotate": {
       "condition": "http_status == 413 OR model_control_lost == true",
@@ -191,6 +250,10 @@
     "FROZEN_FINDING_EXPANSION",
     "FROZEN_SCOPE_EXPANSION",
     "FROZEN_FINDINGS_HASH_MISMATCH",
+    "FROZEN_HEAD_MISMATCH",
+    "REVIEW_STATUS_INVALID",
+    "NEW_REGRESSION_DETECTED",
+    "DEFECT_VECTOR_STAGNATION",
     "FINGERPRINT_REPEAT_REQUIRES_STRATEGY_CHANGE",
     "MAX_FIX_ROUNDS",
     "ARTIFACT_SHA256_INVALID",

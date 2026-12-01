@@ -359,3 +359,331 @@ fn repeated_fingerprint_requires_strategy_change() {
         "GATE: VERDICT=VIOLATION code=FINGERPRINT_REPEAT_REQUIRES_STRATEGY_CHANGE"
     );
 }
+
+// New regression tests. The original seven integration tests above remain unchanged.
+
+fn minor_finding(path: &str, code: &str) -> Value {
+    json!({
+        "severity": "MINOR",
+        "code": code,
+        "path": path
+    })
+}
+
+fn add_freeze(fixture: &Fixture, events: &mut Vec<Value>, frozen: Vec<Value>, round: u64) {
+    let mut entering = event(
+        fixture,
+        "INDEPENDENT_REVIEW",
+        "BOUNDED_FIX",
+        round,
+        frozen.clone(),
+    );
+    entering["frozen_findings"] = json!(frozen);
+    entering["frozen_findings_sha256"] = json!(ai_memory_adapter::convergence::findings_hash(
+        entering["frozen_findings"].as_array().unwrap()
+    )
+    .unwrap());
+    events.push(entering);
+}
+
+fn add_repair_cycle(
+    fixture: &Fixture,
+    events: &mut Vec<Value>,
+    round: u64,
+    findings: Vec<Value>,
+    ci_failures: Vec<Value>,
+) {
+    let mut implement = event(
+        fixture,
+        "BOUNDED_FIX",
+        "IMPLEMENTING",
+        round,
+        findings.clone(),
+    );
+    implement["ci_failures"] = json!(ci_failures);
+    events.push(implement);
+
+    let mut verify = event(
+        fixture,
+        "IMPLEMENTING",
+        "CI_VERIFYING",
+        round,
+        findings.clone(),
+    );
+    verify["ci_failures"] = json!(ci_failures);
+    events.push(verify);
+
+    let mut review = event(
+        fixture,
+        "CI_VERIFYING",
+        "INDEPENDENT_REVIEW",
+        round,
+        findings,
+    );
+    review["ci_failures"] = json!(ci_failures);
+    events.push(review);
+}
+
+#[test]
+fn minor_finding_expansion_requires_new_work_item() {
+    let fixture = Fixture::new();
+    let mut events = initial_events(&fixture);
+
+    let frozen = vec![minor_finding("src/a.rs", "M001")];
+    add_freeze(&fixture, &mut events, frozen.clone(), 1);
+
+    let mut implement = event(&fixture, "BOUNDED_FIX", "IMPLEMENTING", 1, frozen.clone());
+    implement["new_findings"] = json!([minor_finding("src/b.rs", "M002")]);
+    events.push(implement);
+
+    fixture.save(&document(events));
+
+    let (code, output) = fixture.run();
+
+    assert_eq!(code, 1);
+    assert_eq!(
+        output.trim(),
+        concat!(
+            "GATE: ACTION=OPEN_NEW_WORK_ITEM\n",
+            "GATE: VERDICT=VIOLATION code=NEW_FINDING_REQUIRES_NEW_WORK_ITEM"
+        )
+    );
+}
+
+#[test]
+fn repair_preserves_frozen_set_and_decreases_vector_to_pass() {
+    let fixture = Fixture::new();
+    let mut events = initial_events(&fixture);
+
+    let frozen = vec![
+        finding("src/a.rs"),
+        json!({
+            "severity": "MAJOR",
+            "code": "M001",
+            "path": "src/b.rs"
+        }),
+    ];
+    add_freeze(&fixture, &mut events, frozen.clone(), 1);
+
+    add_repair_cycle(&fixture, &mut events, 1, vec![finding("src/a.rs")], vec![]);
+
+    let mut second = event(&fixture, "INDEPENDENT_REVIEW", "MERGE_GATED", 1, vec![]);
+    second["changed_paths"] = json!(["src/a.rs", "src/b.rs"]);
+    events.push(second);
+
+    events.push(event(&fixture, "MERGE_GATED", "MERGED", 1, vec![]));
+
+    fixture.save(&document(events));
+
+    let (code, output) = fixture.run();
+
+    assert_eq!(code, 0);
+    assert_eq!(output.trim(), "GATE: VERDICT=PASS code=OK");
+}
+
+#[test]
+fn three_consecutive_stagnant_reviews_emit_strategy_action() {
+    let fixture = Fixture::new();
+    let mut events = initial_events(&fixture);
+
+    let ci_failure = json!({"name": "CI", "conclusion": "failure"});
+    let frozen = vec![finding("src/a.rs")];
+
+    let mut entering = event(
+        &fixture,
+        "INDEPENDENT_REVIEW",
+        "BOUNDED_FIX",
+        1,
+        frozen.clone(),
+    );
+    entering["frozen_findings"] = json!(frozen.clone());
+    entering["frozen_findings_sha256"] = json!(sha256(b"BLOCKER|B001|src/a.rs"));
+    entering["ci_failures"] = json!([ci_failure.clone()]);
+    events.push(entering);
+
+    // Three subsequent independent-review observations retain the same V.
+    for round in 1..=3 {
+        let mut implement = event(
+            &fixture,
+            "BOUNDED_FIX",
+            "IMPLEMENTING",
+            round,
+            vec![finding("src/a.rs")],
+        );
+        implement["ci_failures"] = json!([ci_failure.clone()]);
+        events.push(implement);
+
+        let mut verify = event(
+            &fixture,
+            "IMPLEMENTING",
+            "CI_VERIFYING",
+            round,
+            vec![finding("src/a.rs")],
+        );
+        verify["ci_failures"] = json!([ci_failure.clone()]);
+        events.push(verify);
+
+        let mut review = event(
+            &fixture,
+            "CI_VERIFYING",
+            "INDEPENDENT_REVIEW",
+            round,
+            vec![finding("src/a.rs")],
+        );
+        review["ci_failures"] = json!([ci_failure.clone()]);
+        events.push(review);
+
+        if round < 3 {
+            let mut next = event(
+                &fixture,
+                "INDEPENDENT_REVIEW",
+                "BOUNDED_FIX",
+                round + 1,
+                vec![finding("src/a.rs")],
+            );
+            next["ci_failures"] = json!([ci_failure.clone()]);
+            events.push(next);
+        }
+    }
+
+    let mut merge_gate = event(&fixture, "INDEPENDENT_REVIEW", "MERGE_GATED", 3, vec![]);
+    merge_gate["ci_failures"] = json!([]);
+    events.push(merge_gate);
+
+    events.push(event(&fixture, "MERGE_GATED", "MERGED", 3, vec![]));
+
+    fixture.save(&document(events));
+
+    let (code, output) = fixture.run();
+
+    assert_eq!(code, 1);
+    assert_eq!(
+        output.trim(),
+        concat!(
+            "GATE: ACTION=CHANGE_STRATEGY\n",
+            "GATE: VERDICT=VIOLATION code=CONTROL_ACTION_REQUIRED"
+        )
+    );
+}
+
+#[test]
+fn new_regression_evidence_is_a_violation() {
+    let fixture = Fixture::new();
+    let mut events = initial_events(&fixture);
+
+    let frozen = vec![finding("src/a.rs")];
+    add_freeze(&fixture, &mut events, frozen.clone(), 1);
+
+    let mut implement = event(&fixture, "BOUNDED_FIX", "IMPLEMENTING", 1, frozen.clone());
+    implement["regressions"] = json!([{
+        "severity": "MAJOR",
+        "code": "REGRESSION-1",
+        "path": "src/a.rs"
+    }]);
+    events.push(implement);
+
+    fixture.save(&document(events));
+
+    let (code, output) = fixture.run();
+
+    assert_eq!(code, 1);
+    assert_eq!(
+        output.trim(),
+        "GATE: VERDICT=VIOLATION code=NEW_REGRESSION_DETECTED"
+    );
+}
+
+#[test]
+fn strictly_decreasing_vector_reaches_pass() {
+    let fixture = Fixture::new();
+    let mut events = initial_events(&fixture);
+
+    let frozen = vec![
+        finding("src/a.rs"),
+        json!({
+            "severity": "MAJOR",
+            "code": "M001",
+            "path": "src/b.rs"
+        }),
+    ];
+    add_freeze(&fixture, &mut events, frozen, 1);
+
+    let first_ci = json!({"name": "CI", "conclusion": "failure"});
+    events.last_mut().unwrap()["ci_failures"] = json!([first_ci.clone()]);
+
+    let mut implement = event(
+        &fixture,
+        "BOUNDED_FIX",
+        "IMPLEMENTING",
+        1,
+        vec![finding("src/a.rs")],
+    );
+    implement["ci_failures"] = json!([first_ci.clone()]);
+    events.push(implement);
+
+    let mut verify = event(
+        &fixture,
+        "IMPLEMENTING",
+        "CI_VERIFYING",
+        1,
+        vec![finding("src/a.rs")],
+    );
+    verify["ci_failures"] = json!([first_ci.clone()]);
+    events.push(verify);
+
+    let mut review = event(
+        &fixture,
+        "CI_VERIFYING",
+        "INDEPENDENT_REVIEW",
+        1,
+        vec![finding("src/a.rs")],
+    );
+    review["ci_failures"] = json!([first_ci]);
+    events.push(review);
+
+    let mut merge_gate = event(&fixture, "INDEPENDENT_REVIEW", "MERGE_GATED", 1, vec![]);
+    merge_gate["ci_failures"] = json!([]);
+    events.push(merge_gate);
+
+    events.push(event(&fixture, "MERGE_GATED", "MERGED", 1, vec![]));
+
+    fixture.save(&document(events));
+
+    let (code, output) = fixture.run();
+
+    assert_eq!(code, 0);
+    assert_eq!(output.trim(), "GATE: VERDICT=PASS code=OK");
+}
+
+#[test]
+fn frozen_findings_replacement_on_later_round_is_rejected() {
+    let fixture = Fixture::new();
+    let mut events = initial_events(&fixture);
+
+    let frozen = vec![finding("src/a.rs")];
+    add_freeze(&fixture, &mut events, frozen.clone(), 1);
+
+    add_repair_cycle(&fixture, &mut events, 1, frozen.clone(), vec![]);
+
+    let replacement = vec![finding("src/b.rs")];
+    let mut second_freeze = event(
+        &fixture,
+        "INDEPENDENT_REVIEW",
+        "BOUNDED_FIX",
+        2,
+        replacement.clone(),
+    );
+    second_freeze["frozen_findings"] = json!(replacement.clone());
+    second_freeze["frozen_findings_sha256"] = json!(sha256(b"BLOCKER|B001|src/b.rs"));
+    events.push(second_freeze);
+
+    fixture.save(&document(events));
+
+    let (code, output) = fixture.run();
+
+    assert_eq!(code, 1);
+    assert_eq!(
+        output.trim(),
+        "GATE: VERDICT=VIOLATION code=FROZEN_FINDINGS_REPLACED"
+    );
+}

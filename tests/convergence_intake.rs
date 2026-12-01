@@ -324,3 +324,111 @@ fn generated_events_reference_exact_evidence_bytes() {
     assert_eq!(artifact["type"], "convergence-intake-evidence-v1");
     assert_eq!(artifact["producer"], "convergence-intake-v1");
 }
+
+#[test]
+fn first_freeze_binds_frozen_head_sha_to_its_transition() {
+    let fixture = Fixture::new();
+    fixture.write_valid_snapshot();
+    fixture.write_json(
+        "findings.json",
+        &json!({"findings":[{"severity":"MAJOR","code":"R1","path":"src/lib.rs"}]}),
+    );
+    fixture.write_json(
+        "changed-paths.json",
+        &json!({"changed_paths":["src/lib.rs"]}),
+    );
+    fixture.write_json(
+        "transitions.json",
+        &json!({"transitions":[
+            {"from":"INDEPENDENT_REVIEW","to":"BOUNDED_FIX","round":1,"at":"2026-11-30T10:00:00Z","head_sha":"freeze-head-1"},
+            {"from":"BOUNDED_FIX","to":"IMPLEMENTING","round":1,"at":"2026-11-30T10:00:01Z","head_sha":"implementation-head-2"},
+            {"from":"INDEPENDENT_REVIEW","to":"BOUNDED_FIX","round":2,"at":"2026-11-30T10:00:02Z","head_sha":"freeze-head-2"}
+        ]}),
+    );
+
+    let output = fixture.run_intake();
+    assert_eq!(output.status.code(), Some(0));
+    let input: Value = serde_json::from_slice(&fs::read(&fixture.output).unwrap()).unwrap();
+    let events = input["events"].as_array().unwrap();
+
+    assert_eq!(events[0]["head_sha"], "freeze-head-1");
+    assert_eq!(events[0]["frozen_head_sha"], "freeze-head-1");
+    assert!(events[0].get("frozen_findings").is_some());
+    assert!(events[0].get("frozen_findings_sha256").is_some());
+
+    assert_eq!(events[1]["head_sha"], "implementation-head-2");
+    assert!(events[1].get("frozen_head_sha").is_none());
+    assert!(events[1].get("frozen_findings").is_none());
+
+    assert_eq!(events[2]["head_sha"], "freeze-head-2");
+    assert!(events[2].get("frozen_head_sha").is_none());
+    assert!(events[2].get("frozen_findings").is_none());
+}
+
+#[test]
+fn finding_statuses_are_attributed_only_to_exact_head_and_round() {
+    let fixture = Fixture::new();
+    fixture.write_valid_snapshot();
+    fixture.write_json(
+        "findings.json",
+        &json!({"findings":[
+            {"severity":"MAJOR","code":"R1","path":"src/lib.rs","status":"NOT_FIXED","head_sha":"head-1","round":1},
+            {"severity":"MAJOR","code":"R1","path":"src/lib.rs","status":"FIXED","head_sha":"head-2","round":2},
+            {"severity":"MAJOR","code":"R1","path":"src/lib.rs","status":"REGRESSED","head_sha":"unmatched-head","round":2}
+        ]}),
+    );
+    fixture.write_json(
+        "transitions.json",
+        &json!({"transitions":[
+            {"from":"INDEPENDENT_REVIEW","to":"BOUNDED_FIX","round":1,"at":"2026-11-30T10:00:00Z","head_sha":"head-1"},
+            {"from":"BOUNDED_FIX","to":"IMPLEMENTING","round":1,"at":"2026-11-30T10:00:01Z","head_sha":"head-1"},
+            {"from":"INDEPENDENT_REVIEW","to":"BOUNDED_FIX","round":2,"at":"2026-11-30T10:00:02Z","head_sha":"head-2"}
+        ]}),
+    );
+
+    let output = fixture.run_intake();
+    assert_eq!(output.status.code(), Some(0));
+    let input: Value = serde_json::from_slice(&fs::read(&fixture.output).unwrap()).unwrap();
+    let events = input["events"].as_array().unwrap();
+
+    assert_eq!(
+        events[0]["finding_statuses"],
+        json!([{"identity":"MAJOR|R1|src/lib.rs","status":"NOT_FIXED"}])
+    );
+    assert_eq!(events[1]["finding_statuses"], json!([]));
+    assert_eq!(
+        events[2]["finding_statuses"],
+        json!([{"identity":"MAJOR|R1|src/lib.rs","status":"FIXED"}])
+    );
+}
+
+#[test]
+fn changed_paths_are_emitted_only_on_first_freeze_event() {
+    let fixture = Fixture::new();
+    fixture.write_valid_snapshot();
+    fixture.write_json(
+        "findings.json",
+        &json!({"findings":[{"severity":"MAJOR","code":"R1","path":"src/lib.rs"}]}),
+    );
+    fixture.write_json(
+        "changed-paths.json",
+        &json!({"changed_paths":["src/lib.rs"]}),
+    );
+    fixture.write_json(
+        "transitions.json",
+        &json!({"transitions":[
+            {"from":"INDEPENDENT_REVIEW","to":"BOUNDED_FIX","round":1,"at":"2026-11-30T10:00:00Z","head_sha":"head-1"},
+            {"from":"BOUNDED_FIX","to":"IMPLEMENTING","round":1,"at":"2026-11-30T10:00:01Z","head_sha":"head-1"},
+            {"from":"INDEPENDENT_REVIEW","to":"BOUNDED_FIX","round":2,"at":"2026-11-30T10:00:02Z","head_sha":"head-2"}
+        ]}),
+    );
+
+    let output = fixture.run_intake();
+    assert_eq!(output.status.code(), Some(0));
+    let input: Value = serde_json::from_slice(&fs::read(&fixture.output).unwrap()).unwrap();
+    let events = input["events"].as_array().unwrap();
+
+    assert_eq!(events[0]["changed_paths"], json!(["src/lib.rs"]));
+    assert_eq!(events[1]["changed_paths"], json!([]));
+    assert_eq!(events[2]["changed_paths"], json!([]));
+}
