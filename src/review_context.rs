@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crate::context::policy::REVIEWER_POLICY_VERSION;
 use crate::{
     convergence::sha256,
     so_mcp_authority::{
@@ -15,9 +16,7 @@ use crate::{
     },
 };
 
-pub const REVIEWER_POLICY_VERSION: &str = "reviewer-isolation-v3";
 pub const REVIEW_CONTEXT_SCHEMA_VERSION: u64 = 3;
-pub const DEFAULT_MAX_CHARS: usize = 100_000;
 pub const NR_001_DISCLOSURE: &str = "This separation is conversation/context isolation only. It does not establish model independence, provider independence, runtime/environment independence, or statistical independence, and must not be represented as multi-model consensus.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -472,7 +471,7 @@ pub struct CompileOptions {
 impl Default for CompileOptions {
     fn default() -> Self {
         Self {
-            max_chars: DEFAULT_MAX_CHARS,
+            max_chars: crate::context::policy::DEFAULT_REVIEWER_MAX_CHARS,
             findings_open_only: false,
             include_attempts: false,
         }

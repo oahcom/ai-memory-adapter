@@ -12,6 +12,10 @@ use std::{
 use serde_json::Value;
 use uuid::Uuid;
 
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+use ai_memory_adapter::capability::{canonical_signing_bytes, Capability};
 use ai_memory_adapter::{adapter::MemoryAdapter, storage::SqliteStorage};
 
 fn binary() -> &'static str {
@@ -2389,4 +2393,244 @@ fn v02_typed_store_is_idempotent_per_request_id() {
 
         assert_eq!(stored.memory_id, first_memory_id);
     });
+}
+
+struct KeyRemoval(PathBuf);
+
+impl Drop for KeyRemoval {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn signed_capability(
+    role: &str,
+    operations: &[&str],
+    work_items: &[&str],
+    sessions: &[&str],
+    key: &[u8],
+) -> Value {
+    let mut capability = serde_json::json!({
+        "capability_id": format!("test-capability-{}", Uuid::new_v4()),
+        "issuer": "SO",
+        "audience": "ma.memory-adapter",
+        "subject": "stdio-protocol-test",
+        "role": role,
+        "work_item_ids": work_items,
+        "session_ids": sessions,
+        "operations": operations,
+        "expires_at": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs() + 3600,
+        "max_spawn_depth": 1,
+        "current_spawn_depth": 0,
+        "signature": ""
+    });
+
+    let parsed: Capability =
+        serde_json::from_value(capability.clone()).expect("capability structure");
+
+    let signing_bytes = canonical_signing_bytes(&parsed);
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC key");
+    mac.update(&signing_bytes);
+
+    let signature = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+
+    capability["signature"] = Value::String(signature);
+    capability
+}
+
+fn invoke_signed(db: &Path, request: &Value, key: &[u8]) -> Outcome {
+    let key_path =
+        std::env::temp_dir().join(format!("ma-stdio-capability-key-{}.bin", Uuid::new_v4()));
+    let _key_cleanup = KeyRemoval(key_path.clone());
+
+    std::fs::write(&key_path, key).expect("write capability key");
+
+    let mut command = Command::new(binary());
+    command
+        .arg("--db")
+        .arg(db)
+        .env("MA_CAPABILITY_KEY_FILE", &key_path)
+        .env("MA_REQUIRE_CAPABILITY", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command.spawn().expect("binary must start");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin piped")
+        .write_all(format!("{request}\n").as_bytes())
+        .expect("request must be writable");
+
+    let output = child.wait_with_output().expect("binary must exit");
+
+    Outcome {
+        stdout: String::from_utf8(output.stdout).expect("stdout is UTF-8"),
+        stderr: String::from_utf8(output.stderr).expect("stderr is UTF-8"),
+        code: output.status.code().expect("exit code"),
+    }
+}
+
+fn compile_request(request_id: &str, work_item: &str) -> Value {
+    serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": request_id,
+        "operation": "retrieve",
+        "payload": {
+            "capability": "compile_context",
+            "scope": {
+                "repository": "oahcom/ai-memory-adapter",
+                "work_item_id": work_item
+            }
+        }
+    })
+}
+
+fn attach_capability(mut request: Value, capability: Value) -> Value {
+    request["capability"] = capability;
+    request
+}
+
+#[test]
+fn compile_context_worker_capability_returns_typed_result() {
+    let db = database_path("compile-context-worker");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let key = [0x5au8; 32];
+
+    let capability = signed_capability(
+        "Worker",
+        &["memory.retrieve", "retrieve"],
+        &[&item],
+        &["session-001"],
+        &key,
+    );
+
+    let request = attach_capability(compile_request("compile_worker_001", &item), capability);
+
+    let outcome = invoke_signed(&db, &request, &key);
+    let result = response(&outcome);
+
+    assert_eq!(result["ok"], Value::Bool(true), "{result}");
+    assert_eq!(result["contract_version"], "0.2");
+    assert_eq!(result["request_id"], "compile_worker_001");
+    assert_eq!(result["result"]["work_item_id"], item);
+    assert_eq!(result["result"]["role"], "implementer");
+}
+
+#[test]
+fn compile_context_rejects_work_item_outside_capability_scope() {
+    let db = database_path("compile-context-scope-denied");
+    let _cleanup = Removal(db.clone());
+    let allowed_item = work_item();
+    let requested_item = work_item();
+    let key = [0x5bu8; 32];
+
+    let capability = signed_capability(
+        "Worker",
+        &["memory.retrieve", "retrieve"],
+        &[&allowed_item],
+        &["session-001"],
+        &key,
+    );
+
+    let request = attach_capability(
+        compile_request("compile_scope_denied_001", &requested_item),
+        capability,
+    );
+
+    let result = response(&invoke_signed(&db, &request, &key));
+
+    assert_eq!(error_code(&result), "CAPABILITY_SCOPE_DENIED");
+    assert!(!result.to_string().contains(&requested_item));
+}
+
+#[test]
+fn compile_context_rejects_capability_without_retrieve_operation() {
+    let db = database_path("compile-context-operation-denied");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let key = [0x5cu8; 32];
+
+    let capability = signed_capability(
+        "Worker",
+        &["memory.store"],
+        &[&item],
+        &["session-001"],
+        &key,
+    );
+
+    let request = attach_capability(
+        compile_request("compile_operation_denied_001", &item),
+        capability,
+    );
+
+    let result = response(&invoke_signed(&db, &request, &key));
+
+    assert_eq!(error_code(&result), "CAPABILITY_OPERATION_DENIED");
+    assert!(!result.to_string().contains(&item));
+}
+
+#[test]
+fn compile_context_reviewer_does_not_return_legacy_implementer_store_record() {
+    let db = database_path("compile-context-reviewer-isolation");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let key = [0x5du8; 32];
+    let session = "session-reviewer-isolation";
+    let private_content = "IMPLEMENTER-SELF-REPORT-MUST-NOT-APPEAR-IN-REVIEWER-CONTEXT";
+
+    // Seed a legacy v0.1 execution_result using a signed Worker capability.
+    let worker_capability = signed_capability(
+        "Worker",
+        &["memory.store", "store"],
+        &[&item],
+        &[session],
+        &key,
+    );
+
+    let mut store = serde_json::from_str::<Value>(&store_request(
+        "reviewer_seed_001",
+        &item,
+        session,
+        private_content,
+    ))
+    .expect("v0.1 store request");
+
+    store["capability"] = worker_capability;
+
+    let seeded = response(&invoke_signed(&db, &store, &key));
+    assert_eq!(seeded["ok"], Value::Bool(true), "{seeded}");
+
+    // Compile with a separate Reviewer capability, restricted to retrieve.
+    let reviewer_capability = signed_capability(
+        "Reviewer",
+        &["memory.retrieve", "retrieve"],
+        &[&item],
+        &[session],
+        &key,
+    );
+
+    let request = attach_capability(
+        compile_request("reviewer_compile_001", &item),
+        reviewer_capability,
+    );
+
+    let result = response(&invoke_signed(&db, &request, &key));
+
+    assert_eq!(result["ok"], Value::Bool(true), "{result}");
+    assert_eq!(result["result"]["role"], "reviewer");
+    assert!(
+        !result.to_string().contains(private_content),
+        "legacy implementer record must not appear in typed reviewer context"
+    );
 }

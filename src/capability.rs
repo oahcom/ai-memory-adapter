@@ -197,8 +197,21 @@ fn operation_allowed(capability: &Capability, operation: &str) -> bool {
         .any(|allowed| allowed == operation)
 }
 
-pub fn authorize_request(request: &Value, key: &[u8]) -> Result<(), CapabilityFailure> {
-    authorize_request_inner(request, key, false)
+/// Maps a verified capability role to the compiler's author-role vocabulary.
+///
+/// Coordinator and unknown roles are deliberately rejected. The caller must
+/// only invoke this function after capability verification has succeeded.
+pub fn capability_author_role(
+    capability: &VerifiedCapability,
+) -> Result<&'static str, CapabilityFailure> {
+    match capability.role.as_str() {
+        "Worker" => Ok("implementer"),
+        "Reviewer" => Ok("reviewer"),
+        _ => Err(CapabilityFailure::new(
+            "CAPABILITY_ROLE_DENIED",
+            "capability role is not permitted to compile typed context",
+        )),
+    }
 }
 
 /// Verify a signed capability and return an opaque authenticated identity.
@@ -240,8 +253,14 @@ pub fn verify_and_authenticate(
     })
 }
 
+/// Preserves the original untyped authorization API and behavior.
+pub fn authorize_request(request: &Value, key: &[u8]) -> Result<(), CapabilityFailure> {
+    authorize_request_inner(request, key, false).map(|_| ())
+}
+
+/// Preserves the original typed authorization API and behavior.
 pub fn authorize_typed_request(request: &Value, key: &[u8]) -> Result<(), CapabilityFailure> {
-    authorize_request_inner(request, key, true)
+    authorize_request_inner(request, key, true).map(|_| ())
 }
 
 /// Strict typed authorization. Missing or malformed scope never falls back to legacy authorization.
@@ -249,14 +268,7 @@ pub fn verify_typed_and_authenticate(
     request: &Value,
     key: &[u8],
 ) -> Result<VerifiedCapability, CapabilityFailure> {
-    authorize_typed_request(request, key)?;
-    let capability_value = request
-        .get("capability")
-        .ok_or_else(|| CapabilityFailure::new("CAPABILITY_INVALID", "capability is required"))?;
-    let capability: Capability =
-        serde_json::from_value(capability_value.clone()).map_err(|_| {
-            CapabilityFailure::new("CAPABILITY_INVALID", "capability structure is invalid")
-        })?;
+    let capability = authorize_request_inner(request, key, true)?;
     if !matches!(capability.role.as_str(), "Worker" | "Reviewer" | "System") {
         return Err(CapabilityFailure::new(
             "CAPABILITY_ROLE_DENIED",
@@ -277,7 +289,7 @@ fn authorize_request_inner(
     request: &Value,
     key: &[u8],
     typed: bool,
-) -> Result<(), CapabilityFailure> {
+) -> Result<Capability, CapabilityFailure> {
     let object = request.as_object().ok_or_else(|| {
         CapabilityFailure::new("CAPABILITY_INVALID", "capability request must be an object")
     })?;
@@ -305,6 +317,8 @@ fn authorize_request_inner(
         ));
     }
 
+    // The only cryptographic verification point for all public authorization
+    // entry points. The verified object is returned on success.
     verify_signature(&capability, key)?;
 
     if capability.issuer != EXPECTED_ISSUER {
@@ -442,6 +456,10 @@ fn authorize_request_inner(
         ));
     }
 
+    let is_compile_context = typed
+        && operation == "retrieve"
+        && payload.get("capability").and_then(Value::as_str) == Some("compile_context");
+
     let session_id = if typed {
         payload
             .get("scope")
@@ -457,22 +475,23 @@ fn authorize_request_inner(
         payload.get("session_id")
     }
     .and_then(Value::as_str)
-    .filter(|value| !value.trim().is_empty())
-    .ok_or_else(|| {
-        CapabilityFailure::new(
-            "CAPABILITY_SESSION_DENIED",
-            "session_id is required for capability-authorized memory access",
-        )
-    })?;
+    .filter(|value| !value.trim().is_empty());
 
-    if !capability
-        .session_ids
-        .iter()
-        .any(|authorized| authorized == session_id)
-    {
+    if let Some(session_id) = session_id {
+        if !capability
+            .session_ids
+            .iter()
+            .any(|authorized| authorized == session_id)
+        {
+            return Err(CapabilityFailure::new(
+                "CAPABILITY_SESSION_DENIED",
+                "requested session_id is outside capability scope",
+            ));
+        }
+    } else if !is_compile_context {
         return Err(CapabilityFailure::new(
             "CAPABILITY_SESSION_DENIED",
-            "requested session_id is outside capability scope",
+            "session_id is required for capability-authorized memory access",
         ));
     }
 
@@ -488,7 +507,7 @@ fn authorize_request_inner(
         }
     }
 
-    Ok(())
+    Ok(capability)
 }
 
 #[cfg(test)]
@@ -720,6 +739,63 @@ mod tests {
                 .expect_err("retrieve session must be non-empty")
                 .code,
             "CAPABILITY_SESSION_DENIED"
+        );
+    }
+
+    #[test]
+    fn authorized_capability_returns_the_verified_typed_capability() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let capability = signed_capability("Worker", &["memory.store", "memory.retrieve"], key);
+        let request = typed_request(capability, "retrieve");
+
+        let verified = verify_typed_and_authenticate(&request, key)
+            .expect("typed capability must be authorized");
+
+        assert_eq!(verified.role, "Worker");
+        assert_eq!(capability_author_role(&verified), Ok("implementer"));
+    }
+
+    #[test]
+    fn compile_context_typed_retrieve_does_not_require_a_session_id() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let capability = signed_capability("Reviewer", &["memory.retrieve"], key);
+        let mut request = typed_request(capability, "retrieve");
+        request["payload"]
+            .as_object_mut()
+            .expect("payload object")
+            .remove("session_id");
+        request["payload"]["capability"] = Value::String("compile_context".into());
+
+        let verified = verify_typed_and_authenticate(&request, key)
+            .expect("compile_context uses work-item scope without session binding");
+
+        assert_eq!(verified.role, "Reviewer");
+        assert_eq!(capability_author_role(&verified), Ok("reviewer"));
+    }
+
+    #[test]
+    fn coordinator_and_unknown_roles_are_denied_for_compilation() {
+        let key = b"0123456789abcdef0123456789abcdef";
+
+        for role in ["Coordinator", "Unknown"] {
+            let capability = signed_capability(role, &["memory.retrieve"], key);
+            let request = typed_request(capability, "retrieve");
+            let failure = verify_typed_and_authenticate(&request, key)
+                .expect_err("unsupported role must fail authorization");
+
+            assert_eq!(failure.code, "CAPABILITY_OPERATION_DENIED");
+        }
+
+        let capability = signed_capability("System", &["memory.retrieve"], key);
+        let request = typed_request(capability, "retrieve");
+        let verified =
+            verify_typed_and_authenticate(&request, key).expect("System capability verifies");
+
+        assert_eq!(
+            capability_author_role(&verified)
+                .expect_err("System must not compile typed context")
+                .code,
+            "CAPABILITY_ROLE_DENIED"
         );
     }
 }
