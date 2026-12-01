@@ -560,20 +560,32 @@ async fn handle_v02_operation(
             Ok(json!({"anchor_id": anchor.anchor_id}))
         }
         "typed_record" => {
-            let raw = payload
-                .get("record")
-                .cloned()
-                .ok_or_else(|| Failure::new("INVALID_REQUEST", "payload.record is required"))?;
-            let record: TypedMemoryRecord =
-                serde_json::from_value(with_default_timestamp(raw, "created_at"))
-                    .map_err(|error| Failure::new("INVALID_RECORD", error.to_string()))?;
+    let raw = payload
+        .get("record")
+        .cloned()
+        .ok_or_else(|| Failure::new("INVALID_REQUEST", "payload.record is required"))?;
 
-            storage.create_record(&record).await.map_err(storage_failure)?;
-            Ok(json!({
-                "record_id": record.record_id,
-                "anchor_id": record.anchor_id,
-            }))
-        }
+    // RecordType is a closed serde enum. Check a present string value
+    // separately so an unknown variant receives INVALID_RECORD_TYPE.
+    // Missing/non-string record_type and all other malformed fields remain
+    // INVALID_RECORD through the full TypedMemoryRecord deserialization.
+    if let Some(record_type) = raw.get("record_type").and_then(Value::as_str) {
+        serde_json::from_value::<ai_memory_adapter::adapter::typed::RecordType>(
+            Value::String(record_type.to_owned()),
+        )
+        .map_err(|error| Failure::new("INVALID_RECORD_TYPE", error.to_string()))?;
+    }
+
+    let record: TypedMemoryRecord =
+        serde_json::from_value(with_default_timestamp(raw, "created_at"))
+            .map_err(|error| Failure::new("INVALID_RECORD", error.to_string()))?;
+
+    storage.create_record(&record).await.map_err(storage_failure)?;
+    Ok(json!({
+        "record_id": record.record_id,
+        "anchor_id": record.anchor_id,
+    }))
+}
         "finding" => {
             let action = payload
                 .get("action")
@@ -599,24 +611,26 @@ async fn handle_v02_operation(
                     Ok(json!({"finding_id": finding.finding_id}))
                 }
                 "close" => {
-                    let raw = payload.get("close_action").cloned().ok_or_else(|| {
-                        Failure::new("INVALID_REQUEST", "payload.close_action is required")
-                    })?;
-                    let close: FindingCloseAction =
-                        serde_json::from_value(with_default_timestamp(raw, "closed_at"))
-                            .map_err(|error| {
-                                Failure::new(
-                                    "FINDING_CLOSE_EVIDENCE_REQUIRED",
-                                    error.to_string(),
-                                )
-                            })?;
+    let raw = payload.get("close_action").cloned().ok_or_else(|| {
+        Failure::new("INVALID_REQUEST", "payload.close_action is required")
+    })?;
 
-                    storage.close_finding(&close).await.map_err(storage_failure)?;
-                    Ok(json!({
-                        "finding_id": close.finding_id,
-                        "closing_head_sha": close.closing_head_sha,
-                    }))
-                }
+    let close: FindingCloseAction =
+        serde_json::from_value(with_default_timestamp(raw, "closed_at"))
+            .map_err(|error| {
+                Failure::with_reason(
+                    "INVALID_CONTENT",
+                    Reason::FindingCloseEvidenceRequired,
+                    error.to_string(),
+                )
+            })?;
+
+    storage.close_finding(&close).await.map_err(storage_failure)?;
+    Ok(json!({
+        "finding_id": close.finding_id,
+        "closing_head_sha": close.closing_head_sha,
+    }))
+}
                 _ => Err(Failure::new(
                     "INVALID_OPERATION",
                     format!("unsupported finding action: {action}"),

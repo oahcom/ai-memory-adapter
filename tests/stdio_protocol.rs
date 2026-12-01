@@ -1797,3 +1797,418 @@ fn compile_context_minimum_budget_returns_context_budget_exceeded_reason() {
         "context_budget_exceeded"
     );
 }
+
+fn assert_v02_reason(response: &Value, expected_code: &str, expected_reason: &str) {
+    assert_eq!(error_code(response), expected_code, "{response}");
+    assert_eq!(
+        response["error"]["details"]["reason"],
+        expected_reason,
+        "{response}"
+    );
+}
+
+fn v02_anchor_request(request_id: &str, anchor_id: Uuid, work_item_id: &str) -> String {
+    serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": request_id,
+        "operation": "exact_anchor",
+        "payload": {
+            "anchor": {
+                "anchor_id": anchor_id,
+                "work_item_id": work_item_id,
+                "repo": "oahcom/ai-memory-adapter",
+                "pr": 51,
+                "base_sha": "0123456789abcdef0123456789abcdef01234567",
+                "head_sha": "abcdefabcdefabcdefabcdefabcdefabcdefabcd",
+                "ci_state": "pending",
+                "created_at": "2026-11-21T10:00:00Z"
+            }
+        }
+    })
+    .to_string()
+}
+
+fn v02_typed_record_request(
+    request_id: &str,
+    record_id: Uuid,
+    anchor_id: Uuid,
+    work_item_id: &str,
+) -> String {
+    serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": request_id,
+        "operation": "typed_record",
+        "payload": {
+            "record": {
+                "record_id": record_id,
+                "work_item_id": work_item_id,
+                "session_id": "reason-test-session",
+                "record_type": "frozen_spec",
+                "anchor_id": anchor_id,
+                "source_ref": "repo://docs/spec.md",
+                "content": "A valid typed record for reason testing.",
+                "structured_data": {},
+                "provenance": {
+                    "source_type": "user_instruction",
+                    "source_id": "reason-test-session",
+                    "captured_at": "2026-11-21T10:00:00Z"
+                },
+                "created_at": "2026-11-21T10:00:00Z"
+            }
+        }
+    })
+    .to_string()
+}
+
+fn v02_finding_request(
+    request_id: &str,
+    action: &str,
+    finding_id: Uuid,
+    anchor_id: Uuid,
+    work_item_id: &str,
+    status: &str,
+) -> String {
+    serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": request_id,
+        "operation": "finding",
+        "payload": {
+            "action": action,
+            "finding": {
+                "finding_id": finding_id,
+                "work_item_id": work_item_id,
+                "anchor_id": anchor_id,
+                "finding_key": format!("F-{finding_id}"),
+                "severity": "high",
+                "status": status,
+                "description": "A reproducible finding used by the stdio reason test.",
+                "source_refs": ["repo://src/lib.rs#L10-L20"],
+                "opened_at": "2026-11-21T10:00:00Z"
+            }
+        }
+    })
+    .to_string()
+}
+
+#[test]
+fn typed_record_with_unknown_anchor_returns_anchor_not_found_reason() {
+    let db = database_path("reason-anchor-not-found");
+    let _cleanup = Removal(db.clone());
+
+    let item = work_item();
+    let missing_anchor_id = Uuid::new_v4();
+
+    // This anchor_id is valid UUID syntax, but no ExactAnchor is created.
+    let rejected = response(&invoke(
+        &db,
+        &v02_typed_record_request(
+            "reason-anchor-not-found",
+            Uuid::new_v4(),
+            missing_anchor_id,
+            &item,
+        ),
+    ));
+
+    assert_v02_reason(&rejected, "INVALID_CONTENT", "anchor_not_found");
+}
+
+#[test]
+fn typed_record_with_another_work_items_anchor_returns_anchor_mismatch_reason() {
+    let db = database_path("reason-anchor-mismatch");
+    let _cleanup = Removal(db.clone());
+
+    let anchor_owner = work_item();
+    let record_owner = work_item();
+    assert_ne!(anchor_owner, record_owner);
+
+    let anchor_id = Uuid::new_v4();
+    let created = response(&invoke(
+        &db,
+        &v02_anchor_request("reason-anchor-mismatch-create", anchor_id, &anchor_owner),
+    ));
+    assert_eq!(created["ok"], Value::Bool(true), "{created}");
+
+    // The anchor exists, but belongs to anchor_owner rather than record_owner.
+    let rejected = response(&invoke(
+        &db,
+        &v02_typed_record_request(
+            "reason-anchor-mismatch-record",
+            Uuid::new_v4(),
+            anchor_id,
+            &record_owner,
+        ),
+    ));
+
+    assert_v02_reason(&rejected, "INVALID_CONTENT", "anchor_mismatch");
+}
+
+#[test]
+fn finding_transition_back_to_open_returns_invalid_finding_transition_reason() {
+    let db = database_path("reason-invalid-finding-transition");
+    let _cleanup = Removal(db.clone());
+
+    let item = work_item();
+    let anchor_id = Uuid::new_v4();
+    let finding_id = Uuid::new_v4();
+
+    let created_anchor = response(&invoke(
+        &db,
+        &v02_anchor_request("reason-finding-anchor", anchor_id, &item),
+    ));
+    assert_eq!(created_anchor["ok"], Value::Bool(true), "{created_anchor}");
+
+    let created_finding = response(&invoke(
+        &db,
+        &v02_finding_request(
+            "reason-finding-create",
+            "create",
+            finding_id,
+            anchor_id,
+            &item,
+            "open",
+        ),
+    ));
+    assert_eq!(created_finding["ok"], Value::Bool(true), "{created_finding}");
+
+    let moved_in_progress = response(&invoke(
+        &db,
+        &v02_finding_request(
+            "reason-finding-in-progress",
+            "update",
+            finding_id,
+            anchor_id,
+            &item,
+            "in_progress",
+        ),
+    ));
+    assert_eq!(
+        moved_in_progress["ok"],
+        Value::Bool(true),
+        "{moved_in_progress}"
+    );
+
+    let rejected = response(&invoke(
+        &db,
+        &v02_finding_request(
+            "reason-finding-reopen",
+            "update",
+            finding_id,
+            anchor_id,
+            &item,
+            "open",
+        ),
+    ));
+
+    assert_v02_reason(
+        &rejected,
+        "INVALID_CONTENT",
+        "invalid_finding_transition",
+    );
+}
+
+#[test]
+fn finding_close_without_evidence_returns_finding_close_evidence_required_reason() {
+    let db = database_path("reason-finding-close-evidence");
+    let _cleanup = Removal(db.clone());
+
+    let item = work_item();
+    let anchor_id = Uuid::new_v4();
+    let finding_id = Uuid::new_v4();
+
+    let created_anchor = response(&invoke(
+        &db,
+        &v02_anchor_request("reason-close-anchor", anchor_id, &item),
+    ));
+    assert_eq!(created_anchor["ok"], Value::Bool(true), "{created_anchor}");
+
+    let created_finding = response(&invoke(
+        &db,
+        &v02_finding_request(
+            "reason-close-finding-create",
+            "create",
+            finding_id,
+            anchor_id,
+            &item,
+            "open",
+        ),
+    ));
+    assert_eq!(created_finding["ok"], Value::Bool(true), "{created_finding}");
+
+    let close_request = serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": "reason-close-without-evidence",
+        "operation": "finding",
+        "payload": {
+            "action": "close",
+            "close_action": {
+                "finding_id": finding_id,
+                "closing_head_sha": "abcdefabcdefabcdefabcdefabcdefabcdefabcd",
+                "close_evidence_refs": [],
+                "closed_at": "2026-11-21T10:00:00Z"
+            }
+        }
+    });
+
+    let rejected = response(&invoke(&db, &close_request.to_string()));
+
+    assert_v02_reason(
+        &rejected,
+        "INVALID_CONTENT",
+        "finding_close_evidence_required",
+    );
+}
+
+fn v02_close_request(
+    request_id: &str,
+    finding_id: Uuid,
+    closing_head_sha: Option<&str>,
+) -> String {
+    let mut close_action = serde_json::json!({
+        "finding_id": finding_id,
+        "close_evidence_refs": ["repo://src/lib.rs#L10-L20"],
+        "closed_at": "2026-11-21T10:00:00Z"
+    });
+
+    if let Some(closing_head_sha) = closing_head_sha {
+        close_action["closing_head_sha"] = Value::String(closing_head_sha.to_owned());
+    }
+
+    serde_json::json!({
+        "contract_version": "0.2",
+        "request_id": request_id,
+        "operation": "finding",
+        "payload": {
+            "action": "close",
+            "close_action": close_action
+        }
+    })
+    .to_string()
+}
+
+fn create_open_finding_for_close_reason_test(
+    db: &std::path::Path,
+    request_prefix: &str,
+) -> (String, Uuid, Uuid) {
+    let item = work_item();
+    let anchor_id = Uuid::new_v4();
+    let finding_id = Uuid::new_v4();
+
+    let created_anchor = response(&invoke(
+        db,
+        &v02_anchor_request(
+            &format!("{request_prefix}-anchor"),
+            anchor_id,
+            &item,
+        ),
+    ));
+    assert_eq!(created_anchor["ok"], Value::Bool(true), "{created_anchor}");
+
+    let created_finding = response(&invoke(
+        db,
+        &v02_finding_request(
+            &format!("{request_prefix}-finding"),
+            "create",
+            finding_id,
+            anchor_id,
+            &item,
+            "open",
+        ),
+    ));
+    assert_eq!(
+        created_finding["ok"],
+        Value::Bool(true),
+        "{created_finding}"
+    );
+
+    (item, anchor_id, finding_id)
+}
+
+#[test]
+fn finding_close_with_malformed_closing_head_sha_returns_evidence_required_reason() {
+    let db = database_path("reason-close-malformed-sha");
+    let _cleanup = Removal(db.clone());
+
+    let (_item, _anchor_id, finding_id) =
+        create_open_finding_for_close_reason_test(&db, "malformed-sha");
+
+    let rejected = response(&invoke(
+        &db,
+        &v02_close_request(
+            "reason-close-malformed-sha",
+            finding_id,
+            Some("not-a-sha"),
+        ),
+    ));
+
+    assert_v02_reason(
+        &rejected,
+        "INVALID_CONTENT",
+        "finding_close_evidence_required",
+    );
+}
+
+#[test]
+fn finding_close_without_closing_head_sha_returns_evidence_required_reason() {
+    let db = database_path("reason-close-missing-sha");
+    let _cleanup = Removal(db.clone());
+
+    let (_item, _anchor_id, finding_id) =
+        create_open_finding_for_close_reason_test(&db, "missing-sha");
+
+    let rejected = response(&invoke(
+        &db,
+        &v02_close_request(
+            "reason-close-missing-sha",
+            finding_id,
+            None,
+        ),
+    ));
+
+    assert_v02_reason(
+        &rejected,
+        "INVALID_CONTENT",
+        "finding_close_evidence_required",
+    );
+}
+
+#[test]
+fn typed_record_with_unknown_record_type_returns_invalid_record_type_without_reason() {
+    let db = database_path("reason-invalid-record-type");
+    let _cleanup = Removal(db.clone());
+
+    let item = work_item();
+    let anchor_id = Uuid::new_v4();
+
+    let created_anchor = response(&invoke(
+        &db,
+        &v02_anchor_request("reason-invalid-record-type-anchor", anchor_id, &item),
+    ));
+    assert_eq!(
+        created_anchor["ok"],
+        Value::Bool(true),
+        "{created_anchor}"
+    );
+
+    let mut request: Value = serde_json::from_str(&v02_typed_record_request(
+        "reason-invalid-record-type",
+        Uuid::new_v4(),
+        anchor_id,
+        &item,
+    ))
+    .expect("typed_record request helper must produce valid JSON");
+
+    request["payload"]["record"]["record_type"] =
+        Value::String("unknown_type".to_owned());
+
+    let rejected = response(&invoke(&db, &request.to_string()));
+
+    assert_eq!(
+        error_code(&rejected),
+        "INVALID_RECORD_TYPE",
+        "{rejected}"
+    );
+    assert!(
+        rejected["error"].get("details").is_none(),
+        "INVALID_RECORD_TYPE is a top-level code and must not carry a reason: {rejected}"
+    );
+}

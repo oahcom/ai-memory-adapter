@@ -474,32 +474,38 @@ pub struct FindingCloseAction {
 
 impl FindingCloseAction {
     pub fn validate(&self) -> AdapterResult<()> {
-    if self.closing_head_sha.trim().is_empty() {
-        return Err(AdapterError::FindingCloseEvidenceRequired(
-            "closing_head_sha must not be empty".into(),
-        ));
+        if self.closing_head_sha.trim().is_empty() {
+            return Err(AdapterError::FindingCloseEvidenceRequired(
+                "closing_head_sha must not be empty".into(),
+            ));
+        }
+
+        // A malformed SHA is a close-evidence failure too. Do not allow the
+        // generic Validation variant to escape into the stdio error mapper.
+        validate_git_sha(&self.closing_head_sha, "closing_head_sha").map_err(|error| {
+            AdapterError::FindingCloseEvidenceRequired(format!(
+                "closing_head_sha is invalid: {error}"
+            ))
+        })?;
+
+        if self.close_evidence_refs.is_empty() {
+            return Err(AdapterError::FindingCloseEvidenceRequired(
+                "finding close requires at least one evidence reference".into(),
+            ));
+        }
+
+        if self
+            .close_evidence_refs
+            .iter()
+            .any(|reference| reference.trim().is_empty())
+        {
+            return Err(AdapterError::FindingCloseEvidenceRequired(
+                "finding close evidence references must not be empty".into(),
+            ));
+        }
+
+        Ok(())
     }
-
-    validate_git_sha(&self.closing_head_sha, "closing_head_sha")?;
-
-    if self.close_evidence_refs.is_empty() {
-        return Err(AdapterError::FindingCloseEvidenceRequired(
-            "finding close requires at least one evidence reference".into(),
-        ));
-    }
-
-    if self
-        .close_evidence_refs
-        .iter()
-        .any(|reference| reference.trim().is_empty())
-    {
-        return Err(AdapterError::FindingCloseEvidenceRequired(
-            "finding close evidence references must not be empty".into(),
-        ));
-    }
-
-    Ok(())
-}
 }
 
 /// Truncation reason returned by the context compiler.

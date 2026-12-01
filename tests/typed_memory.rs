@@ -1063,3 +1063,66 @@ async fn finding_must_start_open_and_cannot_transition_back_to_open() {
     assert_eq!(persisted_status, "in_progress");
     assert_eq!(transition_events, 1);
 }
+
+struct ReviewerScopeViolationSource {
+    anchor: ExactAnchor,
+    record: TypedMemoryRecord,
+}
+
+#[async_trait::async_trait]
+impl ai_memory_adapter::context::compiler::TypedContextSource
+    for ReviewerScopeViolationSource
+{
+    async fn get_anchor(
+        &self,
+        _work_item_id: &str,
+        _anchor_id: Uuid,
+    ) -> Result<ExactAnchor, ai_memory_adapter::adapter::AdapterError> {
+        Ok(self.anchor.clone())
+    }
+
+    async fn list_records_for_anchor(
+        &self,
+        _work_item_id: &str,
+        _anchor_id: Uuid,
+        _role: CompileRole,
+    ) -> Result<Vec<TypedMemoryRecord>, ai_memory_adapter::adapter::AdapterError> {
+        // Deliberately return an implementation_note to a reviewer request.
+        // SQLite's normal reviewer allowlist would exclude this record.
+        Ok(vec![self.record.clone()])
+    }
+
+    async fn list_findings_for_anchor(
+        &self,
+        _work_item_id: &str,
+        _anchor_id: Uuid,
+    ) -> Result<Vec<Finding>, ai_memory_adapter::adapter::AdapterError> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn compile_context_rejects_reviewer_scope_violation_from_source_substitute() {
+    let anchor = anchor();
+    let prohibited_record = record(
+        &anchor,
+        RecordType::ImplementationNote,
+        "This implementation note must not enter reviewer context.",
+    );
+
+    let source = ReviewerScopeViolationSource {
+        anchor: anchor.clone(),
+        record: prohibited_record,
+    };
+
+    let reviewer_request = request(&anchor, CompileRole::Reviewer);
+    let result = compile_context(&source, &reviewer_request).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(ai_memory_adapter::adapter::AdapterError::ReviewerScopeViolation(_))
+        ),
+        "compile_context must reject a prohibited reviewer candidate: {result:?}",
+    );
+}
