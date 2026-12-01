@@ -13,7 +13,7 @@
     "CARRIER-GOVERNANCE-BOOTSTRAP": {
       "description": "Initial carrier governance registry and pull request template deployment.",
       "status": "ACTIVE",
-      "canonical_pr": 0,
+      "canonical_pr": 136,
       "protocol_parent": null,
       "allowed_roles": [
         "CANONICAL"
@@ -23,7 +23,7 @@
       "description": "Read-only CI enforcement of the carrier governance registry, subordinate to the bootstrap deployment.",
       "status": "ACTIVE",
       "canonical_pr": null,
-      "protocol_parent": 0,
+      "protocol_parent": 136,
       "allowed_roles": [
         "SUBORDINATE"
       ]
