@@ -748,9 +748,8 @@ mod tests {
         let capability = signed_capability("Worker", &["memory.store", "memory.retrieve"], key);
         let request = typed_request(capability, "retrieve");
 
-        let verified =
-            verify_typed_and_authenticate(&request, key)
-                .expect("typed capability must be authorized");
+        let verified = verify_typed_and_authenticate(&request, key)
+            .expect("typed capability must be authorized");
 
         assert_eq!(verified.role, "Worker");
         assert_eq!(capability_author_role(&verified), Ok("implementer"));

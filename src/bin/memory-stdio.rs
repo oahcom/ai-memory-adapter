@@ -504,17 +504,18 @@ async fn handle(
         };
 
         if version == CONTRACT_VERSION_V2 {
-            verified_capability =
-                match ai_memory_adapter::capability::verify_typed_and_authenticate(&request, &key) {
-                    Ok(capability) => Some(capability),
-                    Err(failure) => {
-                        return error_response_with_envelope(
-                            version,
-                            request_id_value,
-                            &Failure::new(failure.code, failure.message),
-                        );
-                    }
-                };
+            verified_capability = match ai_memory_adapter::capability::verify_typed_and_authenticate(
+                &request, &key,
+            ) {
+                Ok(capability) => Some(capability),
+                Err(failure) => {
+                    return error_response_with_envelope(
+                        version,
+                        request_id_value,
+                        &Failure::new(failure.code, failure.message),
+                    );
+                }
+            };
         } else if let Err(failure) =
             ai_memory_adapter::capability::authorize_request(&request, &key)
         {
@@ -593,9 +594,7 @@ async fn handle(
                     "CAPABILITY_ROLE_DENIED" => {
                         "capability role is not permitted to compile typed context"
                     }
-                    "CAPABILITY_SCOPE_DENIED" => {
-                        "capability is not authorized for this work item"
-                    }
+                    "CAPABILITY_SCOPE_DENIED" => "capability is not authorized for this work item",
                     "COMPILE_CONTEXT_INVALID" => "compile_context request is invalid",
                     _ => "typed context compilation failed",
                 };
