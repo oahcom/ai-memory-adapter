@@ -251,7 +251,7 @@ fn adapter_failure(error: AdapterError) -> Failure {
     }
 }
 
-async fn handle(request: Value, db_path: &str, slot: &mut Option<SqliteStorage>) -> Value {
+async fn handle_inner(request: Value, db_path: &str, slot: &mut Option<SqliteStorage>) -> Value {
     let Some(object) = request.as_object() else {
         return error_response(
             "",
@@ -272,7 +272,7 @@ async fn handle(request: Value, db_path: &str, slot: &mut Option<SqliteStorage>)
             ),
         );
     };
-    if version != CONTRACT_VERSION {
+    if !matches!(version, "0.1" | "0.2") {
         return error_response(
             request_id,
             &Failure::new(
@@ -899,4 +899,26 @@ impl Failure {
             message: message.into(),
         }
     }
+}
+
+async fn handle(request: Value, db_path: &str, slot: &mut Option<SqliteStorage>) -> Value {
+    let version = request
+        .get("contract_version")
+        .and_then(Value::as_str)
+        .filter(|version| matches!(*version, "0.1" | "0.2"))
+        .map(str::to_owned);
+
+    let is_capabilities = request.get("operation").and_then(Value::as_str) == Some("capabilities");
+
+    let mut response = handle_inner(request, db_path, slot).await;
+
+    if let Some(version) = version {
+        response["contract_version"] = json!(if is_capabilities {
+            CONTRACT_VERSION
+        } else {
+            version.as_str()
+        });
+    }
+
+    response
 }
