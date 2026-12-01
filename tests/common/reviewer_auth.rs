@@ -185,6 +185,14 @@ pub fn fixture_with_revoked_key(input: &ReviewContextInput, revoked: bool) -> Re
             "reviewer_session_id": binding.reviewer_session_id,
             "expires_at": binding.expires_at,
             "artifact_types": ["CANDIDATE_SOURCE_TREE", "CANDIDATE_UNIFIED_DIFF"],
+            "source_tree_digest": input.repo_context.as_ref()
+                .map(|document| ai_memory_adapter::convergence::sha256(
+                    document.content.as_bytes()
+                ))
+                .unwrap_or_default(),
+            "unified_diff_digest": ai_memory_adapter::convergence::sha256(
+                input.diff.content.as_bytes()
+            ),
             "artifacts": [
                 {
                     "artifact_type": "CANDIDATE_SOURCE_TREE",

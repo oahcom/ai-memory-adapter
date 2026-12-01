@@ -188,9 +188,25 @@ impl StructuredMemoryStore {
 
     async fn insert_inner(
         &self,
+        memory: EngineeringMemory,
+        principal: &StructuredPrincipal,
+        attestation: Option<&crate::so_mcp_authority::VerifiedPurposeEnvelope>,
+    ) -> AdapterResult<bool> {
+        self.insert_inner_at(
+            memory,
+            principal,
+            attestation,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+    }
+
+    pub(crate) async fn insert_inner_at(
+        &self,
         mut memory: EngineeringMemory,
         principal: &StructuredPrincipal,
         attestation: Option<&crate::so_mcp_authority::VerifiedPurposeEnvelope>,
+        now: i64,
     ) -> AdapterResult<bool> {
         principal.validate(principal.role())?;
 
@@ -290,9 +306,7 @@ impl StructuredMemoryStore {
                 .ok_or_else(|| {
                     AdapterError::Storage("PROVENANCE_TRUST_ELEVATION_UNVERIFIED".to_owned())
                 })?;
-            if verified.expires_at() <= chrono::Utc::now().timestamp()
-                || verified.expires_at() <= verified.verified_at()
-            {
+            if verified.expires_at() <= now || verified.expires_at() <= verified.verified_at() {
                 return Err(AdapterError::Storage(
                     "PROVENANCE_TRUST_ATTESTATION_EXPIRED".to_owned(),
                 ));
@@ -1220,6 +1234,8 @@ mod tests {
             "producer_identity": node.producer_identity,
             "producer_role": node.producer_role
         });
+        let verified_at = chrono::Utc::now().timestamp();
+        let expires_at = verified_at + 60;
         let mut envelope = crate::so_mcp_authority::PurposeEnvelope {
             schema_version: "ma-purpose-envelope/v1".into(),
             signature_domain: "MA-PURPOSE-ENVELOPE-V1".into(),
@@ -1229,8 +1245,8 @@ mod tests {
             trust_root_version: 1,
             signature_algorithm: "Ed25519".into(),
             signature_purpose: "provenance-attestation".into(),
-            issued_at: 90,
-            expires_at: 200,
+            issued_at: verified_at - 10,
+            expires_at,
             audience: "ma.memory-adapter".into(),
             claims,
             signature: String::new(),
@@ -1247,15 +1263,17 @@ mod tests {
             envelope,
             "provenance-attestation",
             "ma.memory-adapter",
-            100,
+            verified_at,
         )
         .unwrap();
+        assert!(verified.verified_at() < verified.expires_at());
 
         let error = store
-            .insert_with_provenance_attestation(
+            .insert_inner_at(
                 memory,
                 &StructuredPrincipal::test_verified(AuthorRole::Implementer),
-                &verified,
+                Some(&verified),
+                expires_at,
             )
             .await
             .expect_err("expired attestation must fail closed");

@@ -750,9 +750,34 @@ fn verify_candidate_authorization(
                 .iter()
                 .any(|item| item.as_str() == Some("CANDIDATE_UNIFIED_DIFF"))
     });
+    // These top-level claims are part of the signed reviewer authorization,
+    // independently binding the actual candidate source-tree and diff bytes.
+    let source_tree_digest = claims
+        .get("source_tree_digest")
+        .and_then(serde_json::Value::as_str);
+    let unified_diff_digest = claims
+        .get("unified_diff_digest")
+        .and_then(serde_json::Value::as_str);
+    let valid_sha256 = |digest: &str| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    let repo_context = input
+        .repo_context
+        .as_ref()
+        .ok_or(ReviewContextError::MissingRepoContext)?;
+    let actual_source_tree_digest = crate::convergence::sha256(repo_context.content.as_bytes());
+    let actual_unified_diff_digest = crate::convergence::sha256(input.diff.content.as_bytes());
+    let artifact_digests_match = source_tree_digest.is_some_and(valid_sha256)
+        && unified_diff_digest.is_some_and(valid_sha256)
+        && Some(actual_source_tree_digest.as_str()) == source_tree_digest
+        && unified_diff_digest == Some(actual_unified_diff_digest.as_str());
     let expires = claims.get("expires_at").and_then(serde_json::Value::as_i64);
     if !exact
         || !artifacts_bound
+        || !artifact_digests_match
         || expires != Some(binding.expires_at)
         || verified.expires_at() != binding.expires_at
         || verified.signer_identity() != input.identity.reviewer_account_id
@@ -807,10 +832,6 @@ fn verify_candidate_authorization(
         input.diff.content.as_bytes(),
     )?;
 
-    let repo_context = input
-        .repo_context
-        .as_ref()
-        .ok_or(ReviewContextError::MissingRepoContext)?;
     verify_artifact(
         "CANDIDATE_SOURCE_TREE",
         &repo_context.source_ref,

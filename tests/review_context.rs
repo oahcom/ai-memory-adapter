@@ -876,3 +876,28 @@ fn reviewer_authorization_rejects_missing_artifacts_claim() {
         Err(ReviewContextError::CandidateAuthorizationInvalid)
     );
 }
+
+#[test]
+fn reviewer_authorization_rejects_resigned_candidate_artifact_digest_mismatches() {
+    let value = input();
+    let fixture = reviewer_auth::fixture(&value);
+
+    for claim in ["source_tree_digest", "unified_diff_digest"] {
+        let mut authorization = fixture.authorization.clone();
+        authorization.claims[claim] = serde_json::Value::String("0".repeat(64));
+        reviewer_auth::resign_envelope(&mut authorization, &fixture.authorization_signer);
+
+        assert_eq!(
+            compile_context_authenticated(
+                value.clone(),
+                CompileOptions::default(),
+                &fixture.root,
+                fixture.isolation.clone(),
+                authorization,
+                &fixture.binding,
+            ),
+            Err(ReviewContextError::CandidateAuthorizationInvalid),
+            "a valid signature cannot authorize an incorrect {claim}"
+        );
+    }
+}
