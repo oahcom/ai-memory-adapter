@@ -1761,6 +1761,7 @@ mod tests {
             anchor_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
             transition_id: "transition-001".into(),
             evidence_refs: vec!["sha256:artifact".into()],
+            expected_revision: 0,
         };
 
         assert!(request.validate().is_err());
