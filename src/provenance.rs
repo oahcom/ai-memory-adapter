@@ -144,9 +144,11 @@ pub struct EffectiveConfidentiality {
 }
 impl EffectiveConfidentiality {
     pub fn permits(&self, principal: &str, purpose: &str, audience: &str) -> bool {
-        self.labels
-            .iter()
-            .all(|label| label.permits(principal, purpose, audience))
+        !self.labels.is_empty()
+            && self
+                .labels
+                .iter()
+                .all(|label| label.permits(principal, purpose, audience))
     }
 }
 
@@ -545,5 +547,42 @@ mod tests {
             graph.effective_provenance("a", &r),
             Err(ProvenanceError::Cycle)
         );
+    }
+
+    #[test]
+    fn empty_confidentiality_labels_fail_closed() {
+        let effective = EffectiveConfidentiality {
+            labels: Vec::new(),
+            level: ConfidentialityLevel::Restricted,
+        };
+
+        assert_eq!(effective.level, ConfidentialityLevel::Restricted);
+        assert!(!effective.permits("principal", "retrieve", "reviewer"));
+    }
+
+    #[test]
+    fn inherited_empty_confidentiality_labels_fail_closed() {
+        let mut graph = ProvenanceGraph::default();
+
+        let mut parent = node("parent", vec![], ConfidentialityLevel::Public);
+        parent.confidentiality_labels.clear();
+        let parent_digest = parent.canonical_digest().unwrap();
+        graph.insert(parent).unwrap();
+
+        let mut child = node("child", vec!["parent".into()], ConfidentialityLevel::Public);
+        child.confidentiality_labels.clear();
+        child
+            .source_node_digests
+            .insert("parent".into(), parent_digest);
+        graph.insert(child).unwrap();
+
+        let mut registry = TransformationRegistry::default();
+        registry.register("source", "1").unwrap();
+
+        let effective = graph.effective_confidentiality("child", &registry).unwrap();
+
+        assert!(effective.labels.is_empty());
+        assert_eq!(effective.level, ConfidentialityLevel::Restricted);
+        assert!(!effective.permits("principal", "retrieve", "reviewer"));
     }
 }
