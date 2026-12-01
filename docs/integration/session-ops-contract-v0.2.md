@@ -148,13 +148,18 @@ V2-TRANSPORT-14: Process launch failure, timeout and abnormal termination MUST r
 
 ### 2.2 Request envelope
 
-Every request MUST use the following envelope:
+Every v0.2 request MUST use the following envelope structure. The `contract_version`, `operation` and `request_id` fields are mandatory. Operation-specific fields MUST be supplied as top-level fields of the request envelope.
+
+A v0.2 typed Store request MUST contain top-level `scope` and `memory` fields. A v0.2 typed Retrieve request MUST contain top-level `scope` and `filter` fields. The operation-specific fields MUST NOT be wrapped in an envelope-level `payload` object.
+
+The following example shows a v0.2 typed Retrieve list request:
 
 ```json
 {
   "contract_version": "0.2",
   "operation": "retrieve",
   "request_id": "req-20261130-context-source-0001",
+<<<<<<< HEAD
   "payload": {
     "scope": {
       "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
@@ -172,6 +177,18 @@ Every request MUST use the following envelope:
         "deterministic_check_output"
       ]
     }
+=======
+  "scope": {
+    "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
+    "repository": "oahcom/ai-memory-adapter"
+  },
+  "filter": {
+    "mode": "list",
+    "kind": "invariant",
+    "verification_status": "verified",
+    "limit": 50,
+    "offset": 0
+>>>>>>> 5190a0f (docs(contract): state the v0.2 typed Retrieve wire shape and pin the flat content_hash preimage)
   }
 }
 ```
@@ -183,18 +200,21 @@ The envelope fields are:
 | contract_version | string | Exactly `0.2` |
 | request_id | string | Non-empty; globally unique across all validated request scopes. |
 | operation | string | Exactly `store` or `retrieve` |
-| payload | object | Required JSON object containing operation-specific fields |
+| scope | object | The top-level scope object MUST contain exactly `work_item_id` and `repository`. Both fields MUST be validated according to V2-CANON-05. Additional fields are rejected. There is no `mode` and no `session_id`. |
+| memory | object | Required top-level object for v0.2 typed Store; MUST conform exactly to the `StoreMemory` request fields defined in §4.2. |
+| filter | object | Required top-level object for v0.2 typed Retrieve; MUST conform to the selector and filter rules defined in §9.2. |
 
-Operation-specific fields MUST be nested inside `payload`. The `scope` object MUST be contained inside `payload`; it MUST NOT be supplied as a top-level envelope field.
+The v0.2 typed Store request `memory` object MUST contain exactly `kind`, `schema_version`, `content_hash`, `created_by`, `provenance`, `verification_status` and `payload`. The `payload` field inside `memory` is the type-specific record payload. It is not an envelope-level wrapper.
 
-V2-TRANSPORT-15: All v0.1 envelope framing and validation requirements MUST continue to apply.
+An envelope-level `payload` field MUST NOT be used to carry v0.2 typed Store or Retrieve operation fields. A v0.2 typed request that supplies `scope`, `memory` or `filter` only inside an envelope-level `payload` object MUST be rejected. An implementation MUST NOT reinterpret such a request as a valid v0.2 typed request.
+
+V2-TRANSPORT-15: All v0.1 envelope framing and validation requirements MUST continue to apply to v0.1 requests. The v0.2 typed request structure defined in this section MUST be validated independently. Preserving v0.1 compatibility MUST NOT cause a v0.2 typed request to be interpreted using the v0.1 envelope structure.
 
 V2-TRANSPORT-16: Unknown operations MUST return `INVALID_OPERATION`.
 
 V2-TRANSPORT-17: Unknown fields MUST NOT be allowed to weaken scope, provenance, immutability or authorization constraints.
 
 V2-TRANSPORT-18: Every accepted request MUST produce exactly one correlated response.
-
 ### 2.3 Response envelope
 
 Successful response:
@@ -1660,9 +1680,13 @@ V2-OPS-03: A request using contract_version 0.1 MUST be rejected if it contains 
 
 V2-OPS-08 through V2-OPS-22 are withdrawn by this revision: they defined operations that contract v0.2 does not define.
 
-### 9.2 Typed record submission through store
+### 9.2 Typed record submission and retrieval through store and retrieve
 
-Typed engineering-memory records MUST be submitted through the existing `store` operation using `contract_version` equal to `"0.2"`. The `memory` request object MUST use the request-field subset of the common typed-memory envelope defined in §4.2. There is no `store_typed` operation.
+Typed engineering-memory records MUST be submitted through the existing `store` operation using `contract_version` equal to `"0.2"`. The `memory` request object MUST conform exactly to the `StoreMemory` request structure defined in §4.2. There is no `store_typed` wire operation.
+
+#### v0.2 typed Store
+
+A v0.2 typed Store request MUST contain top-level `scope` and `memory` fields. It MUST NOT wrap these fields in an envelope-level `payload` object.
 
 A v0.2 typed Store request MUST have this shape:
 
@@ -1671,47 +1695,63 @@ A v0.2 typed Store request MUST have this shape:
   "contract_version": "0.2",
   "operation": "store",
   "request_id": "req-20261130-0001",
-  "payload": {
-    "scope": {
-      "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
-      "repository": "oahcom/ai-memory-adapter"
+  "scope": {
+    "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
+    "repository": "oahcom/ai-memory-adapter"
+  },
+  "memory": {
+    "kind": "open_finding",
+    "schema_version": 1,
+    "content_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "created_by": {
+      "actor_id": "so-owner",
+      "role": "coordinator",
+      "session_id": "session-001"
     },
-    "memory": {
-      "kind": "open_finding",
-      "schema_version": 1,
-      "content_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-      "created_by": {
-        "actor_id": "so-owner",
-        "role": "coordinator",
-        "session_id": "session-001"
-      },
-      "provenance": {
-        "source_type": "work_item",
-        "source_id": "wi_550e8400-e29b-41d4-a716-446655440000",
-        "captured_at": "2026-11-30T10:00:00Z"
-      },
-      "verification_status": "unverified",
-      "payload": {
-        "finding_id": "finding-20261130-0001",
-        "severity": "MAJOR",
-        "description": "Receipt replay must preserve original memory identity",
-        "status": "open",
-        "first_discovered_head_sha": "0123456789abcdef0123456789abcdef01234567",
-        "first_discovered_at": "2026-11-30T10:00:00Z",
-        "closed_at": null,
-        "closed_validation_head_sha": null,
-        "closure_anchor_id": null,
-        "related_attempt_ids": [],
-        "related_anchor_ids": []
-      }
+    "provenance": {
+      "source_type": "work_item",
+      "source_id": "wi_550e8400-e29b-41d4-a716-446655440000",
+      "captured_at": "2026-11-30T10:00:00Z"
+    },
+    "verification_status": "unverified",
+    "payload": {
+      "finding_id": "finding-20261130-0001",
+      "severity": "MAJOR",
+      "description": "Receipt replay must preserve original memory identity",
+      "status": "open",
+      "first_discovered_head_sha": "0123456789abcdef0123456789abcdef01234567",
+      "first_discovered_at": "2026-11-30T10:00:00Z",
+      "closed_at": null,
+      "closed_validation_head_sha": null,
+      "closure_anchor_id": null,
+      "related_attempt_ids": [],
+      "related_anchor_ids": []
     }
   }
 }
 ```
 
-The `work_item_id` and `repository` MUST be validated according to V2-CANON-05. The request `memory` object MUST contain exactly the fields defined in §4.2. The request MUST NOT contain `memory_id`, `created_at`, `work_item_id`, `record_type` or `record_id` inside `memory`.
+The top-level `scope` object MUST contain exactly `work_item_id` and `repository`. Both fields MUST be validated according to V2-CANON-05.
 
+<<<<<<< HEAD
 MA MUST generate `memory_id` as a UUIDv4 and `created_at` as a UTC RFC3339 timestamp. MA MUST set the persisted envelope `work_item_id` to the validated `scope.work_item_id`. MA MUST validate the complete type-specific payload before persistence and MUST verify `content_hash` according to V2-TM-66 through V2-TM-71 and V2-CANON-10.
+=======
+The top-level `memory` object MUST contain exactly the seven request fields defined by `StoreMemory` in §4.2:
+
+- `kind`
+- `schema_version`
+- `content_hash`
+- `created_by`
+- `provenance`
+- `verification_status`
+- `payload`
+
+Unknown fields MUST be rejected. The request MUST NOT contain `memory_id`, `created_at`, `work_item_id`, `record_type` or `record_id` inside `memory`.
+
+The `payload` field inside `memory` MUST contain the type-specific record payload. It MUST NOT be interpreted as an envelope-level wrapper. A v0.2 typed Store request that supplies `scope` and `memory` only inside an envelope-level `payload` MUST be rejected.
+
+MA MUST generate `memory_id` as a UUIDv4 and `created_at` as a UTC RFC3339 timestamp at first successful persistence. MA MUST set the persisted envelope `work_item_id` to the validated top-level `scope.work_item_id`. MA MUST validate the complete type-specific payload before persistence and MUST verify `content_hash` according to V2-TM-66 through V2-TM-71 and the applicable canonicalization rules.
+>>>>>>> 5190a0f (docs(contract): state the v0.2 typed Retrieve wire shape and pin the flat content_hash preimage)
 
 The existing `memories` table is the v0.1 compatibility store for ordinary memories. A v0.2 typed Store request MUST NOT insert, update or otherwise depend on a row in `memories`. The complete persisted typed envelope MUST be stored in `typed_memories`, and its receipt MUST be stored in `store_receipts`, in the same SQLite transaction.
 
@@ -1727,7 +1767,7 @@ A successful v0.2 typed Store response MUST have this exact result object:
 }
 ```
 
-The first successful response and every successful replay MUST return the same five fields with the same values. MA MUST NOT add replay-specific fields or generate a new memory_id on replay.
+The first successful response and every successful replay MUST return the same five fields with the same values. MA MUST NOT generate a new `memory_id` or a new receipt on replay.
 
 V2-OPS-04: `store` MUST validate the complete type-specific schema before persistence.
 
@@ -1739,10 +1779,208 @@ V2-OPS-07: A successful v0.2 typed Store response MUST identify the persisted `m
 
 V2-OPS-09: A v0.2 typed Store request MUST persist exactly one typed record and exactly one receipt in a single SQLite transaction. It MUST NOT create or modify a row in the v0.1 `memories` table.
 
+#### v0.2 typed Retrieve
+
+A v0.2 typed Retrieve request MUST use the existing `retrieve` operation with `contract_version` equal to `"0.2"`. There is no separate typed Retrieve wire operation. A v0.2 typed Retrieve request MUST contain top-level `scope` and `filter` fields. It MUST NOT use an envelope-level `payload` wrapper.
+
+The request scope for every Retrieve mode MUST contain exactly `work_item_id` and `repository`, validated according to V2-CANON-05. Retrieve does not define a client-selected session scope. A record's session identity is read only from that record's `created_by.session_id`; a request MUST NOT supply a session identifier to select or redefine record ownership.
+
+The top-level `filter` object MUST contain a `mode` field that explicitly selects exactly one Retrieve action. Implementations MUST NOT infer the action from the presence or absence of other filter fields.
+
+The supported modes and their exact fields are:
+
+| `filter.mode` | Allowed fields | Required fields | Result |
+|---|---|---|---|
+| `memory_id` | `mode`, `memory_id` | `memory_id` | A single record |
+| `list` | `mode`, `kind`, `verification_status`, `limit`, `offset` | None | A record list |
+| `receipt` | `mode`, `receipt_identity` | `receipt_identity` | A store receipt |
+
+For `memory_id`, `filter.memory_id` MUST be a non-empty string. The filter MUST NOT contain fields other than `mode` and `memory_id`.
+
+For `list`, `kind` and `verification_status` are optional filters. `limit` defaults to 50 when omitted or zero and MUST NOT exceed 100. `offset` defaults to zero and MUST be a non-negative integer. The filter MUST NOT contain fields other than `mode`, `kind`, `verification_status`, `limit`, and `offset`.
+
+For `receipt`, `filter.receipt_identity` MUST be an object containing exactly `request_id`, `request_digest`, and `scope_key`. All three fields are required. The filter MUST NOT contain fields other than `mode` and `receipt_identity`.
+
+A single-record lookup by `memory_id` MUST have this shape:
+
+```json
+{
+  "contract_version": "0.2",
+  "operation": "retrieve",
+  "request_id": "req-20261130-retrieve-one-0001",
+  "scope": {
+    "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
+    "repository": "oahcom/ai-memory-adapter"
+  },
+  "filter": {
+    "mode": "memory_id",
+    "memory_id": "550e8400-e29b-41d4-a716-446655440000"
+  }
+}
+```
+
+A typed-record list lookup MUST have this shape. The `kind` and `verification_status` filters are optional. If omitted, they MUST NOT restrict results by that dimension. `limit` and `offset` are optional pagination fields.
+
+```json
+{
+  "contract_version": "0.2",
+  "operation": "retrieve",
+  "request_id": "req-20261130-retrieve-list-0001",
+  "scope": {
+    "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
+    "repository": "oahcom/ai-memory-adapter"
+  },
+  "filter": {
+    "mode": "list",
+    "kind": "invariant",
+    "verification_status": "verified",
+    "limit": 50,
+    "offset": 0
+  }
+}
+```
+
+A `kind` filter MUST be one of the eight lowercase `kind` values defined in §4.2. A `verification_status` filter MUST be a supported verification status defined by the typed-memory contract.
+
+A Store receipt lookup MUST have this shape:
+
+```json
+{
+  "contract_version": "0.2",
+  "operation": "retrieve",
+  "request_id": "req-20261130-retrieve-receipt-0001",
+  "scope": {
+    "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
+    "repository": "oahcom/ai-memory-adapter"
+  },
+  "filter": {
+    "mode": "receipt",
+    "receipt_identity": {
+      "request_id": "req-20261130-0001",
+      "request_digest": "64-lowercase-hex",
+      "scope_key": "64-lowercase-hex"
+    }
+  }
+}
+```
+
+A receipt lookup MUST compare the complete receipt identity tuple: `request_id`, `request_digest`, and `scope_key`. The tuple MUST be supplied under `filter.receipt_identity`.
+
+If no receipt exists for the supplied `request_id`, the response MUST contain `"receipt": null`. If a receipt exists for that `request_id` but either `request_digest` or `scope_key` differs, the operation MUST fail with `IDEMPOTENCY_CONFLICT`. An implementation MUST NOT treat an identity mismatch as a cache miss.
+
+The supplied `scope_key` MUST equal the canonical scope key derived from the top-level `scope` object. A mismatch MUST fail with `IDEMPOTENCY_CONFLICT`.
+
+A request whose `filter` carries fields outside the set permitted for its `mode` MUST be rejected.
+
+The v0.2 typed Retrieve path MUST read typed records only from `typed_memories`. It MUST NOT read from `memories`, merge results from `memories`, or fall back to `memories` when no typed record matches. A legacy record stored only in `memories` MUST never be returned by a v0.2 typed Retrieve request. A v0.2 typed Retrieve request MUST NOT require a corresponding row in `memories`.
+
+A successful single-record lookup MUST return this result shape:
+
+```json
+{
+  "record": {
+    "memory_id": "550e8400-e29b-41d4-a716-446655440000",
+    "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
+    "kind": "invariant",
+    "schema_version": 1,
+    "content_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "created_at": "2026-11-30T10:00:00Z",
+    "created_by": {
+      "actor_id": "so-owner",
+      "role": "coordinator",
+      "session_id": "session-001"
+    },
+    "provenance": {
+      "source_type": "user_instruction",
+      "source_id": "issue-1822",
+      "captured_at": "2026-11-30T10:00:00Z"
+    },
+    "verification_status": "verified",
+    "payload": {
+      "invariant_id": "invariant-20261130-0001",
+      "statement": "Typed records are isolated by WorkItem scope."
+    }
+  }
+}
+```
+
+The `record` value MUST be the complete persisted typed-memory envelope defined in §4.2. It MUST include all envelope fields and the complete type-specific payload. MA MUST NOT synthesize a record from legacy storage or silently omit persisted envelope fields.
+
+If no typed record matches the requested `memory_id` within the authorized scope, the successful result MUST contain `"record": null`. A missing single record MUST NOT be converted into an empty list, a storage error or an invented error code. Authorization failures and scope-isolation failures MUST remain errors and MUST NOT be represented as `"record": null`.
+
+A successful list lookup MUST return this result shape:
+
+```json
+{
+  "records": [
+    {
+      "memory_id": "550e8400-e29b-41d4-a716-446655440000",
+      "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
+      "kind": "invariant",
+      "schema_version": 1,
+      "content_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "created_at": "2026-11-30T10:00:00Z",
+      "created_by": {
+        "actor_id": "so-owner",
+        "role": "coordinator",
+        "session_id": "session-001"
+      },
+      "provenance": {
+        "source_type": "user_instruction",
+        "source_id": "issue-1822",
+        "captured_at": "2026-11-30T10:00:00Z"
+      },
+      "verification_status": "verified",
+      "payload": {
+        "invariant_id": "invariant-20261130-0001",
+        "statement": "Typed records are isolated by WorkItem scope."
+      }
+    }
+  ]
+}
+```
+
+Every item in `records` MUST be a complete persisted typed-memory envelope. List results MUST be ordered by `created_at` descending, with `memory_id` ascending as the tie-breaker. Pagination MUST be applied after the requested scope and list filters have been enforced.
+
+If no typed records match a valid list request, the successful result MUST contain `"records": []`. An empty list is a successful result, not a not-found error. Authorization failures and scope-isolation failures MUST remain errors and MUST NOT be converted into an empty list.
+
+A successful receipt lookup MUST return this result shape:
+
+```json
+{
+  "receipt": {
+    "request_id": "req-20261130-0001",
+    "request_digest": "64-lowercase-hex",
+    "scope_key": "64-lowercase-hex",
+    "memory_id": "550e8400-e29b-41d4-a716-446655440000",
+    "created_at": "2026-11-30T10:00:00Z"
+  }
+}
+```
+
+If no receipt matches the complete receipt identity in the authorized scope, the successful result MUST contain `"receipt": null`. A receipt belonging to another scope MUST NOT be disclosed. A mismatched digest or scope for an existing `request_id` MUST return `IDEMPOTENCY_CONFLICT`, not a receipt belonging to a different identity.
+
+A Retrieve operation MUST NOT mutate typed records or Store receipts.
+
 V2-OPS-10: The v0.1 `store` and `retrieve` request, response and error behavior MUST remain unchanged. The v0.1 retrieval path MUST NOT return records stored only in `typed_memories`.
 
 V2-OPS-11: The v0.2 `retrieve` operation MUST retrieve typed records from `typed_memories` through the typed retrieval path and MUST enforce the requested v0.2 retrieval scope. It MUST NOT require a corresponding row in `memories`.
 
+V2-OPS-27: A v0.2 typed Store request MUST use top-level `scope` and `memory` fields. An envelope-level `payload` wrapper MUST be rejected. The `memory` object MUST conform exactly to the `StoreMemory` request structure defined in §4.2.
+
+V2-OPS-28: A v0.2 Retrieve request MUST use a top-level `scope` object containing exactly `work_item_id` and `repository`, and a top-level `filter` object containing an explicit `mode`. It MUST use the existing `retrieve` operation and MUST NOT introduce a new wire-level operation.
+
+V2-OPS-29: `filter.mode` MUST select exactly one of `memory_id`, `list`, or `receipt`. The fields permitted for each mode are fixed by §9.2; implementations MUST reject fields not permitted for the selected mode.
+
+V2-OPS-30: A `memory_id` lookup MUST return `{"record": null}` when no record matches. A list lookup MUST return `{"records": []}` when no records match. These no-match responses MUST NOT be used for authorization or scope failures. A successful lookup MUST return complete persisted typed-memory envelopes.
+
+V2-OPS-31: A list lookup MUST apply deterministic ordering by `created_at` descending and `memory_id` ascending as a tie-breaker. `limit` MUST default to 50 when omitted or zero and MUST NOT exceed 100; `offset` MUST default to zero and MUST be non-negative.
+
+V2-OPS-32: A receipt lookup MUST compare the complete `request_id`, `request_digest`, and `scope_key` tuple supplied in `filter.receipt_identity`. A reused `request_id` with a different digest or scope key MUST fail with `IDEMPOTENCY_CONFLICT`; a missing receipt MUST return `{"receipt": null}`. A receipt belonging to another scope or identity MUST NOT be disclosed.
+
+V2-OPS-33: Authorization failures and scope-isolation failures MUST be returned as errors. They MUST NOT be converted into `record: null`, an empty `records` array or `receipt: null`.
+
+V2-OPS-34: A v0.2 typed Retrieve operation MUST NOT mutate typed records or Store receipts.
 ### 9.3 Typed-memory tool surface
 
 The following seven identifiers define the frozen v0.2.1 typed-memory tool surface. They are capability identifiers, not memory-stdio wire operation names.
