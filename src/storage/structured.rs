@@ -127,8 +127,14 @@ impl StructuredMemoryStore {
         let metadata_json = canonical_json(&memory.metadata)
             .map_err(|error| AdapterError::Storage(error.to_string()))?;
 
-        // These are the 15 columns in the existing engineering_memories DDL.
-        // severity and all type-specific fields live in type_data_json.
+        // A logical memory is identified by memory_id, never by content_hash.
+        // V2-DEDUP-05 requires distinct logical record IDs to remain distinct,
+        // even when their content hashes are identical.
+        // V2-DEDUP-09 prohibits content-based merging across WorkItems.
+        //
+        // The only conflict ignored here is a repeated memory_id.
+        // Request-level idempotency is handled by store_receipts in the
+        // typed Store transaction, not by content-hash uniqueness.
         let result = sqlx::query(
             "INSERT INTO engineering_memories (
                 memory_id,
@@ -150,7 +156,7 @@ impl StructuredMemoryStore {
                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                 strftime('%Y-%m-%dT%H:%M:%fZ','now')
              )
-             ON CONFLICT(work_item_id, content_hash) DO NOTHING",
+             ON CONFLICT(memory_id) DO NOTHING",
         )
         .bind(&memory.memory_id)
         .bind(&memory.work_item_id)
@@ -545,7 +551,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn duplicate_hash_is_scoped_to_work_item() {
+    async fn v2_dedup_05_09_same_content_hash_different_work_items_remain_distinct() {
         let (store, path) = store().await;
 
         let mut first = execution("one", json!({}), finding());
@@ -569,6 +575,90 @@ mod tests {
             )
             .await
             .unwrap());
+
+        let rows_a = store
+            .load_for_role(
+                "WI-A",
+                AuthorRole::Implementer,
+                &StructuredPrincipal::test_verified(AuthorRole::Implementer),
+            )
+            .await
+            .unwrap();
+
+        let rows_b = store
+            .load_for_role(
+                "WI-B",
+                AuthorRole::Implementer,
+                &StructuredPrincipal::test_verified(AuthorRole::Implementer),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(rows_a.len(), 1);
+        assert_eq!(rows_b.len(), 1);
+
+        assert_eq!(rows_a[0].memory().memory_id, "one");
+        assert_eq!(rows_b[0].memory().memory_id, "two");
+
+        // content_hash covers work_item_id (V2-TM-03), so records in different
+        // WorkItems never share a digest. V2-DEDUP-09 therefore holds even
+        // before any dedup check; this test pins the row-level outcome.
+
+        drop(store);
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn v2_dedup_05_same_work_item_same_content_hash_different_memory_ids_are_retained() {
+        let (store, path) = store().await;
+
+        let first = execution("first", json!({}), finding());
+
+        let mut second = first.clone();
+        second.memory_id = "second".into();
+
+        assert!(store
+            .insert(
+                first,
+                &StructuredPrincipal::test_verified(AuthorRole::Implementer),
+            )
+            .await
+            .unwrap());
+
+        assert!(store
+            .insert(
+                second,
+                &StructuredPrincipal::test_verified(AuthorRole::Implementer),
+            )
+            .await
+            .unwrap());
+
+        let rows = store
+            .load_for_role(
+                "WI-TEST",
+                AuthorRole::Implementer,
+                &StructuredPrincipal::test_verified(AuthorRole::Implementer),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            rows.len(),
+            2,
+            "different logical memory IDs must both survive identical content hashes"
+        );
+
+        let mut ids = rows
+            .iter()
+            .map(|row| row.memory().memory_id.as_str())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["first", "second"]);
+
+        assert_eq!(
+            rows[0].stored.content_hash, rows[1].stored.content_hash,
+            "both records must have identical content hashes"
+        );
 
         drop(store);
         let _ = fs::remove_file(path);
