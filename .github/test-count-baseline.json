@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "baseline": {
+    "branch": "feat/wi08-flat-preimage-tests",
+    "head": "881f3e4",
+    "suite": "cargo test --verbose",
+    "passed": 418,
+    "failed": 0,
+    "ignored": 2
+  },
+  "gate": {
+    "minimum_passed": 418,
+    "maximum_failed": 0,
+    "expected_ignored": 2
+  },
+  "policy": {
+    "new_tests_require_baseline_change": false,
+    "baseline_reduction_requires_explicit_review": true,
+    "required_regression_test_names_remain_enforced": true
+  }
+}
