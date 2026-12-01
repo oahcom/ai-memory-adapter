@@ -101,6 +101,7 @@ pub struct TypedStoreRequest {
 pub struct TypedMemoryEnvelope {
     pub memory_id: String,
     pub work_item_id: String,
+    pub repository: String,
     pub kind: String,
     pub schema_version: i64,
     pub content_hash: String,
@@ -966,6 +967,7 @@ fn decode_envelope(row: &sqlx::sqlite::SqliteRow) -> Result<TypedMemoryEnvelope,
     Ok(TypedMemoryEnvelope {
         memory_id: row.try_get("memory_id").map_err(storage)?,
         work_item_id: row.try_get("work_item_id").map_err(storage)?,
+        repository: row.try_get("repository").map_err(storage)?,
         kind: row.try_get("kind").map_err(storage)?,
         schema_version: row.try_get("schema_version").map_err(storage)?,
         content_hash: row.try_get("content_hash").map_err(storage)?,
@@ -1074,6 +1076,7 @@ impl SqliteStorage {
             let envelope = TypedMemoryEnvelope {
                 memory_id: memory_id.clone(),
                 work_item_id: request.scope.work_item_id.clone(),
+                repository: request.scope.repository.clone(),
                 kind: request.memory.kind.clone(),
                 schema_version: request.memory.schema_version,
                 content_hash: request.memory.content_hash.clone(),
