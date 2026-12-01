@@ -1298,7 +1298,53 @@ relationship between a typed-memory row and its store receipt, as
 required by §8, V2-DB-10, and V2-DB-22. A replay MUST return the
 original receipt; it MUST NOT create an additional receipt.
 
-V2-DEDUP-16: Multiple observations of one AntiPattern MUST retain the same anti_pattern_id and logical identity. New observations MUST be represented by append-only occurrence references under that identity; they MUST NOT create a second AntiPattern identity or overwrite historical occurrence references.
+V2-DEDUP-16: Multiple observations of one AntiPattern MUST retain
+the same pattern_key, anti_pattern_id, and logical identity. The
+logical identity is determined by pattern_key as specified in
+V2-DEDUP-13; anti_pattern_id is the stable identifier of the
+existing AntiPattern record and MUST NOT be used as a substitute
+for pattern_key in the logical identity key.
+
+New observations of an existing AntiPattern MUST be recorded using
+the append_anti_pattern_occurrence capability. This capability is
+distinct from typed Store and MUST NOT create or modify a typed-memory
+record or a store_receipts row.
+
+The append_anti_pattern_occurrence capability MUST target an existing
+AntiPattern in the validated (work_item_id, repository) scope.
+It MUST enforce the applicable scope, actor, provenance, and write
+authorization requirements. It MUST verify that the target
+pattern_key and anti_pattern_id identify the same existing
+AntiPattern record.
+
+Each occurrence reference MUST have a stable, validated
+occurrence_ref. Its idempotency key MUST be
+(work_item_id, repository, pattern_key, occurrence_ref).
+The occurrence payload MUST have a canonical occurrence_digest
+computed according to the applicable canonicalization rules.
+
+A repeated submission with the same idempotency key and the same
+occurrence_digest MUST be idempotent and MUST NOT append a duplicate
+occurrence reference. A repeated submission with the same
+idempotency key but a different occurrence_digest MUST fail with
+IDEMPOTENCY_CONFLICT. A different occurrence_ref MAY be appended
+to the same AntiPattern.
+
+The append operation MUST be atomic. The occurrence reference and
+its idempotency information MUST be durably committed together
+before the operation is acknowledged. Existing occurrence
+references MUST NOT be removed, overwritten, or silently rewritten.
+
+Occurrence data MUST be persisted separately from the immutable
+typed-memory payload. The append operation MUST NOT alter the
+typed-memory record's immutable content or content_hash.
+
+The append_anti_pattern_occurrence capability MUST NOT create a
+store receipt and MUST NOT be treated as a v0.2 typed Store
+transaction under V2-OPS-09 or V2-DB-22. Its idempotency MUST be
+enforced by a concurrency-safe uniqueness constraint or equivalent
+mechanism on
+(work_item_id, repository, pattern_key, occurrence_ref).
 
 V2-DEDUP-17: The logical identity key MUST include work_item_id and repository. Equal identity fields in different WorkItems or repositories MUST NOT cause records to be merged.
 
@@ -1737,7 +1783,7 @@ V2-OPS-06: Invalid records MUST NOT be partially persisted.
 
 V2-OPS-07: A successful v0.2 typed Store response MUST identify the persisted `memory_id`, `content_hash`, `request_id`, `request_digest` and `scope_key`. The first successful response and every replay MUST have identical result fields and values.
 
-V2-OPS-09: A v0.2 typed Store request MUST persist exactly one typed record and exactly one receipt in a single SQLite transaction. It MUST NOT create or modify a row in the v0.1 `memories` table.
+V2-OPS-09: A v0.2 typed Store request invoking a typed-record Store capability MUST persist exactly one typed record and exactly one receipt in a single SQLite transaction. It MUST NOT create or modify a row in the v0.1 `memories` table. Requests invoking `append_anti_pattern_occurrence` are not v0.2 typed Store requests and MUST NOT be subject to the typed-record or receipt cardinality requirements of this rule.
 
 V2-OPS-10: The v0.1 `store` and `retrieve` request, response and error behavior MUST remain unchanged. The v0.1 retrieval path MUST NOT return records stored only in `typed_memories`.
 
@@ -1745,9 +1791,13 @@ V2-OPS-11: The v0.2 `retrieve` operation MUST retrieve typed records from `typed
 
 ### 9.3 Typed-memory tool surface
 
-The following eight identifiers define the frozen v0.2.1 typed-memory tool surface. They are capability identifiers, not memory-stdio wire operation names.
+The following nine identifiers define the v0.2.1 typed-memory capability surface. They are capability identifiers, not memory-stdio wire operation names.
 
-All eight capabilities MUST be exposed through the existing `store` or `retrieve` wire operation. Implementations MUST NOT accept these identifiers as values of the wire-level `operation` field. The capability identifier MUST determine the requested typed-memory action within the corresponding operation's request payload.
+All nine capabilities MUST be exposed through the existing `store` or `retrieve` wire operations. Implementations MUST NOT accept capability identifiers as values of the wire-level `operation` field.
+
+The capability identifier MUST determine the requested typed-memory action within the corresponding operation's request payload.
+
+The `append_anti_pattern_occurrence` capability MUST be invoked through the existing `store` wire operation and MUST be distinguished from typed Store capabilities by its capability identifier. It MUST NOT be interpreted as a v0.2 typed Store request. Its execution MUST NOT create or modify a typed-memory record or a `store_receipts` row.
 
 The capability-to-wire-operation mapping and current implementation status are:
 
@@ -1761,9 +1811,10 @@ The capability-to-wire-operation mapping and current implementation status are:
 | `validate_anchor` | `retrieve` | 未发现对应实现；尚未通过 wire 暴露。 |
 | `get_work_item_state` | `retrieve` | 未发现对应实现；尚未通过 wire 暴露。 |
 | `record_supersession` | `store` | 未发现对应实现；尚未通过 wire 暴露。 |
+| `append_anti_pattern_occurrence` | `store` | 尚未发现对应实现，且尚未通过 wire 暴露。 |
 The implementation status above describes the measured implementation state, not a relaxation of the normative requirements in this contract.
 
-The following constraints apply to the frozen tool surface:
+The following constraints apply to the v0.2.1 typed-memory capability surface:
 
 1. `store_typed_record` MUST use the existing `store` wire operation and MUST persist a complete typed-memory envelope in `typed_memories`, together with its receipt in `store_receipts`.
 2. `get_typed_record` MUST retrieve one typed-memory record through `retrieve`, subject to the requested scope and record identity.
@@ -1773,8 +1824,86 @@ The following constraints apply to the frozen tool surface:
 6. `validate_anchor` MUST validate an anchor against the applicable persisted record and authority constraints.
 7. `get_work_item_state` MUST retrieve the typed-memory state associated with the requested work item and scope.
 8. `record_supersession` MUST record a supersession relationship through `store`, preserving the applicable record identity, authority and immutability constraints.
+9. `append_anti_pattern_occurrence` MUST use the request payload
+   shape defined in §9.3, MUST validate the target AntiPattern
+   and referenced AttemptRecord within the supplied scope, and
+   MUST append the occurrence reference atomically without
+   creating or modifying a typed-memory record or store receipt.
 
 The request and response payloads for these capabilities MUST remain extensions of the existing `store` and `retrieve` request and response contracts. They MUST NOT change the operation inventory established in §9.1.
+
+#### append_anti_pattern_occurrence request
+
+The `append_anti_pattern_occurrence` capability MUST use the
+existing `store` wire operation with the following payload shape:
+
+- `capability`: the exact string
+  `append_anti_pattern_occurrence`.
+- `scope`: an object containing exactly `work_item_id` and
+  `repository`, validated according to V2-CANON-05.
+- `anti_pattern`: an object containing exactly `anti_pattern_id`
+  and `pattern_key`.
+- `occurrence`: an object containing exactly `occurrence_ref`.
+
+```json
+{
+  "contract_version": "0.2",
+  "operation": "store",
+  "request_id": "req-20261130-occ-0001",
+  "payload": {
+    "capability": "append_anti_pattern_occurrence",
+    "scope": {
+      "work_item_id": "wi_550e8400-e29b-41d4-a716-446655440000",
+      "repository": "oahcom/ai-memory-adapter"
+    },
+    "anti_pattern": {
+      "anti_pattern_id": "anti-001",
+      "pattern_key": "repeated-migration-without-schema-validation"
+    },
+    "occurrence": {
+      "occurrence_ref": "attempt-002"
+    }
+  }
+}
+```
+
+The `anti_pattern.anti_pattern_id` and
+`anti_pattern.pattern_key` MUST identify the same existing
+AntiPattern in the validated scope. The target AntiPattern MUST
+NOT be created or modified by this operation.
+
+The `occurrence_ref` MUST be a non-empty, stable string and MUST
+equal the `attempt_id` of an existing failed or abandoned
+AttemptRecord in the same validated scope. MA MUST reject an
+unknown, successful, or out-of-scope AttemptRecord reference.
+
+The `occurrence_digest` MUST be computed by MA. It MUST be the
+SHA-256 digest, formatted as exactly 64 lowercase hexadecimal
+characters without a prefix, of the RFC 8785 JCS serialization
+of the NFC-normalized object containing exactly
+`anti_pattern_id`, `pattern_key`, and `occurrence_ref`.
+The canonicalization and digest procedure MUST follow
+V2-CANON-01 through V2-CANON-04.
+
+`occurrence_digest` is server-computed idempotency data. It MUST
+NOT be supplied or overridden by the caller.
+
+Contract version v0.2.1 MUST NOT accept additional descriptive
+fields in the `occurrence` object. Unknown fields MUST be rejected.
+An implementation MUST NOT silently discard such fields or include
+them in an implementation-specific digest.
+
+The `request_id` identifies and correlates the wire request. It
+does not replace the occurrence idempotency key defined in
+V2-DEDUP-16. A retry MAY use a new globally unique `request_id`;
+the occurrence idempotency key and computed `occurrence_digest`
+MUST remain unchanged.
+
+MA MUST compute `scope_key` from the validated `scope` using
+V2-CANON-06. The caller MUST NOT supply `scope_key`. The computed
+scope binding MUST be used consistently for authorization and
+scope isolation. This capability MUST NOT create a `store_receipts`
+row or a typed Store `request_digest`.
 
 ### 9.4 Store receipt identity and idempotency
 
