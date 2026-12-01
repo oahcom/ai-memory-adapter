@@ -14,12 +14,12 @@ use ai_memory_adapter::{
     adapter::{AdapterError, MemoryAdapter, MemoryEntry, Query},
     context::CharBudget,
     storage::{
-        content_hash,
+        compute_flat_v02_payload_digest, content_hash,
         sqlite::{lexical_score, tokenize},
         typed_memory::{
             StoreMemory, TypedMemoryError, TypedMemoryFilter, TypedScope, TypedStoreRequest,
         },
-        SqliteStorage,
+        FlatStoreStatus, SqliteStorage,
     },
 };
 use chrono::{SecondsFormat, Utc};
@@ -503,7 +503,19 @@ async fn handle(
             }
         };
 
-        if version == CONTRACT_VERSION_V2 {
+        let typed_v2 = version == CONTRACT_VERSION_V2
+            && object
+                .get("operation")
+                .and_then(Value::as_str)
+                .zip(object.get("payload").and_then(Value::as_object))
+                .is_some_and(|(operation, payload)| {
+                    is_typed_v2_request(operation, payload)
+                        || payload
+                            .get("capability")
+                            .and_then(Value::as_str)
+                            == Some("compile_context")
+                });
+        if typed_v2 {
             verified_capability = match ai_memory_adapter::capability::verify_typed_and_authenticate(
                 &request, &key,
             ) {
@@ -538,7 +550,14 @@ async fn handle(
         );
     };
 
-    if operation != "store" && operation != "retrieve" {
+    let operation_allowed = match version {
+        CONTRACT_VERSION => matches!(operation, "store" | "retrieve"),
+        CONTRACT_VERSION_V2 => {
+            matches!(operation, "store" | "retrieve" | "get_store_status")
+        }
+        _ => false,
+    };
+    if !operation_allowed {
         return error_response_with_envelope(
             version,
             request_id_value,
@@ -609,10 +628,74 @@ async fn handle(
     }
 
     if version == CONTRACT_VERSION_V2 {
-        let result = if operation == "store" {
+        let result = if operation == "store" && is_typed_v2_request("store", payload) {
             store_typed(payload, db_path, storage, request_id).await
-        } else {
+        } else if operation == "retrieve" && is_typed_v2_request("retrieve", payload) {
             retrieve_typed(payload, db_path, storage).await
+        } else if operation == "get_store_status" {
+            get_store_status(payload, db_path, storage).await
+        } else {
+            if payload
+                .get("metadata")
+                .and_then(Value::as_object)
+                .is_some_and(|metadata| metadata.len() > MAX_METADATA_PROPERTIES)
+            {
+                return error_response_with_envelope(
+                    version,
+                    request_id_value,
+                    &Failure::new(
+                        "INVALID_REQUEST",
+                        "metadata exceeds the protocol resource limit",
+                    ),
+                );
+            }
+            if operation == "store"
+                && payload
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| value.len() > MAX_CONTENT_BYTES)
+            {
+                return error_response_with_envelope(
+                    version,
+                    request_id_value,
+                    &Failure::new(
+                        "INVALID_CONTENT",
+                        "content exceeds the 8192-byte UTF-8 limit",
+                    ),
+                );
+            }
+            if operation == "retrieve"
+                && payload
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| value.len() > MAX_QUERY_BYTES)
+            {
+                return error_response_with_envelope(
+                    version,
+                    request_id_value,
+                    &Failure::new("INVALID_REQUEST", "query exceeds the 8192-byte UTF-8 limit"),
+                );
+            }
+            if operation == "retrieve"
+                && payload
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|value| value > MAX_RESULTS as u64)
+            {
+                return error_response_with_envelope(
+                    version,
+                    request_id_value,
+                    &Failure::new(
+                        "INVALID_REQUEST",
+                        "limit exceeds the 50-result protocol limit",
+                    ),
+                );
+            }
+            if operation == "store" {
+                store_v02_flat(payload, db_path, storage).await
+            } else {
+                retrieve(payload, db_path, storage).await
+            }
         };
 
         return match result {
@@ -688,6 +771,206 @@ async fn handle(
         Ok(result) => ok_response_with_envelope(version, request_id_value, result),
         Err(failure) => error_response_with_envelope(version, request_id_value, &failure),
     }
+}
+
+fn is_typed_v2_request(operation: &str, payload: &Map<String, Value>) -> bool {
+    match operation {
+        "store" => payload.contains_key("scope") || payload.contains_key("memory"),
+        "retrieve" => {
+            payload.contains_key("scope")
+                || payload.contains_key("filter")
+                || payload.contains_key("receipt_request_id")
+                || payload.contains_key("memory_id")
+        }
+        _ => false,
+    }
+}
+
+fn valid_payload_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+async fn get_store_status(
+    payload: &Map<String, Value>,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+) -> Result<Value, Failure> {
+    let work_item_id = work_item_scope(payload)?;
+    let session_id = required_str(payload, "session_id")?;
+    let idempotency_key = required_str(payload, "idempotency_key")?;
+    if idempotency_key.len() > MAX_REQUEST_ID_BYTES {
+        return Err(Failure::new(
+            "INVALID_REQUEST",
+            "idempotency_key exceeds the 128-byte limit",
+        ));
+    }
+    let payload_digest = required_str(payload, "payload_digest")?;
+    if !valid_payload_digest(&payload_digest) {
+        return Err(Failure::new(
+            "INVALID_REQUEST",
+            "payload_digest must be 64 lowercase hexadecimal characters",
+        ));
+    }
+
+    let storage = open_storage(db_path, slot).await?;
+    match storage
+        .get_flat_store_status(
+            &work_item_id,
+            &session_id,
+            &idempotency_key,
+            &payload_digest,
+        )
+        .await
+        .map_err(storage_failure)?
+    {
+        FlatStoreStatus::Persisted {
+            memory_id,
+            operation_type,
+            payload_digest,
+        } => Ok(json!({
+            "status": "PERSISTED",
+            "memory_id": memory_id.to_string(),
+            "operation_type": operation_type,
+            "payload_digest": payload_digest,
+        })),
+        FlatStoreStatus::NotFound => Ok(json!({ "status": "NOT_FOUND" })),
+        FlatStoreStatus::IdempotencyConflict => Ok(json!({ "status": "IDEMPOTENCY_CONFLICT" })),
+    }
+}
+
+async fn store_v02_flat(
+    payload: &Map<String, Value>,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+) -> Result<Value, Failure> {
+    let work_item_id = work_item_scope(payload)?;
+    let session_id = required_str(payload, "session_id")?;
+    let content = match payload.get("content") {
+        Some(Value::String(value)) if !value.trim().is_empty() => value.clone(),
+        Some(Value::String(_)) => {
+            return Err(Failure::new("INVALID_CONTENT", "content must not be empty"))
+        }
+        None => return Err(Failure::new("INVALID_CONTENT", "content is required")),
+        Some(_) => return Err(Failure::new("INVALID_CONTENT", "content must be a string")),
+    };
+    let provenance = provenance(payload)?;
+    let mut metadata = match payload.get("metadata") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(value)) => value.clone(),
+        Some(_) => {
+            return Err(Failure::new(
+                "INVALID_REQUEST",
+                "metadata must be a JSON object",
+            ))
+        }
+    };
+    if metadata.len() > MAX_METADATA_PROPERTIES {
+        return Err(Failure::new(
+            "INVALID_REQUEST",
+            "metadata exceeds the protocol resource limit",
+        ));
+    }
+    if metadata.contains_key(PROVENANCE_KEY) {
+        return Err(Failure::new(
+            "INVALID_PROVENANCE",
+            format!("metadata key {PROVENANCE_KEY} is reserved by the contract"),
+        ));
+    }
+
+    let idempotency_key = payload
+        .get("idempotency_key")
+        .filter(|value| !value.is_null());
+    let caller_digest = payload
+        .get("payload_digest")
+        .filter(|value| !value.is_null());
+    if idempotency_key.is_some() != caller_digest.is_some() {
+        return Err(Failure::new(
+            "INVALID_REQUEST",
+            "idempotency_key and payload_digest must be supplied together",
+        ));
+    }
+
+    let now = Utc::now();
+    let entry = MemoryEntry {
+        id: Uuid::new_v4(),
+        session_id,
+        work_item_id: Some(work_item_id.clone()),
+        content: content.clone(),
+        embedding: None,
+        metadata: Value::Object(metadata.clone()),
+        created_at: now,
+        access_count: 0,
+        last_accessed: now,
+    };
+
+    let storage = open_storage(db_path, slot).await?;
+    let memory_id = if let (Some(key), Some(digest)) = (idempotency_key, caller_digest) {
+        let key = key
+            .as_str()
+            .filter(|value| !value.trim().is_empty() && value.len() <= MAX_REQUEST_ID_BYTES)
+            .ok_or_else(|| {
+                Failure::new(
+                    "INVALID_REQUEST",
+                    "idempotency_key must be non-empty and at most 128 bytes",
+                )
+            })?;
+        let digest = digest
+            .as_str()
+            .filter(|value| valid_payload_digest(value))
+            .ok_or_else(|| {
+                Failure::new(
+                    "INVALID_REQUEST",
+                    "payload_digest must be 64 lowercase hexadecimal characters",
+                )
+            })?;
+        let expected = compute_flat_v02_payload_digest(
+            &work_item_id,
+            &entry.session_id,
+            &content,
+            &provenance,
+            &metadata,
+        )
+        .map_err(storage_failure)?;
+        if digest != expected {
+            return Err(Failure::new(
+                "INVALID_REQUEST",
+                "payload_digest does not match canonical store payload",
+            ));
+        }
+        metadata.insert(
+            PROVENANCE_KEY.to_owned(),
+            json!({ "provenance": provenance }),
+        );
+        let mut entry = entry;
+        entry.metadata = Value::Object(metadata);
+        storage
+            .store_flat_v02_idempotent(entry, key, digest)
+            .await
+            .map_err(|error| {
+                if matches!(&error, AdapterError::Validation(message)
+                    if message == "IDEMPOTENCY_CONFLICT")
+                {
+                    Failure::new("IDEMPOTENCY_CONFLICT", error.to_string())
+                } else {
+                    storage_failure(error)
+                }
+            })?
+    } else {
+        metadata.insert(
+            PROVENANCE_KEY.to_owned(),
+            json!({ "provenance": provenance }),
+        );
+        let mut entry = entry;
+        entry.metadata = Value::Object(metadata);
+        let memory_id = entry.id;
+        storage.store(entry).await.map_err(storage_failure)?;
+        memory_id
+    };
+
+    Ok(json!({ "memory_id": memory_id.to_string() }))
 }
 
 fn has_v2_only_fields(request: &Map<String, Value>) -> bool {
