@@ -9,8 +9,8 @@ use thiserror::Error;
 
 use crate::convergence::sha256;
 
-pub const REVIEWER_POLICY_VERSION: &str = "reviewer-isolation-v1";
-pub const REVIEW_CONTEXT_SCHEMA_VERSION: u64 = 1;
+pub const REVIEWER_POLICY_VERSION: &str = "reviewer-isolation-v3";
+pub const REVIEW_CONTEXT_SCHEMA_VERSION: u64 = 3;
 pub const DEFAULT_MAX_CHARS: usize = 100_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,6 +62,7 @@ impl ReviewIdentity {
 pub enum EvidenceSource {
     FrozenSpecification,
     GitDiff,
+    RepoContext,
     TrustedCi,
     TrustedTestRunner,
     TrustedTool,
@@ -92,6 +93,110 @@ impl EvidenceDocument {
 
         Ok(())
     }
+
+    fn validate_repo_context(&self, expected_head: &str) -> Result<(), ReviewContextError> {
+        if self.source != EvidenceSource::RepoContext {
+            return Err(ReviewContextError::UntrustedSource);
+        }
+
+        if self.content.trim().is_empty() || self.source_ref.trim().is_empty() {
+            return Err(ReviewContextError::UntrustedSource);
+        }
+
+        if self.base_sha.is_some() || self.head_sha.as_deref() != Some(expected_head) {
+            return Err(ReviewContextError::HeadShaMismatch);
+        }
+
+        Ok(())
+    }
+}
+
+/// Evidence that the reviewer session was independently requested and
+/// created, and that the attestation is bound to the reviewed head.
+///
+/// `attestation_hash` is SHA-256 over the JSON serialization of this
+/// structure with `attestation_hash` cleared. The serialization uses
+/// serde_json's deterministic struct-field order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewerSessionAttestation {
+    pub reviewer_session_id: String,
+    pub implementer_session_id: String,
+    pub reviewer_account_id: String,
+    pub implementer_account_id: String,
+    pub new_session_requested: bool,
+    pub session_created_by_new: bool,
+    pub conversation_id: String,
+    pub implementer_conversation_id: String,
+    pub reviewed_head_sha: String,
+    pub context_hash: String,
+    pub attestation_hash: String,
+}
+
+/// Recomputes the attestation digest after clearing the stored digest field.
+pub fn recompute_session_attestation_hash(
+    attestation: &ReviewerSessionAttestation,
+) -> Result<String, ReviewContextError> {
+    let mut unhashed = attestation.clone();
+    unhashed.attestation_hash.clear();
+
+    let encoded =
+        serde_json::to_vec(&unhashed).map_err(|_| ReviewContextError::SerializationFailed)?;
+    Ok(sha256(&encoded))
+}
+
+/// Validates the attestation in the contract-defined order:
+/// identifiers, account separation, session separation, conversation
+/// separation, new-session assertions, reviewed-head syntax and binding,
+/// nonempty context binding, and finally the recomputed attestation hash.
+pub fn verify_reviewer_session_attestation(
+    attestation: &ReviewerSessionAttestation,
+    expected_head: &str,
+) -> Result<(), ReviewContextError> {
+    if attestation.reviewer_session_id.trim().is_empty()
+        || attestation.implementer_session_id.trim().is_empty()
+        || attestation.reviewer_account_id.trim().is_empty()
+        || attestation.implementer_account_id.trim().is_empty()
+        || attestation.conversation_id.trim().is_empty()
+        || attestation.implementer_conversation_id.trim().is_empty()
+    {
+        return Err(ReviewContextError::UnverifiedSessionCreation);
+    }
+
+    if attestation.reviewer_account_id == attestation.implementer_account_id {
+        return Err(ReviewContextError::SharedAccount);
+    }
+
+    if attestation.reviewer_session_id == attestation.implementer_session_id {
+        return Err(ReviewContextError::SharedSession);
+    }
+
+    if attestation.conversation_id == attestation.implementer_conversation_id {
+        return Err(ReviewContextError::UnverifiedSessionCreation);
+    }
+
+    if !attestation.new_session_requested || !attestation.session_created_by_new {
+        return Err(ReviewContextError::UnverifiedSessionCreation);
+    }
+
+    if !valid_git_sha(&attestation.reviewed_head_sha) {
+        return Err(ReviewContextError::InvalidGitSha);
+    }
+
+    if attestation.reviewed_head_sha != expected_head {
+        return Err(ReviewContextError::HeadShaMismatch);
+    }
+
+    if attestation.context_hash.trim().is_empty() {
+        return Err(ReviewContextError::ContextHashMismatch);
+    }
+
+    let expected_hash = recompute_session_attestation_hash(attestation)?;
+
+    if attestation.attestation_hash != expected_hash {
+        return Err(ReviewContextError::ContextHashMismatch);
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -289,6 +394,8 @@ pub struct ReviewContextInput {
     pub head_sha: String,
     pub frozen_spec: EvidenceDocument,
     pub diff: EvidenceDocument,
+    pub repo_context: Option<EvidenceDocument>,
+    pub session_attestation: Option<ReviewerSessionAttestation>,
     pub checks: Vec<DeterministicCheck>,
     pub records: Vec<ContextRecord>,
     pub anchors: Vec<Anchor>,
@@ -319,6 +426,8 @@ pub struct ReviewerContext {
     pub reviewer_account_id: String,
     pub reviewer_session_id: String,
     pub frozen_spec: EvidenceDocument,
+    pub repo_context: EvidenceDocument,
+    pub session_attestation: ReviewerSessionAttestation,
     pub base_sha: String,
     pub head_sha: String,
     pub diff: EvidenceDocument,
@@ -375,6 +484,10 @@ pub enum ReviewContextError {
     UntrustedSource,
     #[error("author role cannot be verified")]
     UnverifiedAuthorRole,
+    #[error("repository context evidence is missing")]
+    MissingRepoContext,
+    #[error("anti-pattern evidence is incomplete")]
+    IncompleteAntiPatternEvidence,
     #[error("context hash does not match its contents")]
     ContextHashMismatch,
     #[error("invalid Git SHA")]
@@ -443,11 +556,27 @@ pub fn verify_context_hash(context: &ReviewerContext) -> Result<(), ReviewContex
     Ok(())
 }
 
+fn verify_attestation_identity(
+    attestation: &ReviewerSessionAttestation,
+    identity: &ReviewIdentity,
+) -> Result<(), ReviewContextError> {
+    if attestation.reviewer_account_id != identity.reviewer_account_id
+        || attestation.implementer_account_id != identity.implementer_account_id
+        || attestation.reviewer_session_id != identity.reviewer_session_id
+        || attestation.implementer_session_id != identity.implementer_session_id
+    {
+        return Err(ReviewContextError::UnverifiedSessionCreation);
+    }
+
+    Ok(())
+}
+
 pub fn compile_context(
     input: ReviewContextInput,
     options: CompileOptions,
 ) -> Result<ReviewerContext, ReviewContextError> {
-    // Identity failures take precedence over all evidence processing.
+    // Preserve the established precedence: identity and isolation failures
+    // must be returned before handoff, evidence, or budget processing.
     input.identity.validate()?;
     input.isolation.validate()?;
 
@@ -475,6 +604,20 @@ pub fn compile_context(
         return Err(ReviewContextError::HeadShaMismatch);
     }
 
+    let repo_context = input
+        .repo_context
+        .as_ref()
+        .ok_or(ReviewContextError::MissingRepoContext)?;
+    repo_context.validate_repo_context(&input.head_sha)?;
+
+    let session_attestation = input
+        .session_attestation
+        .as_ref()
+        .ok_or(ReviewContextError::UnverifiedSessionCreation)?;
+
+    verify_reviewer_session_attestation(session_attestation, &input.head_sha)?;
+    verify_attestation_identity(session_attestation, &input.identity)?;
+
     for check in &input.checks {
         check.validate(&input.head_sha)?;
     }
@@ -490,6 +633,8 @@ pub fn compile_context(
         return Err(ReviewContextError::UnverifiedAuthorRole);
     }
 
+    // Deliberately retain the existing allow-list. AntiPattern records are
+    // not reviewer findings and must not be admitted by this predicate.
     let mut findings: Vec<ContextRecord> = input
         .records
         .into_iter()
@@ -512,13 +657,15 @@ pub fn compile_context(
 
     let anchor_hash = stable_hash(&anchors)?;
 
-    // Mandatory material is never truncated. An undersized budget rejects
-    // compilation rather than exposing a misleading partial review package.
+    // Mandatory material is never truncated or displaced by findings.
+    // RepoContext and the session attestation are mandatory budget entries.
     let mandatory = (
         &input.frozen_spec,
         &input.base_sha,
         &input.head_sha,
         &input.diff,
+        repo_context,
+        session_attestation,
         &checks,
         &anchors,
     );
@@ -546,12 +693,14 @@ pub fn compile_context(
 
     let mut context = ReviewerContext {
         schema_version: REVIEW_CONTEXT_SCHEMA_VERSION,
-        compiler_version: "ma-review-context-v1".to_owned(),
+        compiler_version: "ma-review-context-v3".to_owned(),
         policy_version: REVIEWER_POLICY_VERSION.to_owned(),
         repository_id: input.repository_id,
         reviewer_account_id: input.identity.reviewer_account_id,
         reviewer_session_id: input.identity.reviewer_session_id,
         frozen_spec: input.frozen_spec,
+        repo_context: repo_context.clone(),
+        session_attestation: session_attestation.clone(),
         base_sha: input.base_sha.clone(),
         head_sha: input.head_sha.clone(),
         diff: input.diff,
@@ -573,7 +722,6 @@ pub fn compile_context(
     };
 
     context.budget.entries_returned = context.findings.len();
-
     context.context_hash = stable_hash(&context)?;
 
     Ok(context)
