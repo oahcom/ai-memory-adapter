@@ -233,10 +233,10 @@ jobs:
 
           read -r passed failed ignored <<<"$summary"
 
-          printf 'CHECK: run=%s passed=%s failed=%s ignored=%s expected=474/0/2\n' \
+          printf 'CHECK: run=%s passed=%s failed=%s ignored=%s expected=475/0/2\n' \
             "$iteration" "$passed" "$failed" "$ignored"
 
-          if (( passed != 474 || failed != 0 || ignored != 2 )); then
+          if (( passed != 475 || failed != 0 || ignored != 2 )); then
             printf 'ERROR: unexpected test totals on run %s\n' "$iteration" >&2
             return 1
           fi
