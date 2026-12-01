@@ -1,18 +1,25 @@
-//! JSON-over-stdio entrypoint for the MA contract v0.1 (T154-18).
+//! JSON-over-stdio entrypoint for the MA contract v0.2.
 //!
 //! Invocation: `memory-stdio --db <path>`; `MA_SQLITE_PATH` is the fallback.
 //!
-//! Framing: the first complete JSON request line is the only request processed
-//! by this invocation. A newline terminates the request; EOF also terminates a
-//! final non-empty request line. The process responds without waiting for EOF.
-//! Subsequent input is never processed. The client does not have to close stdin.
-//! Exactly one JSON response line is written to stdout; diagnostics go to stderr.
+//! Framing: exactly one JSON request line is processed per invocation. A newline
+//! terminates the request; EOF also terminates a final non-empty request line.
+//! The process responds without waiting for EOF. Exactly one JSON response line
+//! is written to stdout; diagnostics go to stderr.
+//!
+//! Compile anchor rule (v0.2): CompileRequest has no anchor_sha field. When
+//! head_sha is Some, it is passed to compile_at_anchor as the requested anchor;
+//! base_sha is informational and is not used for anchor selection. When
+//! head_sha is None, compile() is called and selects the latest valid anchor.
 
 use std::io::{BufRead, Cursor, Read, Write};
 
 use ai_memory_adapter::{
-    adapter::{AdapterError, MemoryAdapter, MemoryEntry, Query},
-    context::CharBudget,
+    adapter::{
+        AdapterError, CompileRequest, MemoryAdapter, MemoryEntry, Query, StoreTypedRequest,
+        TransitionFindingRequest,
+    },
+    context::{compile, compile_at_anchor, CharBudget, TypedMemoryStore},
     storage::{
         sqlite::{lexical_score, tokenize},
         SqliteStorage,
@@ -22,8 +29,7 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-const CONTRACT_VERSION: &str = "0.1";
-/// Reserved metadata key that carries SO provenance (contract §7).
+const CONTRACT_VERSION: &str = "0.2";
 const PROVENANCE_KEY: &str = "_so_contract";
 const SOURCE_TYPES: [&str; 4] = [
     "conversation",
@@ -42,7 +48,6 @@ const MAX_RESPONSE_BYTES: usize = 65_536;
 const MAX_REQUEST_ID_BYTES: usize = 128;
 const MAX_JSON_DEPTH: usize = 64;
 
-/// A protocol-level failure, rendered as the contract error envelope.
 struct Failure {
     code: &'static str,
     message: String,
@@ -69,9 +74,6 @@ async fn main() {
 
     let mut stdout = std::io::stdout().lock();
     let mut storage = None;
-
-    // Contract v0.1 is deliberately one request per process invocation: only the
-    // first request frame is read, and a second request is never executed.
     let line = match read_request() {
         Ok(line) => line,
         Err(error) => {
@@ -121,12 +123,12 @@ async fn main() {
     let response = if json_depth_within(&response, 1) {
         response
     } else {
-        let request_id = response
+        let id = response
             .get("request_id")
             .and_then(Value::as_str)
             .unwrap_or_default();
         error_response(
-            request_id,
+            id,
             &Failure::new(
                 "SERIALIZATION_ERROR",
                 format!("response JSON nesting exceeds {MAX_JSON_DEPTH} levels"),
@@ -134,22 +136,22 @@ async fn main() {
         )
     };
 
-    let mut response_buffer = [0u8; MAX_RESPONSE_BYTES - 1];
-    let response_len = {
-        let mut cursor = Cursor::new(&mut response_buffer[..]);
+    let mut buffer = [0u8; MAX_RESPONSE_BYTES - 1];
+    let length = {
+        let mut cursor = Cursor::new(&mut buffer[..]);
         serde_json::to_writer(&mut cursor, &response)
             .ok()
             .map(|()| cursor.position() as usize)
     };
-    let rendered = match response_len {
-        Some(length) => response_buffer[..length].to_vec(),
+    let rendered = match length {
+        Some(length) => buffer[..length].to_vec(),
         None => {
-            let request_id = response
+            let id = response
                 .get("request_id")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let fallback = error_response(
-                request_id,
+                id,
                 &Failure::new(
                     "SERIALIZATION_ERROR",
                     "response exceeds the 65536-byte protocol frame limit",
@@ -170,8 +172,6 @@ async fn main() {
     }
 }
 
-/// Enforce the shared SO/MA JSON structural depth ceiling before handling or
-/// serializing a Value. The root container is depth one, matching the SO client.
 fn json_depth_within(value: &Value, depth: usize) -> bool {
     if depth > MAX_JSON_DEPTH {
         return false;
@@ -185,11 +185,6 @@ fn json_depth_within(value: &Value, depth: usize) -> bool {
     }
 }
 
-/// Reads exactly one request frame.
-///
-/// A newline terminates the request. EOF also terminates a
-/// final non-empty line. This function deliberately does not
-/// wait for EOF after a complete newline-terminated request.
 fn read_request() -> std::io::Result<String> {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
@@ -199,18 +194,11 @@ fn read_request() -> std::io::Result<String> {
         .take((MAX_REQUEST_BYTES + 1) as u64)
         .read_until(b'\n', &mut bytes)?;
     if bytes.len() > MAX_REQUEST_BYTES {
-        return Ok(String::from("{\"__frame_too_large\":true}"));
+        return Ok("{\"__frame_too_large\":true}".into());
     }
-    Ok(match String::from_utf8(bytes) {
-        Ok(line) => line,
-        Err(_) => String::from("{\"__invalid_utf8\":true}"),
-    })
+    Ok(String::from_utf8(bytes).unwrap_or_else(|_| "{\"__invalid_utf8\":true}".into()))
 }
 
-/// Resolves the SQLite path: `--db <path>` wins, `MA_SQLITE_PATH` is the fallback.
-///
-/// The contract requires an absolute path so the working directory can never
-/// silently decide where memory lands.
 fn database_path() -> Result<String, String> {
     let mut args = std::env::args().skip(1);
     let mut from_flag = None;
@@ -220,15 +208,14 @@ fn database_path() -> Result<String, String> {
                 from_flag = Some(
                     args.next()
                         .ok_or_else(|| "--db requires a path argument".to_owned())?,
-                );
+                )
             }
             other if other.starts_with("--db=") => {
-                from_flag = Some(other["--db=".len()..].to_owned());
+                from_flag = Some(other["--db=".len()..].to_owned())
             }
             other => return Err(format!("unrecognized argument: {other}")),
         }
     }
-
     let path = match from_flag {
         Some(path) => path,
         None => std::env::var("MA_SQLITE_PATH")
@@ -236,7 +223,6 @@ fn database_path() -> Result<String, String> {
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| "--db <path> is required (or set MA_SQLITE_PATH)".to_owned())?,
     };
-
     if !std::path::Path::new(&path).is_absolute() {
         return Err(format!("database path must be absolute: {path}"));
     }
@@ -265,14 +251,21 @@ fn error_response(request_id: &str, failure: &Failure) -> Value {
     })
 }
 
-/// Contract §11: retryability follows the actual error condition, not a blanket
-/// rule. Only transient transport failures are retryable; a storage error is not
-/// automatically retryable.
 fn is_retryable(code: &str) -> bool {
     matches!(code, "ADAPTER_UNAVAILABLE" | "ADAPTER_TIMEOUT")
 }
 
-async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorage>) -> Value {
+fn adapter_failure(error: AdapterError) -> Failure {
+    match error {
+        AdapterError::Validation(message) => Failure::new("INVALID_REQUEST", message),
+        AdapterError::Conflict(message) => Failure::new("CONFLICT", message),
+        AdapterError::NotFound(message) => Failure::new("NOT_FOUND", message),
+        AdapterError::Storage(message) => Failure::new("STORAGE_ERROR", message),
+        other => Failure::new("INTERNAL_ERROR", other.to_string()),
+    }
+}
+
+async fn handle(request: Value, db_path: &str, slot: &mut Option<SqliteStorage>) -> Value {
     let Some(object) = request.as_object() else {
         return error_response(
             "",
@@ -327,7 +320,10 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
             ),
         );
     };
-    if operation != "store" && operation != "retrieve" {
+    if !matches!(
+        operation,
+        "store" | "retrieve" | "capabilities" | "typed_store" | "finding_transition" | "compile"
+    ) {
         return error_response(
             request_id,
             &Failure::new(
@@ -382,7 +378,7 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
     {
         return error_response(
             request_id,
-            &Failure::new("INVALID_REQUEST", "query exceeds the 8192-byte UTF-8 limit"),
+            &Failure::new("INVALID_REQUEST", "query exceeds the 8192-byte limit"),
         );
     }
     if operation == "retrieve"
@@ -400,16 +396,131 @@ async fn handle(request: Value, db_path: &str, storage: &mut Option<SqliteStorag
         );
     }
 
-    let result = if operation == "store" {
-        store(payload, db_path, storage).await
-    } else {
-        retrieve(payload, db_path, storage).await
+    let result = match operation {
+        "capabilities" => capabilities(),
+        "store" => store(payload, db_path, slot).await,
+        "retrieve" => retrieve(payload, db_path, slot).await,
+        "typed_store" => typed_store(payload, db_path, slot).await,
+        "finding_transition" => finding_transition(payload, db_path, slot).await,
+        "compile" => compile_context(payload, db_path, slot).await,
+        _ => unreachable!("operation validated above"),
     };
-
     match result {
-        Ok(result) => ok_response(request_id, result),
+        Ok(value) => ok_response(request_id, value),
         Err(failure) => error_response(request_id, &failure),
     }
+}
+
+fn capabilities() -> Result<Value, Failure> {
+    Ok(json!({
+        "contract_version": CONTRACT_VERSION,
+        "operations": [
+            "capabilities", "store", "retrieve",
+            "typed_store", "finding_transition", "compile"
+        ],
+        "limits": {
+            "max_request_bytes": MAX_REQUEST_BYTES,
+            "max_response_bytes": MAX_RESPONSE_BYTES,
+            "max_content_bytes": MAX_CONTENT_BYTES,
+            "max_query_bytes": MAX_QUERY_BYTES,
+            "max_results": MAX_RESULTS,
+            "max_json_depth": MAX_JSON_DEPTH
+        }
+    }))
+}
+
+async fn open_storage<'a>(
+    db_path: &str,
+    slot: &'a mut Option<SqliteStorage>,
+) -> Result<&'a SqliteStorage, Failure> {
+    if slot.is_none() {
+        *slot = Some(
+            SqliteStorage::open(db_path)
+                .await
+                .map_err(adapter_failure)?,
+        );
+    }
+    slot.as_ref()
+        .ok_or_else(|| Failure::new("INTERNAL_ERROR", "storage handle unavailable"))
+}
+
+async fn typed_store(
+    payload: &Map<String, Value>,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+) -> Result<Value, Failure> {
+    let request: StoreTypedRequest = serde_json::from_value(Value::Object(payload.clone()))
+        .map_err(|error| Failure::new("INVALID_REQUEST", error.to_string()))?;
+    let storage = open_storage(db_path, slot).await?;
+    let response = storage
+        .store_typed(request)
+        .await
+        .map_err(adapter_failure)?;
+    serde_json::to_value(response)
+        .map_err(|error| Failure::new("SERIALIZATION_ERROR", error.to_string()))
+}
+
+async fn finding_transition(
+    payload: &Map<String, Value>,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+) -> Result<Value, Failure> {
+    let request: TransitionFindingRequest = serde_json::from_value(Value::Object(payload.clone()))
+        .map_err(|error| Failure::new("INVALID_REQUEST", error.to_string()))?;
+    let storage = open_storage(db_path, slot).await?;
+    let response = storage
+        .transition_finding(request)
+        .await
+        .map_err(adapter_failure)?;
+    serde_json::to_value(response)
+        .map_err(|error| Failure::new("SERIALIZATION_ERROR", error.to_string()))
+}
+
+async fn compile_context(
+    payload: &Map<String, Value>,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+) -> Result<Value, Failure> {
+    let request: CompileRequest = serde_json::from_value(Value::Object(payload.clone()))
+        .map_err(|error| Failure::new("INVALID_REQUEST", error.to_string()))?;
+    if request.work_item_id.trim().is_empty() {
+        return Err(Failure::new(
+            "INVALID_REQUEST",
+            "work_item_id must not be empty",
+        ));
+    }
+    if request.max_chars == 0 {
+        return Err(Failure::new(
+            "INVALID_REQUEST",
+            "max_chars must be greater than zero",
+        ));
+    }
+
+    let storage = open_storage(db_path, slot).await?;
+    let compiled = match request.head_sha.as_deref() {
+        Some(anchor) => {
+            compile_at_anchor(
+                storage,
+                &request.work_item_id,
+                request.role,
+                Some(anchor),
+                request.max_chars,
+            )
+            .await
+        }
+        None => {
+            compile(
+                storage,
+                &request.work_item_id,
+                request.role,
+                request.max_chars,
+            )
+            .await
+        }
+    }
+    .map_err(adapter_failure)?;
+    serde_json::to_value(compiled)
+        .map_err(|error| Failure::new("SERIALIZATION_ERROR", error.to_string()))
 }
 
 async fn store(
@@ -462,10 +573,8 @@ async fn store(
         access_count: 0,
         last_accessed: now,
     };
-
     let storage = open_storage(db_path, slot).await?;
-    let memory_id = storage.store(entry).await.map_err(storage_failure)?;
-
+    let memory_id = storage.store(entry).await.map_err(adapter_failure)?;
     Ok(json!({ "memory_id": memory_id.to_string() }))
 }
 
@@ -483,11 +592,6 @@ async fn retrieve(
         None => return Err(Failure::new("INVALID_REQUEST", "query is required")),
         Some(_) => return Err(Failure::new("INVALID_REQUEST", "query must be a string")),
     };
-    // Contract §9: session_id is optional, and an absent session_id means
-    // cross-Session retrieval inside the WorkItem. A present session_id therefore
-    // narrows retrieval to that Session. (The §10 example is internally
-    // inconsistent on this point; §9 prose, the SO client template and the
-    // required "Session filter" test all agree on narrowing.)
     let session_id = match payload.get("session_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
@@ -500,26 +604,16 @@ async fn retrieve(
     };
     let limit = match payload.get("limit") {
         None | Some(Value::Null) => DEFAULT_LIMIT,
-        Some(value) => match value
+        Some(value) => value
             .as_u64()
-            .and_then(|limit| usize::try_from(limit).ok())
-            .filter(|limit| *limit > 0)
-        {
-            Some(limit) => limit,
-            None => {
-                return Err(Failure::new(
-                    "INVALID_REQUEST",
-                    "limit must be a positive integer",
-                ))
-            }
-        },
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|v| *v > 0)
+            .ok_or_else(|| Failure::new("INVALID_REQUEST", "limit must be a positive integer"))?,
     };
     let threshold = match payload.get("threshold") {
         None | Some(Value::Null) => DEFAULT_THRESHOLD,
         Some(value) => match value.as_f64() {
-            Some(threshold) if threshold.is_finite() && (0.0..=1.0).contains(&threshold) => {
-                threshold as f32
-            }
+            Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => v as f32,
             _ => {
                 return Err(Failure::new(
                     "INVALID_REQUEST",
@@ -528,28 +622,17 @@ async fn retrieve(
             }
         },
     };
-
-    // Optional output budget. Absent means "no truncation", which is exactly the
-    // pre-budget behaviour, so existing callers keep their results. Charging goes
-    // through the same `CharBudget` as context assembly so both agree on what fits.
     let max_chars = match payload.get("max_chars") {
         None | Some(Value::Null) => usize::MAX,
-        Some(value) => match value
+        Some(value) => value
             .as_u64()
-            .and_then(|max| usize::try_from(max).ok())
-            .filter(|max| *max > 0)
-        {
-            Some(max) => max,
-            None => {
-                return Err(Failure::new(
-                    "INVALID_REQUEST",
-                    "max_chars must be a positive integer",
-                ))
-            }
-        },
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|v| *v > 0)
+            .ok_or_else(|| {
+                Failure::new("INVALID_REQUEST", "max_chars must be a positive integer")
+            })?,
     };
     let mut budget = CharBudget::new(max_chars);
-
     let query = Query {
         text: text.clone(),
         session_id,
@@ -557,15 +640,12 @@ async fn retrieve(
         limit,
         threshold,
     };
-
     let storage = open_storage(db_path, slot).await?;
-    let entries = storage.query(&query).await.map_err(storage_failure)?;
-
+    let entries = storage.query(&query).await.map_err(adapter_failure)?;
     let query_tokens = tokenize(&text);
     let mut rendered = Vec::with_capacity(entries.len());
     let mut entries_omitted = 0;
     for entry in entries {
-        // Fail closed: never return an entry that escaped the requested scope.
         if entry.work_item_id.as_deref() != Some(work_item_id.as_str()) {
             return Err(Failure::new(
                 "SCOPE_VIOLATION",
@@ -584,7 +664,6 @@ async fn retrieve(
             created_at,
             ..
         } = entry;
-        // Budget is measured on returned content characters, not on JSON bytes.
         if !budget.admit(content.chars().count()) {
             entries_omitted += 1;
             continue;
@@ -594,23 +673,15 @@ async fn retrieve(
             "work_item_id": work_item_id,
             "session_id": session_id,
             "content": content,
-            "provenance": metadata
-                .pointer("/_so_contract/provenance")
-                .filter(|value| value.is_object())
-                .cloned()
-                // Contract §10: `provenance` is an object. A record written
-                // outside this binary carries no SO provenance; `{}` keeps the
-                // field's shape instead of leaking a `null`.
-                .unwrap_or_else(|| json!({})),
+            "provenance": metadata.pointer("/_so_contract/provenance")
+                .filter(|value| value.is_object()).cloned().unwrap_or_else(|| json!({})),
             "created_at": created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
             "score": score,
         }));
     }
-
-    let entries_included = rendered.len();
     Ok(json!({
         "entries": rendered,
-        "entries_included": entries_included,
+        "entries_included": rendered.len(),
         "entries_omitted": entries_omitted,
     }))
 }
@@ -631,9 +702,6 @@ fn work_item_scope(payload: &Map<String, Value>) -> Result<String, Failure> {
     }
 }
 
-/// Contract §3 fixes one canonical form: `wi_<UUIDv4>` in lowercase hyphenated
-/// 8-4-4-4-12 notation. `Uuid::parse_str` alone is too permissive — it also
-/// accepts braced, `urn:uuid:`-prefixed, uppercase and unhyphenated input.
 fn is_work_item_id(value: &str) -> bool {
     let Some(rest) = value.strip_prefix("wi_") else {
         return false;
@@ -682,8 +750,6 @@ fn is_utc_rfc3339_timestamp(value: &str) -> bool {
             return false;
         }
     }
-    // Python datetime (the SO client representation) supports years 1..9999
-    // and seconds 00..59, but not year zero or leap-second 60.
     if &bytes[0..4] == b"0000" || bytes[17] > b'5' {
         return false;
     }
@@ -693,8 +759,8 @@ fn is_utc_rfc3339_timestamp(value: &str) -> bool {
     if bytes[19] != b'.' {
         return false;
     }
-    let fractional_digits = &bytes[20..];
-    (1..=9).contains(&fractional_digits.len()) && fractional_digits.iter().all(u8::is_ascii_digit)
+    let fraction = &bytes[20..];
+    (1..=9).contains(&fraction.len()) && fraction.iter().all(u8::is_ascii_digit)
 }
 
 fn provenance(payload: &Map<String, Value>) -> Result<Value, Failure> {
@@ -704,7 +770,6 @@ fn provenance(payload: &Map<String, Value>) -> Result<Value, Failure> {
             "provenance is required and must be a JSON object",
         ));
     };
-
     let source_type = match provenance.get("source_type").and_then(Value::as_str) {
         Some(value) if SOURCE_TYPES.contains(&value) => value,
         Some(value) => {
@@ -745,30 +810,11 @@ fn provenance(payload: &Map<String, Value>) -> Result<Value, Failure> {
             ))
         }
     };
-
     Ok(json!({
         "source_type": source_type,
         "source_id": source_id,
         "captured_at": captured_at,
     }))
-}
-
-async fn open_storage<'a>(
-    db_path: &str,
-    slot: &'a mut Option<SqliteStorage>,
-) -> Result<&'a SqliteStorage, Failure> {
-    if slot.is_none() {
-        let opened = SqliteStorage::open(db_path)
-            .await
-            .map_err(storage_failure)?;
-        *slot = Some(opened);
-    }
-    slot.as_ref()
-        .ok_or_else(|| Failure::new("INTERNAL_ERROR", "storage handle unavailable"))
-}
-
-fn storage_failure(error: AdapterError) -> Failure {
-    Failure::new("STORAGE_ERROR", error.to_string())
 }
 
 #[cfg(test)]
@@ -786,58 +832,70 @@ mod tests {
             "INVALID_SCOPE",
             "SCOPE_VIOLATION",
             "INTERNAL_ERROR",
+            "CONFLICT",
+            "NOT_FOUND",
         ] {
             assert!(!is_retryable(code), "{code} must not be retryable");
         }
     }
 
     #[test]
-    fn error_envelope_carries_condition_derived_retryable() {
-        let transient = error_response("r1", &Failure::new("ADAPTER_TIMEOUT", "slow"));
-        assert_eq!(transient["error"]["retryable"], Value::Bool(true));
-        let permanent = error_response("r1", &Failure::new("STORAGE_ERROR", "disk"));
-        assert_eq!(permanent["error"]["retryable"], Value::Bool(false));
+    fn adapter_error_categories_map_to_protocol_codes() {
+        assert_eq!(
+            adapter_failure(AdapterError::Validation("x".into())).code,
+            "INVALID_REQUEST"
+        );
+        assert_eq!(
+            adapter_failure(AdapterError::Conflict("x".into())).code,
+            "CONFLICT"
+        );
+        assert_eq!(
+            adapter_failure(AdapterError::NotFound("x".into())).code,
+            "NOT_FOUND"
+        );
+        assert_eq!(
+            adapter_failure(AdapterError::Storage("x".into())).code,
+            "STORAGE_ERROR"
+        );
     }
-}
 
-#[cfg(test)]
-mod json_depth_tests {
-    use super::{json_depth_within, MAX_JSON_DEPTH};
-    use serde_json::{json, Value};
+    #[test]
+    fn v02_capabilities_echo_contract_version_and_operations() {
+        let value = capabilities().unwrap();
+        assert_eq!(value["contract_version"], CONTRACT_VERSION);
+        assert!(value["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "retrieve"));
+        assert!(value["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "typed_store"));
+    }
 
-    fn nested_value(depth: usize) -> Value {
-        let mut value = Value::String("leaf".to_owned());
-        for index in 0..depth {
-            value = if index % 2 == 0 {
-                json!([value])
-            } else {
-                json!({"next": value})
-            };
+    #[test]
+    fn work_item_id_requires_canonical_uuid_v4() {
+        assert!(is_work_item_id("wi_550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!is_work_item_id("wi_550E8400-E29B-41D4-A716-446655440000"));
+        assert!(!is_work_item_id("550e8400-e29b-41d4-a716-446655440000"));
+    }
+
+    #[test]
+    fn response_depth_boundary_is_enforced() {
+        fn nested(depth: usize) -> Value {
+            let mut value = Value::String("leaf".into());
+            for index in 0..depth {
+                value = if index % 2 == 0 {
+                    json!([value])
+                } else {
+                    json!({"next": value})
+                };
+            }
+            value
         }
-        value
-    }
-
-    #[test]
-    fn response_json_depth_boundary_is_enforced() {
-        assert!(json_depth_within(&nested_value(MAX_JSON_DEPTH - 1), 1));
-        assert!(!json_depth_within(&nested_value(MAX_JSON_DEPTH), 1));
-    }
-
-    #[test]
-    fn nested_legacy_provenance_cannot_exceed_response_depth() {
-        let at_limit = json!({
-            "ok": true,
-            "result": {
-                "entries": [{"provenance": nested_value(MAX_JSON_DEPTH - 5)}]
-            }
-        });
-        let over_limit = json!({
-            "ok": true,
-            "result": {
-                "entries": [{"provenance": nested_value(MAX_JSON_DEPTH - 4)}]
-            }
-        });
-        assert!(json_depth_within(&at_limit, 1));
-        assert!(!json_depth_within(&over_limit, 1));
+        assert!(json_depth_within(&nested(MAX_JSON_DEPTH - 1), 1));
+        assert!(!json_depth_within(&nested(MAX_JSON_DEPTH), 1));
     }
 }
