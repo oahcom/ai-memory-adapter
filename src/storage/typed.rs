@@ -4,15 +4,16 @@
 // table. Compilation depends on `TypedMemoryStore`, not on `SqliteStorage`.
 
 use async_trait::async_trait;
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Serialize};
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::adapter::{
     AdapterError, AdapterResult, CheckArtifactFields, CompileRole, DeterministicCheckResult,
-    DiffArtifactFields, FindingState, MemoryStatus, QueryTypedForCompileRequest,
-    QueryTypedForCompileResponse, StoreTypedRequest, StoreTypedResponse, TransitionFindingRequest,
-    TransitionFindingResponse, TypedMemoryFields, TypedMemoryKind, TypedMemoryRecord,
+    DiffArtifactFields, FindingState, MemoryStatus, MissingItem, MissingReason,
+    QueryTypedForCompileRequest, QueryTypedForCompileResponse, StoreTypedRequest,
+    StoreTypedResponse, TransitionFindingRequest, TransitionFindingResponse, TypedMemoryFields,
+    TypedMemoryKind, TypedMemoryRecord,
 };
 use crate::context::compiler::TypedMemoryStore;
 
