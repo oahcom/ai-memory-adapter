@@ -220,6 +220,13 @@ class Audit:
             raise AuditConfigError(
                 "state.json events.pending 必须是对象或 null"
             )
+        if (
+            "failures_history_complete" in events
+            and type(events["failures_history_complete"]) is not bool
+        ):
+            raise AuditConfigError(
+                "state.json events.failures_history_complete 必须是布尔值"
+            )
 
         # 每条消费记录必须保持调度器定义的完整记录形态。
         for event_id, record in consumed.items():
@@ -640,6 +647,17 @@ class Audit:
                 "PR evidence 缺失或无效",
             )
 
+        if (
+            pr_evidence.get("remote_state") == "closed"
+            and pr_evidence.get("remote_merged") is True
+        ):
+            return readiness(
+                "MERGED",
+                STATUS_OK,
+                "PR 已合并，开放 PR 的合并准备检查不再适用",
+                pr_evidence,
+            )
+
         if pr_evidence.get("remote_state") != "open":
             return readiness(
                 "UNKNOWN_EVIDENCE",
@@ -1054,26 +1072,339 @@ class Audit:
     def _circuit(self, item: dict, state: dict) -> dict:
         item_id = item["id"]
 
-        # v2 的 consumed 是成功消费记录，dead_letters 是事件投递
-        # 记录；两者都不是 retry_failure 的历史载体。
-        if self.state_schema_version == STATE_SCHEMA_V2:
-            return self._check(
-                "circuit_breaker",
-                STATUS_UNKNOWN,
-                "账本 v2 无失败历史载体",
-                item_id,
-                {
-                    "ledger_schema_version": STATE_SCHEMA_V2,
-                    "consumed_records": len(
-                        state["events"]["consumed"]
-                    ),
-                    "dead_letters": len(
-                        state["events"]["dead_letters"]
-                    ),
-                },
-            )
+        # v2 的失败历史是 events.failures 追加式事件流。
+        # 这里只读解析事件信封，不调用 Scheduler，也不修改账本。
+        v2_events = None
+        v2_evidence = None
 
-        events = state["events"]
+        if self.state_schema_version == STATE_SCHEMA_V2:
+            events_container = state["events"]
+            base_evidence = {
+                "ledger_schema_version": STATE_SCHEMA_V2,
+                "consumed_records": len(
+                    events_container["consumed"]
+                ),
+                "dead_letters": len(
+                    events_container["dead_letters"]
+                ),
+            }
+
+            if "failures" not in events_container:
+                return self._check(
+                    "circuit_breaker",
+                    STATUS_UNKNOWN,
+                    "账本 v2 无 failures 字段，无法核验失败历史",
+                    item_id,
+                    {
+                        **base_evidence,
+                        "failure_events": 0,
+                        "breaker_events": 0,
+                        "release_events": 0,
+                        "effective_since": None,
+                    },
+                )
+
+            raw_history = events_container["failures"]
+            if not isinstance(raw_history, list):
+                return self._check(
+                    "circuit_breaker",
+                    STATUS_UNKNOWN,
+                    "账本 v2 failures 字段不是数组",
+                    item_id,
+                    {
+                        **base_evidence,
+                        "failure_events": 0,
+                        "breaker_events": 0,
+                        "release_events": 0,
+                        "effective_since": None,
+                        "invalid_event_index": 0,
+                    },
+                )
+
+            def invalid_history(reason, index, event_id=None):
+                evidence = {
+                    **base_evidence,
+                    "failure_events": 0,
+                    "breaker_events": 0,
+                    "release_events": 0,
+                    "effective_since": None,
+                    "invalid_event_index": index,
+                }
+                if event_id is not None:
+                    evidence["event_id"] = event_id
+                return self._check(
+                    "circuit_breaker",
+                    STATUS_UNKNOWN,
+                    f"账本 v2 failures 事件无效: {reason}",
+                    item_id,
+                    evidence,
+                )
+
+            def parse_occurred_at(value):
+                if not isinstance(value, str) or not value:
+                    return None
+                try:
+                    from datetime import datetime
+
+                    normalized = (
+                        value[:-1] + "+00:00"
+                        if value.endswith("Z")
+                        else value
+                    )
+                    parsed = datetime.fromisoformat(normalized)
+                    if (
+                        parsed.tzinfo is None
+                        or parsed.utcoffset() is None
+                    ):
+                        return None
+                    return int(parsed.timestamp())
+                except (TypeError, ValueError, OverflowError):
+                    return None
+
+            parsed_failures = []
+            parsed_breakers = []
+            parsed_releases = []
+            opens_by_id = {}
+
+            for index, record in enumerate(raw_history):
+                if not isinstance(record, dict):
+                    return invalid_history(
+                        "事件记录不是对象",
+                        index,
+                    )
+
+                event_id = record.get("event_id")
+                event_type = record.get("event_type")
+                record_item_id = record.get("work_item_id")
+                payload = record.get("payload")
+                occurred_at = record.get("occurred_at")
+
+                if not isinstance(event_id, str) or not event_id:
+                    return invalid_history(
+                        "event_id 缺失或无效",
+                        index,
+                    )
+                if not isinstance(event_type, str) or not event_type:
+                    return invalid_history(
+                        "event_type 缺失或无效",
+                        index,
+                        event_id,
+                    )
+                if (
+                    isinstance(record.get("schema_version"), bool)
+                    or record.get("schema_version") != EVENT_SCHEMA_VERSION
+                ):
+                    return invalid_history(
+                        "schema_version 无效",
+                        index,
+                        event_id,
+                    )
+                if not isinstance(record_item_id, str) or not record_item_id:
+                    return invalid_history(
+                        "work_item_id 缺失或无效",
+                        index,
+                        event_id,
+                    )
+                if not isinstance(payload, dict):
+                    return invalid_history(
+                        "payload 缺失或不是对象",
+                        index,
+                        event_id,
+                    )
+
+                timestamp = parse_occurred_at(occurred_at)
+                if timestamp is None:
+                    return invalid_history(
+                        "occurred_at 不是带时区的有效 ISO8601 时间",
+                        index,
+                        event_id,
+                    )
+
+                if record_item_id != item_id:
+                    continue
+
+                if event_type == "RETRY_FAILURE":
+                    signature = payload.get("failure_signature")
+                    round_number = payload.get("round")
+                    if not isinstance(signature, str) or not signature.strip():
+                        return invalid_history(
+                            "failure_signature 缺失或无效",
+                            index,
+                            event_id,
+                        )
+                    if (
+                        isinstance(round_number, bool)
+                        or not isinstance(round_number, int)
+                        or round_number < 1
+                    ):
+                        return invalid_history(
+                            "round 必须是大于等于 1 的整数",
+                            index,
+                            event_id,
+                        )
+
+                    parsed_failures.append({
+                        "event_id": event_id,
+                        "signature": signature,
+                        "round": round_number,
+                        "at": timestamp,
+                    })
+
+                elif event_type == "CIRCUIT_BREAKER_OPEN":
+                    signature = payload.get("failure_signature")
+                    trigger_event_id = payload.get("trigger_event_id")
+                    cooldown_seconds = payload.get("cooldown_seconds")
+
+                    if not isinstance(signature, str) or not signature.strip():
+                        return invalid_history(
+                            "OPEN failure_signature 缺失或无效",
+                            index,
+                            event_id,
+                        )
+                    if not isinstance(trigger_event_id, str) or not trigger_event_id:
+                        return invalid_history(
+                            "OPEN trigger_event_id 缺失或无效",
+                            index,
+                            event_id,
+                        )
+                    if (
+                        isinstance(cooldown_seconds, bool)
+                        or not isinstance(cooldown_seconds, int)
+                        or cooldown_seconds < 1
+                    ):
+                        return invalid_history(
+                            "OPEN cooldown_seconds 无效",
+                            index,
+                            event_id,
+                        )
+
+                    opened = {
+                        "event_id": event_id,
+                        "signature": signature,
+                        "at": timestamp,
+                    }
+                    if event_id in opens_by_id:
+                        return invalid_history(
+                            "OPEN event_id 重复",
+                            index,
+                            event_id,
+                        )
+                    opens_by_id[event_id] = opened
+                    parsed_breakers.append(opened)
+
+                elif event_type == "CIRCUIT_BREAKER_RELEASED":
+                    signature = payload.get("failure_signature")
+                    breaker_event_id = payload.get("breaker_event_id")
+                    approved_by = payload.get("approved_by")
+
+                    if not isinstance(signature, str) or not signature.strip():
+                        return invalid_history(
+                            "RELEASED failure_signature 缺失或无效",
+                            index,
+                            event_id,
+                        )
+                    if not isinstance(breaker_event_id, str) or not breaker_event_id:
+                        return invalid_history(
+                            "RELEASED breaker_event_id 缺失或无效",
+                            index,
+                            event_id,
+                        )
+                    if not isinstance(approved_by, str) or not approved_by.strip():
+                        return invalid_history(
+                            "RELEASED approved_by 缺失或无效",
+                            index,
+                            event_id,
+                        )
+
+                    opened = opens_by_id.get(breaker_event_id)
+                    if opened is None:
+                        return invalid_history(
+                            "RELEASED 未关联此前的 OPEN",
+                            index,
+                            event_id,
+                        )
+                    if opened["signature"] != signature:
+                        return invalid_history(
+                            "RELEASED 与 OPEN 的 signature 不一致",
+                            index,
+                            event_id,
+                        )
+                    if timestamp < opened["at"]:
+                        return invalid_history(
+                            "RELEASED 时间早于关联 OPEN",
+                            index,
+                            event_id,
+                        )
+
+                    parsed_releases.append({
+                        "event_id": event_id,
+                        "breaker_event_id": breaker_event_id,
+                        "signature": signature,
+                        "at": timestamp,
+                    })
+
+            # 每个 signature 只保留最近一次有效 RELEASED 的切点。
+            effective_since_by_signature = {}
+            for released in parsed_releases:
+                signature = released["signature"]
+                previous = effective_since_by_signature.get(signature)
+                if previous is None or released["at"] > previous:
+                    effective_since_by_signature[signature] = released["at"]
+
+            # 切点之前（含切点时刻）的失败与 OPEN 均不再参与当前判定。
+            effective_failures = [
+                failure
+                for failure in parsed_failures
+                if (
+                    failure["signature"] not in effective_since_by_signature
+                    or failure["at"] > effective_since_by_signature[
+                        failure["signature"]
+                    ]
+                )
+            ]
+            effective_breakers = [
+                breaker
+                for breaker in parsed_breakers
+                if (
+                    breaker["signature"] not in effective_since_by_signature
+                    or breaker["at"] > effective_since_by_signature[
+                        breaker["signature"]
+                    ]
+                )
+            ]
+
+            # 映射为 v1 聚合器已有的内部记录形状。
+            v2_events = {}
+            for failure in effective_failures:
+                v2_events[failure["event_id"]] = {
+                    "type": "retry_failure",
+                    "work_item_id": item_id,
+                    "failure_signature": failure["signature"],
+                    "round": failure["round"],
+                    "at": failure["at"],
+                }
+            for breaker in effective_breakers:
+                v2_events[breaker["event_id"]] = {
+                    "type": "circuit_breaker_open",
+                    "work_item_id": item_id,
+                    "failure_signature": breaker["signature"],
+                    "at": breaker["at"],
+                }
+
+            v2_evidence = {
+                **base_evidence,
+                "failure_events": len(parsed_failures),
+                "breaker_events": len(parsed_breakers),
+                "release_events": len(parsed_releases),
+                "effective_since": None,
+            }
+
+        events = (
+            v2_events
+            if self.state_schema_version == STATE_SCHEMA_V2
+            else state["events"]
+        )
+
         failures = []
         breakers = []
 
@@ -1135,6 +1466,19 @@ class Audit:
                 })
 
         if not failures:
+            history_complete = (
+                events_container.get("failures_history_complete", True)
+                if self.state_schema_version == STATE_SCHEMA_V2
+                else False
+            )
+            if not breakers and history_complete is True:
+                return self._check(
+                    "circuit_breaker",
+                    STATUS_OK,
+                    "失败历史已核验且为空",
+                    item_id,
+                    v2_evidence,
+                )
             return self._check(
                 "circuit_breaker",
                 STATUS_UNKNOWN,
@@ -1171,6 +1515,12 @@ class Audit:
             "latest_round": latest["round"],
             "breaker_present": breaker_exists,
         }
+        if v2_evidence is not None:
+            effective_since = None
+            if signature in effective_since_by_signature:
+                effective_since = effective_since_by_signature[signature]
+            evidence.update(v2_evidence)
+            evidence["effective_since"] = effective_since
 
         if required and not breaker_exists:
             return self._check(

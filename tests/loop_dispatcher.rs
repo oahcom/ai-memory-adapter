@@ -74,7 +74,7 @@ async fn insert_authority_snapshot(pool: &SqlitePool) {
     let store = BrokerStore::new(pool.clone());
 
     store
-        .put_authority_snapshot(&snapshot)
+        .put_authority_cache_snapshot(&snapshot)
         .await
         .expect("production authority snapshot inserted");
 }

@@ -557,7 +557,7 @@ class LoopStatusTests(unittest.TestCase):
 
         self.assertEqual(check["status"], STATUS_UNKNOWN)
         self.assertIn(
-            "账本 v2 无失败历史载体",
+            "账本 v2 无 failures 字段，无法核验失败历史",
             check["reason"],
         )
         self.assertEqual(result["overall"], STATUS_UNKNOWN)
@@ -600,7 +600,7 @@ class LoopStatusTests(unittest.TestCase):
 
         self.assertEqual(check["status"], STATUS_UNKNOWN)
         self.assertIn(
-            "账本 v2 无失败历史载体",
+            "账本 v2 无 failures 字段，无法核验失败历史",
             check["reason"],
         )
         self.assertEqual(
@@ -657,7 +657,7 @@ class LoopStatusTests(unittest.TestCase):
 
         self.assertEqual(check["status"], STATUS_UNKNOWN)
         self.assertIn(
-            "账本 v2 无失败历史载体",
+            "账本 v2 无 failures 字段，无法核验失败历史",
             check["reason"],
         )
 
@@ -758,6 +758,16 @@ class LoopStatusTests(unittest.TestCase):
         self.assertEqual(
             check["evidence"]["readiness"],
             "MERGE_CONFLICT",
+        )
+
+    def test_pr_readiness_merged_pr_is_ok_and_not_applicable(self):
+        auditor = self.auditor()
+        check = self.readiness_check(auditor)
+
+        self.assertEqual(check["status"], STATUS_OK)
+        self.assertEqual(
+            check["evidence"]["readiness"],
+            "MERGED",
         )
 
     def test_pr_readiness_ci_pending(self):
@@ -957,6 +967,262 @@ class LoopStatusTests(unittest.TestCase):
             "UNKNOWN_EVIDENCE",
         )
 
+    @staticmethod
+    def make_v2_event(event_id, event_type, occurred_at, payload, item_id):
+        return {
+            "schema_version": 1,
+            "event_id": event_id,
+            "event_type": event_type,
+            "occurred_at": occurred_at,
+            "work_item_id": item_id,
+            "payload": payload,
+        }
+
+    def make_v2_history_state(self, history):
+        state = self.make_v2_state()
+        state["events"]["failures"] = history
+        state["events"]["failures_history_complete"] = True
+        return state
+
+    @staticmethod
+    def v2_time(epoch):
+        from datetime import datetime, timezone
+        return datetime.fromtimestamp(
+            epoch, timezone.utc
+        ).isoformat()
+
+    def v2_retry(self, event_id, round_number, epoch, signature="sha256:repeat"):
+        return self.make_v2_event(
+            event_id,
+            "RETRY_FAILURE",
+            self.v2_time(epoch),
+            {
+                "failure_signature": signature,
+                "round": round_number,
+            },
+            self.item["id"],
+        )
+
+    def v2_open(self, event_id, trigger_id, epoch, signature="sha256:repeat"):
+        return self.make_v2_event(
+            event_id,
+            "CIRCUIT_BREAKER_OPEN",
+            self.v2_time(epoch),
+            {
+                "failure_signature": signature,
+                "trigger_event_id": trigger_id,
+                "cooldown_seconds": 1800,
+            },
+            self.item["id"],
+        )
+
+    def v2_release(self, event_id, breaker_id, epoch, signature="sha256:repeat"):
+        return self.make_v2_event(
+            event_id,
+            "CIRCUIT_BREAKER_RELEASED",
+            self.v2_time(epoch),
+            {
+                "failure_signature": signature,
+                "breaker_event_id": breaker_id,
+                "approved_by": "oahcom",
+            },
+            self.item["id"],
+        )
+
+    def run_v2_circuit(self, history):
+        state = self.make_v2_history_state(history)
+        result = self.auditor(state=state).audit()
+        return self.by_id(result, "circuit_breaker")
+
+    def test_v2_failures_empty_array_is_ok_when_history_complete(self):
+        check = self.run_v2_circuit([])
+        self.assertEqual(check["status"], STATUS_OK)
+        self.assertIn("失败历史已核验且为空", check["reason"])
+
+    def test_v2_failures_empty_array_is_unknown_when_history_incomplete(self):
+        state = self.make_v2_history_state([])
+        state["events"]["failures_history_complete"] = False
+        check = self.by_id(
+            self.auditor(state=state).audit(),
+            "circuit_breaker",
+        )
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertIn("没有可核验的持久化失败历史", check["reason"])
+
+    def test_v2_failures_field_missing_is_unknown(self):
+        state = self.make_v2_state()
+        check = self.by_id(
+            self.auditor(state=state).audit(),
+            "circuit_breaker",
+        )
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertIn("无 failures 字段", check["reason"])
+
+    def test_v2_failures_not_list_is_unknown_without_exception(self):
+        state = self.make_v2_state()
+        state["events"]["failures"] = {}
+        check = self.by_id(
+            self.auditor(state=state).audit(),
+            "circuit_breaker",
+        )
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertIn("不是数组", check["reason"])
+        self.assertEqual(check["evidence"]["invalid_event_index"], 0)
+
+    def test_v2_single_retry_failure_is_ok(self):
+        check = self.run_v2_circuit([
+            self.v2_retry("evt-failure-1", 1, NOW - 30),
+        ])
+        self.assertEqual(check["status"], STATUS_OK)
+        self.assertEqual(check["evidence"]["same_signature_streak"], 1)
+        self.assertEqual(check["evidence"]["failure_events"], 1)
+
+    def test_v2_repeated_same_signature_without_breaker_is_drift(self):
+        check = self.run_v2_circuit([
+            self.v2_retry("evt-failure-1", 1, NOW - 30),
+            self.v2_retry("evt-failure-2", 2, NOW - 20),
+        ])
+        self.assertEqual(check["status"], STATUS_DRIFT)
+        self.assertEqual(check["evidence"]["same_signature_streak"], 2)
+        self.assertFalse(check["evidence"]["breaker_present"])
+
+    def test_v2_max_fix_round_is_drift(self):
+        check = self.run_v2_circuit([
+            self.v2_retry("evt-failure-3", 3, NOW - 10),
+        ])
+        self.assertEqual(check["status"], STATUS_DRIFT)
+        self.assertEqual(check["evidence"]["latest_round"], 3)
+
+    def test_v2_open_after_repeated_failures_satisfies_breaker(self):
+        check = self.run_v2_circuit([
+            self.v2_retry("evt-failure-1", 1, NOW - 30),
+            self.v2_retry("evt-failure-2", 2, NOW - 20),
+            self.v2_open("evt-breaker-1", "evt-failure-2", NOW - 10),
+        ])
+        self.assertEqual(check["status"], STATUS_OK)
+        self.assertTrue(check["evidence"]["breaker_present"])
+        self.assertEqual(check["evidence"]["breaker_events"], 1)
+
+    def test_v2_release_resets_old_failure_streak(self):
+        check = self.run_v2_circuit([
+            self.v2_retry("evt-failure-1", 1, NOW - 60),
+            self.v2_retry("evt-failure-2", 2, NOW - 50),
+            self.v2_open("evt-breaker-1", "evt-failure-2", NOW - 40),
+            self.v2_release("evt-release-1", "evt-breaker-1", NOW - 30),
+            self.v2_retry("evt-failure-3", 1, NOW - 20),
+        ])
+        self.assertEqual(check["status"], STATUS_OK)
+        self.assertEqual(check["evidence"]["same_signature_streak"], 1)
+        self.assertFalse(check["evidence"]["breaker_present"])
+        self.assertEqual(
+            check["evidence"]["effective_since"],
+            NOW - 30,
+        )
+
+    def test_v2_released_old_breaker_cannot_cover_new_failures(self):
+        check = self.run_v2_circuit([
+            self.v2_retry("evt-failure-1", 1, NOW - 70),
+            self.v2_retry("evt-failure-2", 2, NOW - 60),
+            self.v2_open("evt-breaker-1", "evt-failure-2", NOW - 50),
+            self.v2_release("evt-release-1", "evt-breaker-1", NOW - 40),
+            self.v2_retry("evt-failure-3", 1, NOW - 30),
+            self.v2_retry("evt-failure-4", 2, NOW - 20),
+        ])
+        self.assertEqual(check["status"], STATUS_DRIFT)
+        self.assertEqual(check["evidence"]["same_signature_streak"], 2)
+        self.assertFalse(check["evidence"]["breaker_present"])
+
+    def test_v2_invalid_occurred_at_is_unknown(self):
+        event = self.v2_retry("evt-bad-time", 1, NOW - 10)
+        event["occurred_at"] = "not-a-time"
+        check = self.run_v2_circuit([event])
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertIn("occurred_at", check["reason"])
+        self.assertEqual(check["evidence"]["event_id"], "evt-bad-time")
+
+    def test_v2_malformed_history_element_is_unknown(self):
+        check = self.run_v2_circuit(["not-an-event"])
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertIn("不是对象", check["reason"])
+        self.assertEqual(check["evidence"]["invalid_event_index"], 0)
+
+    def test_v2_release_must_reference_prior_matching_open(self):
+        release = self.v2_release(
+            "evt-release-orphan",
+            "evt-no-open",
+            NOW - 10,
+        )
+        check = self.run_v2_circuit([release])
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertIn("未关联此前的 OPEN", check["reason"])
+
+    def test_v2_release_signature_must_match_open(self):
+        history = [
+            self.v2_open(
+                "evt-breaker-signature",
+                "evt-trigger",
+                NOW - 20,
+                signature="sha256:one",
+            ),
+            self.v2_release(
+                "evt-release-signature",
+                "evt-breaker-signature",
+                NOW - 10,
+                signature="sha256:two",
+            ),
+        ]
+        check = self.run_v2_circuit(history)
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertIn("signature 不一致", check["reason"])
+
+    def test_v2_release_cannot_precede_open_timestamp(self):
+        history = [
+            self.v2_open(
+                "evt-breaker-time",
+                "evt-trigger",
+                NOW - 10,
+            ),
+            self.v2_release(
+                "evt-release-time",
+                "evt-breaker-time",
+                NOW - 20,
+            ),
+        ]
+        check = self.run_v2_circuit(history)
+        self.assertEqual(check["status"], STATUS_UNKNOWN)
+        self.assertIn("早于关联 OPEN", check["reason"])
+
+    def test_v1_circuit_breaker_regression_fixture_is_unchanged(self):
+        state = {
+            **self.state,
+            "events": {
+                "failure-1": {
+                    "type": "retry_failure",
+                    "work_item_id": self.item["id"],
+                    "failure_signature": "sha256:repeat",
+                    "round": 1,
+                    "at": NOW - 20,
+                },
+                "failure-2": {
+                    "type": "retry_failure",
+                    "work_item_id": self.item["id"],
+                    "failure_signature": "sha256:repeat",
+                    "round": 2,
+                    "at": NOW - 10,
+                },
+            },
+        }
+        check = self.by_id(
+            self.auditor(state=state).audit(),
+            "circuit_breaker",
+        )
+        self.assertEqual(check["status"], STATUS_DRIFT)
+        self.assertEqual(check["evidence"], {
+            "latest_signature": "sha256:repeat",
+            "same_signature_streak": 2,
+            "latest_round": 2,
+            "breaker_present": False,
+        })
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

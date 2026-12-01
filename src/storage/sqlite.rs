@@ -286,9 +286,11 @@ async fn initialize_schema(
         .await
         .map_err(storage_error)?;
 
-        // Typed engineering memory is an additive v0.2 migration.
-        // Keep this DDL inside the same BEGIN IMMEDIATE transaction as
-        // the legacy schema migration so a failure rolls back both changes.
+        // v0.1 typed-engineering storage. It remains the backing store for
+        // `storage::typed_memory_v01` (still used by `storage::structured` and
+        // `context::compile`) until those callers move to `typed_memories`.
+        // Keep this DDL inside the same BEGIN IMMEDIATE transaction as the
+        // legacy schema migration so a failure rolls back both changes.
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS engineering_memories (
                 memory_id TEXT PRIMARY KEY NOT NULL,
@@ -368,6 +370,253 @@ async fn initialize_schema(
         .execute(&mut *connection)
         .await
         .map_err(storage_error)?;
+
+        // v0.2 typed-memory storage. This is independent of the v0.1 `memories`
+        // table and its request-receipt mechanism.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS typed_memories (
+                memory_id TEXT PRIMARY KEY NOT NULL,
+                work_item_id TEXT NOT NULL,
+                repository TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN (
+                    'invariant',
+                    'ruling',
+                    'open_finding',
+                    'attempt_record',
+                    'anti_pattern',
+                    'exact_anchor',
+                    'frozen_spec',
+                    'deterministic_check_output'
+                )),
+                identity_key TEXT NOT NULL,
+                schema_version INTEGER NOT NULL CHECK (schema_version = 1),
+                content_hash TEXT NOT NULL CHECK (
+                    length(content_hash) = 64
+                    AND content_hash NOT GLOB '*[^0-9a-f]*'
+                ),
+                created_at TEXT NOT NULL,
+                created_by_json TEXT NOT NULL,
+                provenance_json TEXT NOT NULL,
+                verification_status TEXT NOT NULL CHECK (
+                    verification_status IN ('unverified', 'verified', 'rejected')
+                ),
+                payload_json TEXT NOT NULL,
+                UNIQUE(work_item_id, repository, kind, identity_key)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_typed_memories_work_item_kind_created
+             ON typed_memories(work_item_id, kind, created_at DESC, memory_id)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_typed_memories_work_item_verification
+             ON typed_memories(work_item_id, verification_status, created_at DESC)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS store_receipts (
+                request_id TEXT PRIMARY KEY NOT NULL,
+                request_digest TEXT NOT NULL CHECK (
+                    length(request_digest) = 64
+                    AND request_digest NOT GLOB '*[^0-9a-f]*'
+                ),
+                scope_key TEXT NOT NULL CHECK (
+                    length(scope_key) = 64
+                    AND scope_key NOT GLOB '*[^0-9a-f]*'
+                ),
+                memory_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(scope_key, request_id),
+                FOREIGN KEY(memory_id) REFERENCES typed_memories(memory_id)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_store_receipts_memory_id
+             ON store_receipts(memory_id)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        // Owner-defined migration rejection audit table. Column names and order are
+        // intentionally fixed to the approved definition.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS engineering_memory_migration_rejects (
+                reject_id TEXT PRIMARY KEY NOT NULL,
+                legacy_memory_id TEXT NOT NULL,
+                legacy_work_item_id TEXT,
+                legacy_memory_type TEXT,
+                legacy_status TEXT,
+                reason TEXT NOT NULL CHECK (reason IN (
+                    'UNMAPPABLE_KIND',
+                    'INVALID_TYPED_MEMORY',
+                    'INVALID_WORK_ITEM_ID',
+                    'INVALID_CONTENT_HASH',
+                    'IDENTITY_CONFLICT'
+                )),
+                detail TEXT NOT NULL,
+                legacy_row_json TEXT NOT NULL,
+                rejected_at TEXT NOT NULL
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        // Detect the historical UNIQUE(work_item_id, content_hash) constraint by
+        // inspecting the actual unique indexes and their ordered member columns.
+        // Do not infer its presence from an index name: SQLite may call it
+        // sqlite_autoindex_engineering_memories_N.
+        let mut legacy_content_hash_unique = false;
+        let legacy_table_exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name = 'engineering_memories'",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        if legacy_table_exists != 0 {
+            let indexes = sqlx::query("PRAGMA index_list('engineering_memories')")
+                .fetch_all(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+            for index in indexes {
+                let unique: i64 = index.try_get("unique").map_err(storage_error)?;
+                if unique != 1 {
+                    continue;
+                }
+
+                let index_name: String = index.try_get("name").map_err(storage_error)?;
+                // PRAGMA does not accept a bound parameter for the index identifier.
+                // Quote it as an SQLite identifier, escaping embedded double quotes.
+                let quoted = index_name.replace('"', "\"\"");
+                let pragma = format!("PRAGMA index_info(\"{quoted}\")");
+                let members = sqlx::query(&pragma)
+                    .fetch_all(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+
+                let columns: Vec<String> = members
+                    .iter()
+                    .map(|row| row.try_get::<String, _>("name").map_err(storage_error))
+                    .collect::<Result<_, _>>()?;
+
+                if columns == ["work_item_id".to_string(), "content_hash".to_string()] {
+                    legacy_content_hash_unique = true;
+                    break;
+                }
+            }
+
+            // No old record is assumed to be equivalent to a v0.2 record. In
+            // particular, legacy finding_code is not finding_id, and legacy Anchor
+            // lacks the v0.2 tool_name/tool_output_digest evidence fields. Preserve
+            // every legacy column/value in the audit JSON and reject these rows.
+            let legacy_rows = sqlx::query(
+                "SELECT
+                    memory_id,
+                    work_item_id,
+                    memory_type,
+                    status,
+                    json_object(
+                        'memory_id', memory_id,
+                        'work_item_id', work_item_id,
+                        'memory_type', memory_type,
+                        'schema_version', schema_version,
+                        'content', content,
+                        'status', status,
+                        'source_type', source_type,
+                        'source_id', source_id,
+                        'author_role', author_role,
+                        'captured_at', captured_at,
+                        'content_hash', content_hash,
+                        'supersedes', supersedes,
+                        'type_data_json', type_data_json,
+                        'metadata_json', metadata_json,
+                        'created_at', created_at
+                    ) AS legacy_row_json
+                 FROM engineering_memories",
+            )
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            for row in legacy_rows {
+                let legacy_memory_id: String =
+                    row.try_get("memory_id").map_err(storage_error)?;
+                let already_rejected: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM engineering_memory_migration_rejects
+                     WHERE legacy_memory_id = ? AND reason = 'UNMAPPABLE_KIND'",
+                )
+                .bind(&legacy_memory_id)
+                .fetch_one(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+                if already_rejected != 0 {
+                    continue;
+                }
+
+                let legacy_work_item_id: Option<String> =
+                    row.try_get("work_item_id").map_err(storage_error)?;
+                let legacy_memory_type: Option<String> =
+                    row.try_get("memory_type").map_err(storage_error)?;
+                let legacy_status: Option<String> =
+                    row.try_get("status").map_err(storage_error)?;
+                let legacy_row_json: String =
+                    row.try_get("legacy_row_json").map_err(storage_error)?;
+
+                // UUIDv4 is generated only for the first insertion. The existence
+                // check above makes repeated migration runs idempotent while this
+                // whole migration remains serialized by BEGIN IMMEDIATE.
+                let reject_id = Uuid::new_v4().to_string();
+                let rejected_at =
+                    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+                sqlx::query(
+                    "INSERT INTO engineering_memory_migration_rejects (
+                        reject_id, legacy_memory_id, legacy_work_item_id,
+                        legacy_memory_type, legacy_status, reason, detail,
+                        legacy_row_json, rejected_at
+                     ) VALUES (?, ?, ?, ?, ?, 'UNMAPPABLE_KIND', ?, ?, ?)",
+                )
+                .bind(reject_id)
+                .bind(legacy_memory_id)
+                .bind(legacy_work_item_id)
+                .bind(legacy_memory_type)
+                .bind(legacy_status)
+                .bind(
+                    "Legacy v0.1 payload has no proven field-for-field equivalent in the v0.2 typed-memory contract.",
+                )
+                .bind(legacy_row_json)
+                .bind(rejected_at)
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+            }
+
+            // The v0.1 table is left in place, still backing `typed_memory_v01`.
+            // Its historical UNIQUE(work_item_id, content_hash) constraint is not
+            // copied into `typed_memories`, whose only logical uniqueness rule is
+            // the four-column identity constraint above.
+            let _legacy_had_content_hash_unique = legacy_content_hash_unique;
+        }
 
         // Rotation state is authoritative and independent of memories.
         sqlx::query(
