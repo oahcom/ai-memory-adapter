@@ -485,12 +485,6 @@ fn kind_rank(kind: TypedMemoryKind) -> u8 {
     }
 }
 
-fn missing_kind_rank(kind: TypedMemoryKind) -> u8 {
-    kind_rank(kind)
-}
-
-
-
 #[allow(dead_code)]
 fn _status_type_is_part_of_the_public_record_contract(_: &MemoryStatus) {}
 
@@ -573,10 +567,6 @@ fn is_valid_check_shape(fields: &CheckArtifactFields) -> bool {
         && !fields.generated_by.trim().is_empty()
         && generated_at_is_utc
         && matches!(result_name.as_deref(), Some("passed"))
-}
-
-fn missing_reason_rank(reason: MissingReason) -> u8 {
-    reason.sort_order()
 }
 
 fn sort_missing_items(items: &mut [MissingItem]) {
