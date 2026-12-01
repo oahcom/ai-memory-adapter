@@ -7,22 +7,20 @@ use std::collections::BTreeMap;
 
 use crate::{
     adapter::{AdapterError, AdapterResult},
+    context::policy::{
+        DEFAULT_TYPED_CONTEXT_MAX_CHARS, MAX_CONTEXT_CHARS, REVIEWER_POLICY_VERSION,
+    },
     provenance::{
         EvidenceTrustClass, ProvenanceError, ProvenanceGraph, ProvenanceNode,
         TransformationRegistry,
     },
     storage::{
-        structured::{
-            MemoryRole, StructuredMemory, StructuredMemoryStore, StructuredPrincipal,
-            REVIEWER_POLICY_VERSION,
-        },
+        structured::{MemoryRole, StructuredMemory, StructuredMemoryStore, StructuredPrincipal},
         typed_memory::{EngineeringMemory, MemoryType, MemoryTypeData},
     },
 };
 
 pub const COMPILER_VERSION: &str = "0.2.0";
-pub const DEFAULT_MAX_CHARS: usize = 16_000;
-pub const MAX_CONTEXT_CHARS: usize = 65_536;
 pub const MAX_CONTEXT_RECORDS: usize = 50;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -71,6 +69,8 @@ pub struct CompileResult {
     pub anchors: CompileAnchors,
     pub compiled_at: String,
     pub context_hash: String,
+    #[serde(default)]
+    pub frozen_spec_included: bool,
 }
 
 pub struct ContextCompiler<'a> {
@@ -92,7 +92,7 @@ impl<'a> ContextCompiler<'a> {
         }
 
         let max_chars = if request.max_chars == 0 {
-            DEFAULT_MAX_CHARS
+            DEFAULT_TYPED_CONTEXT_MAX_CHARS
         } else {
             request.max_chars.min(MAX_CONTEXT_CHARS)
         };
@@ -187,6 +187,13 @@ impl<'a> ContextCompiler<'a> {
 
         candidates.retain(|entry| {
             let memory = entry.memory();
+            let mandatory = is_mandatory(entry);
+
+            // Mandatory records cannot be filtered by caller presentation
+            // preferences. Their inclusion is a compilation invariant.
+            if mandatory {
+                return true;
+            }
 
             if let Some(types) = &request.include_types {
                 if !types.contains(&memory.memory_type()) {
@@ -210,29 +217,55 @@ impl<'a> ContextCompiler<'a> {
 
         candidates.sort_by(compare_entries);
 
-        let eligible_count = candidates.len();
-        let mut selected = Vec::with_capacity(eligible_count.min(MAX_CONTEXT_RECORDS));
-        let mut used_chars = 0usize;
+        let mut selected: Vec<StructuredMemory> =
+            Vec::with_capacity(candidates.len().min(MAX_CONTEXT_RECORDS));
+        let mut entries_omitted = 0usize;
 
-        // Budget is charged per complete serialized entry. Entries are never
-        // truncated to make them fit. Continue scanning after a non-fitting
-        // entry because a later, smaller entry may still fit.
-        for entry in candidates.iter().take(MAX_CONTEXT_RECORDS) {
-            let serialized = serde_json::to_string(entry)
-                .map_err(|error| AdapterError::Storage(error.to_string()))?;
-            let cost = serialized.chars().count();
+        // V2-BUDGET-03/04: measure the complete serialized entry collection
+        // with Unicode scalar count, including JSON delimiters and separators.
+        // A record is either included whole or omitted whole.
+        //
+        // Mandatory records sort before all optional records. Therefore a
+        // mandatory overflow is detected before any lower-priority record
+        // can consume budget.
+        for entry in &candidates {
+            let mandatory = is_mandatory(entry);
 
-            if used_chars.saturating_add(cost) > max_chars {
+            if selected.len() >= MAX_CONTEXT_RECORDS {
+                if mandatory {
+                    return Err(AdapterError::Storage(
+                        "BUDGET_EXCEEDED: mandatory records exceed MAX_CONTEXT_RECORDS".to_owned(),
+                    ));
+                }
+                entries_omitted += 1;
                 continue;
             }
 
-            used_chars += cost;
+            let mut trial = selected.clone();
+            trial.push(entry.clone());
+            let trial_chars = serde_json::to_string(&trial)
+                .map_err(|error| AdapterError::Storage(error.to_string()))?
+                .chars()
+                .count();
+
+            if trial_chars > max_chars {
+                if mandatory {
+                    return Err(AdapterError::Storage(format!(
+                        "BUDGET_EXCEEDED: mandatory context requires {trial_chars} characters, budget is {max_chars}"
+                    )));
+                }
+
+                entries_omitted += 1;
+                continue;
+            }
+
             selected.push(entry.clone());
         }
 
-        // Count both entries omitted by the character budget and entries
-        // beyond the compiler's hard record cap.
-        let entries_omitted = eligible_count.saturating_sub(selected.len());
+        let used_chars = serde_json::to_string(&selected)
+            .map_err(|error| AdapterError::Storage(error.to_string()))?
+            .chars()
+            .count();
 
         let anchor_entries: Vec<_> = selected
             .iter()
@@ -264,52 +297,86 @@ impl<'a> ContextCompiler<'a> {
             },
             compiled_at,
             context_hash,
+            // ASSUMPTION: FrozenSpec is represented by review_context.rs'
+            // EvidenceDocument, not by typed MemoryType. This compiler never
+            // claims to have included it; the outer Reviewer package owns it.
+            frozen_spec_included: false,
         })
     }
 }
 
-fn category_rank(memory: &StructuredMemory) -> u8 {
-    match memory.memory().memory_type() {
-        MemoryType::Invariant => 0,
-        MemoryType::Ruling => 1,
-        MemoryType::Blocker => 2,
-        MemoryType::Finding => 3,
-        MemoryType::Anchor => 4,
-        MemoryType::Attempt => 5,
-        MemoryType::AntiPattern => 6,
+/// Return the contract priority bucket P0..P10.
+///
+/// FrozenSpec is P2 but is not represented by typed MemoryType and is handled
+/// by the outer Reviewer context compiler.
+fn priority_rank(memory: &StructuredMemory) -> u8 {
+    let value = memory.memory();
+    match value.memory_type() {
+        MemoryType::Invariant if is_active(&value.status) => 0, // P0
+        MemoryType::Ruling if is_active(&value.status) => 1,    // P1
+        MemoryType::Anchor if is_current(&value.status) => 3,   // P3
+        MemoryType::Blocker => 4,                               // P4
+        MemoryType::Finding => match severity_rank(value.severity.as_deref()) {
+            0 => 4, // P4: BLOCKER
+            1 => 5, // P5: MAJOR
+            2 => 6, // P6: MINOR
+            _ => 7, // P7: other findings / lifecycle evidence
+        },
+        MemoryType::Attempt | MemoryType::AntiPattern => 8, // P8
+        MemoryType::Invariant | MemoryType::Ruling | MemoryType::Anchor => 9, // P9
     }
+}
+
+fn is_mandatory(memory: &StructuredMemory) -> bool {
+    let value = memory.memory();
+    match value.memory_type() {
+        MemoryType::Invariant | MemoryType::Ruling => is_active(&value.status),
+        MemoryType::Anchor => is_current(&value.status),
+        MemoryType::Blocker
+        | MemoryType::Finding
+        | MemoryType::Attempt
+        | MemoryType::AntiPattern => false,
+    }
+}
+
+fn is_active(status: &str) -> bool {
+    matches!(status, "active" | "current")
+}
+
+fn is_current(status: &str) -> bool {
+    matches!(status, "current" | "active")
 }
 
 fn compare_entries(a: &StructuredMemory, b: &StructuredMemory) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-
     let am = a.memory();
     let bm = b.memory();
 
-    category_rank(a)
-        .cmp(&category_rank(b))
-        .then_with(|| match (am.memory_type(), bm.memory_type()) {
-            (MemoryType::Invariant, MemoryType::Invariant)
-            | (MemoryType::Ruling, MemoryType::Ruling) => {
-                let ap = priority(am);
-                let bp = priority(bm);
-
-                bp.cmp(ap)
-                    .then_with(|| effective_at(am).cmp(effective_at(bm)))
-            }
-            (MemoryType::Blocker, MemoryType::Blocker)
-            | (MemoryType::Finding, MemoryType::Finding) => severity_rank(am.severity.as_deref())
-                .cmp(&severity_rank(bm.severity.as_deref()))
-                .then_with(|| status_rank(&am.status).cmp(&status_rank(&bm.status)))
-                .then_with(|| am.captured_at.cmp(&bm.captured_at)),
-            (MemoryType::Anchor, MemoryType::Anchor) => checked_at(bm).cmp(checked_at(am)),
-            (MemoryType::Attempt, MemoryType::Attempt) => bm.captured_at.cmp(&am.captured_at),
-            (MemoryType::AntiPattern, MemoryType::AntiPattern) => occurrence_count(bm)
-                .cmp(&occurrence_count(am))
-                .then_with(|| bm.captured_at.cmp(&am.captured_at)),
-            _ => Ordering::Equal,
-        })
+    priority_rank(a)
+        .cmp(&priority_rank(b))
+        // V2-BUDGET-10: active before inactive, including within one bucket.
+        .then_with(|| status_rank(&am.status).cmp(&status_rank(&bm.status)))
+        // ASSUMPTION: this source exposes Invariant.priority but no general
+        // authority field. Use the existing invariant priority as the only
+        // available authority-related ordering key; other types compare equal.
+        .then_with(|| priority(bm).cmp(priority(am)))
+        // Use authoritative event timestamps where the typed record exposes
+        // them, falling back to captured_at for other record categories.
+        .then_with(|| authoritative_event_at(bm).cmp(authoritative_event_at(am)))
         .then_with(|| am.memory_id.as_bytes().cmp(bm.memory_id.as_bytes()))
+}
+
+fn authoritative_event_at(memory: &EngineeringMemory) -> &str {
+    let effective = effective_at(memory);
+    if !effective.is_empty() {
+        return effective;
+    }
+
+    let checked = checked_at(memory);
+    if !checked.is_empty() {
+        return checked;
+    }
+
+    &memory.captured_at
 }
 
 fn priority(memory: &EngineeringMemory) -> &str {
@@ -331,15 +398,6 @@ fn checked_at(memory: &EngineeringMemory) -> &str {
     match &memory.data {
         MemoryTypeData::Anchor { checked_at, .. } => checked_at,
         _ => "",
-    }
-}
-
-fn occurrence_count(memory: &EngineeringMemory) -> u64 {
-    match &memory.data {
-        MemoryTypeData::AntiPattern {
-            occurrence_count, ..
-        } => *occurrence_count,
-        _ => 0,
     }
 }
 
@@ -401,28 +459,54 @@ mod tests {
 
     #[test]
     fn category_order_is_explicit_and_stable() {
-        let order = [
-            MemoryType::Invariant,
-            MemoryType::Ruling,
-            MemoryType::Blocker,
-            MemoryType::Finding,
-            MemoryType::Anchor,
-            MemoryType::Attempt,
-            MemoryType::AntiPattern,
-        ];
-
-        for pair in order.windows(2) {
-            assert!(category_rank_for_test(pair[0]) < category_rank_for_test(pair[1]));
-        }
+        // Contract buckets represented by typed memory. FrozenSpec is P2
+        // and intentionally has no MemoryType variant.
+        assert_eq!(
+            priority_rank_for_test(MemoryType::Invariant, "active", None),
+            0
+        );
+        assert_eq!(
+            priority_rank_for_test(MemoryType::Ruling, "active", None),
+            1
+        );
+        assert_eq!(
+            priority_rank_for_test(MemoryType::Anchor, "current", None),
+            3
+        );
+        assert_eq!(priority_rank_for_test(MemoryType::Blocker, "open", None), 4);
+        assert_eq!(
+            priority_rank_for_test(MemoryType::Finding, "open", Some("major")),
+            5
+        );
+        assert_eq!(
+            priority_rank_for_test(MemoryType::Finding, "open", Some("minor")),
+            6
+        );
+        assert_eq!(
+            priority_rank_for_test(MemoryType::Finding, "closed", None),
+            7
+        );
+        assert_eq!(
+            priority_rank_for_test(MemoryType::Attempt, "closed", None),
+            8
+        );
+        assert_eq!(
+            priority_rank_for_test(MemoryType::AntiPattern, "active", None),
+            8
+        );
+        assert_eq!(
+            priority_rank_for_test(MemoryType::Invariant, "revoked", None),
+            9
+        );
     }
 
     #[test]
     fn domain_sort_keys_have_expected_precedence() {
-        assert!(priority_rank("frozen") < priority_rank(""));
         assert!(severity_rank(Some("blocker")) < severity_rank(Some("major")));
         assert!(severity_rank(Some("major")) < severity_rank(Some("minor")));
         assert!(status_rank("open") < status_rank("resolved"));
         assert!(status_rank("active") < status_rank("revoked"));
+        assert!(status_rank("current") < status_rank("stale"));
     }
 
     #[test]
@@ -440,24 +524,23 @@ mod tests {
 
         assert!(selected.is_empty());
         assert_eq!(serde_json::to_string(&entry).unwrap(), serialized);
+        assert_eq!(serialized.chars().count(), cost);
     }
 
-    fn category_rank_for_test(kind: MemoryType) -> u8 {
+    fn priority_rank_for_test(kind: MemoryType, status: &str, severity: Option<&str>) -> u8 {
         match kind {
-            MemoryType::Invariant => 0,
-            MemoryType::Ruling => 1,
-            MemoryType::Blocker => 2,
-            MemoryType::Finding => 3,
-            MemoryType::Anchor => 4,
-            MemoryType::Attempt => 5,
-            MemoryType::AntiPattern => 6,
-        }
-    }
-
-    fn priority_rank(value: &str) -> u8 {
-        match value {
-            "frozen" => 0,
-            _ => 1,
+            MemoryType::Invariant if is_active(status) => 0,
+            MemoryType::Ruling if is_active(status) => 1,
+            MemoryType::Anchor if is_current(status) => 3,
+            MemoryType::Blocker => 4,
+            MemoryType::Finding => match severity_rank(severity) {
+                0 => 4,
+                1 => 5,
+                2 => 6,
+                _ => 7,
+            },
+            MemoryType::Attempt | MemoryType::AntiPattern => 8,
+            MemoryType::Invariant | MemoryType::Ruling | MemoryType::Anchor => 9,
         }
     }
 }
