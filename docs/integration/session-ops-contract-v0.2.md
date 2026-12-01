@@ -742,7 +742,23 @@ V2-TM-72: The ExactAnchor anchor_id MUST be derived by the deterministic executi
 
 The object keys and string values MUST first be normalized to Unicode NFC. The `pr` member MUST retain its defined JSON type: a positive integer or null. The canonical UTF-8 bytes MUST contain no byte-order mark or trailing newline. The resulting anchor_id MUST be exactly 64 lowercase hexadecimal characters without a prefix.
 
-V2-TM-73: The ExactAnchor logical uniqueness key MUST be exactly `(work_item_id, repository, anchor_id)`. The `repository` component MUST equal the validated Store scope repository. The former §4.8 uniqueness key `(repo, pr, head_sha, tool_name, tool_output_digest)` is superseded and MUST NOT be used as an alternative database uniqueness key. Repeated submission of the same ExactAnchor identity and identical immutable content MUST resolve to the existing logical record and MUST NOT create a second typed-memory row. Reuse of the same identity with conflicting immutable content MUST fail closed with IDENTITY_CONFLICT.
+V2-TM-73: The ExactAnchor logical uniqueness key MUST be exactly
+`(work_item_id, repository, anchor_id)`. The `repository` component
+MUST equal the validated Store scope repository. The former §4.8
+uniqueness key `(repo, pr, head_sha, tool_name, tool_output_digest)`
+is superseded and MUST NOT be used as an alternative database
+uniqueness key.
+
+A repeated submission of the same ExactAnchor logical identity with
+the same request identity and the same request_digest MUST be handled
+as a replay and MUST return the original receipt and memory_id without
+creating a second typed-memory row or receipt.
+
+A submission targeting the same ExactAnchor logical identity with a
+different request identity MUST fail closed with IDENTITY_CONFLICT,
+even when its immutable content is identical. A submission using the
+same request identity with a different request_digest MUST fail
+closed with IDEMPOTENCY_CONFLICT.
 
 V2-TM-74: Typed-memory logical identity MUST be determined by
 (work_item_id, repository, kind, identity_key), where work_item_id and
@@ -1241,6 +1257,13 @@ For deterministic_check_output, the logical identity is the
 combination of anchor_id, check_name, and output_digest. check_id
 MUST NOT be substituted for that combination.
 
+For a single-field identity, identity_key MUST be the exact validated
+identity-field string. For a multi-field identity, identity_key MUST
+be the restricted canonical serialization of an object containing
+exactly the listed identity fields, in accordance with the applicable
+canonicalization rules. The identity fields MUST NOT be inferred from
+descriptions, content_hash, timestamps or provenance.
+
 request_id, request_digest, memory_id, and content_hash MUST NOT be
 included in identity_key.
 
@@ -1273,7 +1296,19 @@ V2-DEDUP-16: Multiple observations of one AntiPattern MUST retain the same anti_
 
 V2-DEDUP-17: The logical identity key MUST include work_item_id and repository. Equal identity fields in different WorkItems or repositories MUST NOT cause records to be merged.
 
-V2-DEDUP-18: The request receipt identity and typed-record logical identity are independent. A request_id replay MUST return its original receipt under V2-DEDUP-02 through V2-DEDUP-04. A different request_id targeting an already existing logical record MUST NOT create a duplicate logical record. It MUST either resolve to the existing record under V2-DEDUP-15 or fail closed on an identity conflict.
+V2-DEDUP-18: The request receipt identity and typed-record logical
+identity are independent. A request_id replay MUST return its original
+receipt under V2-DEDUP-02 through V2-DEDUP-04.
+
+A different request identity targeting an already existing logical
+record MUST NOT create a duplicate logical record or a receipt
+referencing the existing memory_id. It MUST fail closed with
+IDENTITY_CONFLICT, as required by V2-DEDUP-15.
+
+A submission using the same request identity with a different
+request_digest MUST fail closed with IDEMPOTENCY_CONFLICT. The request
+identity and logical identity checks MUST NOT be bypassed by matching
+content_hash values.
 
 
 ### 7.3.1 Canonical request and scope binding
