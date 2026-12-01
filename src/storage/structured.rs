@@ -118,6 +118,15 @@ impl StructuredPrincipal {
         }
     }
     #[cfg(test)]
+    fn test_expired(role: AuthorRole) -> Self {
+        Self {
+            role,
+            principal_id: "test-principal".into(),
+            capability_id: "test-capability".into(),
+            expires_at: 1,
+        }
+    }
+    #[cfg(test)]
     fn test_unverified(role: AuthorRole) -> Self {
         Self {
             role,
@@ -281,6 +290,13 @@ impl StructuredMemoryStore {
                 .ok_or_else(|| {
                     AdapterError::Storage("PROVENANCE_TRUST_ELEVATION_UNVERIFIED".to_owned())
                 })?;
+            if verified.expires_at() <= chrono::Utc::now().timestamp()
+                || verified.expires_at() <= verified.verified_at()
+            {
+                return Err(AdapterError::Storage(
+                    "PROVENANCE_TRUST_ATTESTATION_EXPIRED".to_owned(),
+                ));
+            }
             let claims = verified.claims();
             let attested_node_digest = provenance_node.canonical_digest().map_err(|_| {
                 AdapterError::Storage("PROVENANCE_CANONICALIZATION_FAILED".to_owned())
@@ -503,7 +519,11 @@ fn db_error(error: impl std::fmt::Display) -> AdapterError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use ed25519_dalek::{Signer, SigningKey};
     use serde_json::json;
+    use sha2::Sha256;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::{
         fs,
         sync::atomic::{AtomicU64, Ordering},
@@ -929,7 +949,6 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 
-
     #[tokio::test]
     async fn reviewer_excludes_unverified_execution_but_other_roles_see_it() {
         let (store, path) = store().await;
@@ -1115,6 +1134,134 @@ mod tests {
             .await
             .is_err());
 
+        drop(store);
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn expired_structured_principal_is_rejected_at_insert() {
+        let (store, path) = store().await;
+        let error = store
+            .insert(
+                execution("expired-principal", json!({}), finding()),
+                &StructuredPrincipal::test_expired(AuthorRole::Implementer),
+            )
+            .await
+            .expect_err("expired principal must fail closed");
+        assert!(error.to_string().contains("ROLE_ISOLATION_VIOLATION"));
+        drop(store);
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn expired_provenance_attestation_is_rejected_at_insert() {
+        let (store, path) = store().await;
+        let memory = elevated_provenance_memory(
+            "expired-provenance-attestation",
+            EvidenceTrustClass::IndependentlyVerified,
+            AuthorRole::Implementer,
+        );
+        let node: ProvenanceNode =
+            serde_json::from_value(memory.metadata["provenance_node"].clone()).unwrap();
+        let node_digest = node.canonical_digest().unwrap();
+
+        let attestor_signer = SigningKey::from_bytes(&[51u8; 32]);
+        let bootstrap = SigningKey::from_bytes(&[52u8; 32]);
+        let mut root = crate::so_mcp_authority::TrustRoot {
+            schema_version: "trust-root-registry/v1".into(),
+            root_version: 1,
+            previous_root_digest: None,
+            digest_algorithm: "SHA-256".into(),
+            digest: String::new(),
+            issuers: vec!["ma-test-issuer".into()],
+            keys: vec![crate::so_mcp_authority::TrustedKey {
+                issuer: "ma-test-issuer".into(),
+                key_id: "attestor-key".into(),
+                public_key: URL_SAFE_NO_PAD.encode(attestor_signer.verifying_key().to_bytes()),
+                purposes: vec!["provenance-attestation".into()],
+                valid_from: 1,
+                valid_until: None,
+                revoked_at: None,
+                compromised_from: None,
+            }],
+            revoked_receipts: std::collections::BTreeSet::new(),
+            revocations: Vec::new(),
+            eligible_signers: vec![
+                "custodian-a".into(),
+                "custodian-b".into(),
+                "custodian-c".into(),
+            ],
+            quorum_threshold: 2,
+            total_eligible_signers: 3,
+            policy_id: "trust-root-policy/v1".into(),
+        };
+        let mut root_payload = serde_json::to_value(&root).unwrap();
+        root_payload.as_object_mut().unwrap().remove("digest");
+        let root_bytes = serde_jcs::to_vec(&root_payload).unwrap();
+        root.digest = URL_SAFE_NO_PAD.encode(Sha256::digest(&root_bytes));
+        let bootstrap_signature = crate::so_mcp_authority::BootstrapSignature {
+            key_id: "test-bootstrap".into(),
+            signature: URL_SAFE_NO_PAD.encode(bootstrap.sign(&root_bytes).to_bytes()),
+        };
+        let root = crate::so_mcp_authority::bootstrap_trust_root(
+            root,
+            "test-bootstrap",
+            &bootstrap.verifying_key().to_bytes(),
+            &bootstrap_signature,
+        )
+        .unwrap();
+
+        let claims = json!({
+            "provenance_node_id": node.provenance_node_id,
+            "object_id": node.object_id,
+            "content_digest": node.content_digest.value,
+            "provenance_node_digest": node_digest,
+            "evidence_trust_class": "independently_verified",
+            "producer_identity": node.producer_identity,
+            "producer_role": node.producer_role
+        });
+        let mut envelope = crate::so_mcp_authority::PurposeEnvelope {
+            schema_version: "ma-purpose-envelope/v1".into(),
+            signature_domain: "MA-PURPOSE-ENVELOPE-V1".into(),
+            issuer: "ma-test-issuer".into(),
+            signer_identity: "independent-attestor".into(),
+            key_id: "attestor-key".into(),
+            trust_root_version: 1,
+            signature_algorithm: "Ed25519".into(),
+            signature_purpose: "provenance-attestation".into(),
+            issued_at: 90,
+            expires_at: 200,
+            audience: "ma.memory-adapter".into(),
+            claims,
+            signature: String::new(),
+        };
+        let mut unsigned = serde_json::to_value(&envelope).unwrap();
+        unsigned.as_object_mut().unwrap().remove("signature");
+        envelope.signature = URL_SAFE_NO_PAD.encode(
+            attestor_signer
+                .sign(&serde_jcs::to_vec(&unsigned).unwrap())
+                .to_bytes(),
+        );
+        let verified = crate::so_mcp_authority::verify_purpose_envelope_at(
+            &root,
+            envelope,
+            "provenance-attestation",
+            "ma.memory-adapter",
+            100,
+        )
+        .unwrap();
+
+        let error = store
+            .insert_with_provenance_attestation(
+                memory,
+                &StructuredPrincipal::test_verified(AuthorRole::Implementer),
+                &verified,
+            )
+            .await
+            .expect_err("expired attestation must fail closed");
+        assert!(error
+            .to_string()
+            .contains("PROVENANCE_TRUST_ATTESTATION_EXPIRED"));
         drop(store);
         let _ = fs::remove_file(path);
     }

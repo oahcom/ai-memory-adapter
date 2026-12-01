@@ -760,6 +760,63 @@ fn verify_candidate_authorization(
     {
         return Err(ReviewContextError::CandidateAuthorizationInvalid);
     }
+
+    let artifacts = claims
+        .get("artifacts")
+        .and_then(serde_json::Value::as_array)
+        .ok_or(ReviewContextError::CandidateAuthorizationInvalid)?;
+
+    let verify_artifact = |artifact_type: &str,
+                           artifact_id: &str,
+                           content: &[u8]|
+     -> Result<(), ReviewContextError> {
+        if artifact_id.is_empty() {
+            return Err(ReviewContextError::CandidateAuthorizationInvalid);
+        }
+        let mut matches = artifacts.iter().filter(|artifact| {
+            artifact
+                .get("artifact_type")
+                .and_then(serde_json::Value::as_str)
+                == Some(artifact_type)
+        });
+        let artifact = matches
+            .next()
+            .ok_or(ReviewContextError::CandidateAuthorizationInvalid)?;
+        if matches.next().is_some()
+            || artifact
+                .get("artifact_id")
+                .and_then(serde_json::Value::as_str)
+                != Some(artifact_id)
+            || artifact
+                .get("digest_algorithm")
+                .and_then(serde_json::Value::as_str)
+                != Some("SHA-256")
+            || artifact
+                .get("content_digest")
+                .and_then(serde_json::Value::as_str)
+                != Some(crate::convergence::sha256(content).as_str())
+        {
+            return Err(ReviewContextError::CandidateAuthorizationInvalid);
+        }
+        Ok(())
+    };
+
+    verify_artifact(
+        "CANDIDATE_UNIFIED_DIFF",
+        &input.diff.source_ref,
+        input.diff.content.as_bytes(),
+    )?;
+
+    let repo_context = input
+        .repo_context
+        .as_ref()
+        .ok_or(ReviewContextError::MissingRepoContext)?;
+    verify_artifact(
+        "CANDIDATE_SOURCE_TREE",
+        &repo_context.source_ref,
+        repo_context.content.as_bytes(),
+    )?;
+
     Ok(())
 }
 

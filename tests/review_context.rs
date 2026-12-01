@@ -770,3 +770,109 @@ fn public_trusted_clock_rejects_validly_signed_expiry_and_effective_revocation()
         .is_err()
     );
 }
+
+#[test]
+fn reviewer_authorization_rejects_mutated_diff_content() {
+    let mut value = input();
+    let fixture = reviewer_auth::fixture(&value);
+    value.diff.content.push_str("\nmutated");
+    assert_eq!(
+        compile_context_authenticated(
+            value,
+            CompileOptions::default(),
+            &fixture.root,
+            fixture.isolation,
+            fixture.authorization,
+            &fixture.binding,
+        ),
+        Err(ReviewContextError::CandidateAuthorizationInvalid)
+    );
+}
+
+#[test]
+fn reviewer_authorization_rejects_mutated_diff_source_ref() {
+    let mut value = input();
+    let fixture = reviewer_auth::fixture(&value);
+    value.diff.source_ref.push_str("/mutated");
+    assert_eq!(
+        compile_context_authenticated(
+            value,
+            CompileOptions::default(),
+            &fixture.root,
+            fixture.isolation,
+            fixture.authorization,
+            &fixture.binding,
+        ),
+        Err(ReviewContextError::CandidateAuthorizationInvalid)
+    );
+}
+
+#[test]
+fn reviewer_authorization_rejects_mutated_repo_context_content() {
+    let mut value = input();
+    let fixture = reviewer_auth::fixture(&value);
+    value
+        .repo_context
+        .as_mut()
+        .unwrap()
+        .content
+        .push_str("\nmutated");
+    assert_eq!(
+        compile_context_authenticated(
+            value,
+            CompileOptions::default(),
+            &fixture.root,
+            fixture.isolation,
+            fixture.authorization,
+            &fixture.binding,
+        ),
+        Err(ReviewContextError::CandidateAuthorizationInvalid)
+    );
+}
+
+#[test]
+fn reviewer_authorization_rejects_mutated_repo_context_source_ref() {
+    let mut value = input();
+    let fixture = reviewer_auth::fixture(&value);
+    value
+        .repo_context
+        .as_mut()
+        .unwrap()
+        .source_ref
+        .push_str("/mutated");
+    assert_eq!(
+        compile_context_authenticated(
+            value,
+            CompileOptions::default(),
+            &fixture.root,
+            fixture.isolation,
+            fixture.authorization,
+            &fixture.binding,
+        ),
+        Err(ReviewContextError::CandidateAuthorizationInvalid)
+    );
+}
+
+#[test]
+fn reviewer_authorization_rejects_missing_artifacts_claim() {
+    let value = input();
+    let mut fixture = reviewer_auth::fixture(&value);
+    fixture
+        .authorization
+        .claims
+        .as_object_mut()
+        .unwrap()
+        .remove("artifacts");
+    reviewer_auth::resign_envelope(&mut fixture.authorization, &fixture.authorization_signer);
+    assert_eq!(
+        compile_context_authenticated(
+            value,
+            CompileOptions::default(),
+            &fixture.root,
+            fixture.isolation,
+            fixture.authorization,
+            &fixture.binding,
+        ),
+        Err(ReviewContextError::CandidateAuthorizationInvalid)
+    );
+}
