@@ -156,8 +156,13 @@ fn fingerprint_is_stable_across_rounds_and_volatile_values() {
         "ERROR at src/lib.rs:12:4: failed after 3.2s at 2026-11-30T16:20:01Z addr=0x7ffee123abcd";
     let second =
         "ERROR at src/lib.rs:98:17: failed after 8.1s at 2026-12-01T09:10:11Z addr=0x7fffaaaa1111";
-    assert_eq!(failure_fingerprint(first), failure_fingerprint(second));
-    assert!(failure_fingerprint(first).starts_with("failure-fingerprint-v1:"));
+    let fingerprint = failure_fingerprint(first);
+
+    assert_eq!(fingerprint, failure_fingerprint(second));
+    assert_eq!(fingerprint.len(), 64);
+    assert!(fingerprint
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
 }
 
 #[test]
@@ -166,7 +171,7 @@ fn fingerprint_matches_golden_vector() {
         "ERROR at src/lib.rs:12:4: failed after 3.2s at 2026-11-30T16:20:01Z addr=0x7ffee123abcd";
     assert_eq!(
         failure_fingerprint(input),
-        "failure-fingerprint-v1:ca755e4347fd15a29cf995215eda5f70a326544f46ba691f6c45fc6ebe5eff4f"
+        "ca755e4347fd15a29cf995215eda5f70a326544f46ba691f6c45fc6ebe5eff4f"
     );
 }
 

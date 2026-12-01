@@ -626,7 +626,7 @@ fn is_uuid_prefix(value: &str) -> bool {
 pub fn failure_fingerprint(input: &str) -> String {
     let normalized = normalize_diagnostic(input);
     let digest = Sha256::digest(normalized.as_bytes());
-    format!("failure-fingerprint-v1:{}", hex::encode(digest))
+    hex::encode(digest)
 }
 
 fn collect_ci_failures(

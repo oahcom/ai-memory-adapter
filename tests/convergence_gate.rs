@@ -104,6 +104,14 @@ fn legal_all_green_trajectory_passes() {
     let fixture = Fixture::new();
     let mut events = initial_events(&fixture);
 
+    // A later observation may report more failures. V2-CONV-20 requires
+    // preserving that observation rather than rejecting the trajectory.
+    events[0]["ci_failures"] = json!([{"name": "CI-A"}]);
+    events[1]["ci_failures"] = json!([
+        {"name": "CI-A"},
+        {"name": "CI-B"}
+    ]);
+
     events.push(event(
         &fixture,
         "INDEPENDENT_REVIEW",
@@ -296,6 +304,7 @@ fn repeated_fingerprint_requires_strategy_change() {
     let fixture = Fixture::new();
     let mut events = initial_events(&fixture);
 
+    let fingerprint = "a".repeat(64);
     let frozen = vec![finding("src/a.rs")];
     let frozen_hash = sha256(b"BLOCKER|B001|src/a.rs");
 
@@ -309,7 +318,7 @@ fn repeated_fingerprint_requires_strategy_change() {
 
     first["frozen_findings"] = json!(frozen);
     first["frozen_findings_sha256"] = json!(frozen_hash);
-    first["error_fingerprints"] = json!(["E-001"]);
+    first["error_fingerprints"] = json!([fingerprint]);
 
     events.push(first);
 
@@ -345,7 +354,7 @@ fn repeated_fingerprint_requires_strategy_change() {
         vec![finding("src/a.rs")],
     );
 
-    second["error_fingerprints"] = json!(["E-001"]);
+    second["error_fingerprints"] = json!(["a".repeat(64)]);
 
     events.push(second);
 
@@ -685,5 +694,24 @@ fn frozen_findings_replacement_on_later_round_is_rejected() {
     assert_eq!(
         output.trim(),
         "GATE: VERDICT=VIOLATION code=FROZEN_FINDINGS_REPLACED"
+    );
+}
+
+#[test]
+fn fingerprint_rejects_prefixed_digest() {
+    let fixture = Fixture::new();
+    let mut events = initial_events(&fixture);
+    events[0]["error_fingerprints"] = json!([
+        "failure-fingerprint-v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]);
+
+    fixture.save(&document(events));
+
+    let (code, output) = fixture.run();
+
+    assert_eq!(code, 1);
+    assert_eq!(
+        output.trim(),
+        "GATE: VERDICT=VIOLATION code=FINGERPRINT_INVALID"
     );
 }
