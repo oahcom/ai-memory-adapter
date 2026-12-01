@@ -6,7 +6,7 @@
 //! - Immutable work-item, revision, prompt, base SHA and path bindings.
 //! - Per-step authoritative HEAD comparison.
 //! - SHA-bound independent review validation.
-//! - Broker-only merge-gate authorization through `plan_with_ports`.
+//! - Broker-enforced fail-closed Merge Gate; Merge authorization remains disabled.
 //! - Stable broker rejection mapping.
 //! - Deterministic artifacts and injectable logical time.
 //! - An inert fake-remote boundary for proving zero publication calls.
@@ -803,6 +803,26 @@ pub fn run_dry_run(
 
     let plan = match decision {
         PublishDecision::Approved(plan) => plan,
+        PublishDecision::Rejected(BrokerErrorCode::MergeGateNotVerified) => {
+            // The broker deliberately keeps Merge authorization disabled.
+            // This is the expected fail-closed Merge Gate state, not a loop
+            // execution failure. No advisory plan or publication is created.
+            let _ = remote;
+            return Ok(LoopRun {
+                work_item_id: input.work_item_id.clone(),
+                target_revision: input.target_revision.clone(),
+                approved_prompt_digest: input.approved_prompt_digest.clone(),
+                base_sha: input.base_sha.clone(),
+                head_sha: input.head_sha.clone(),
+                initial_state: LoopState::Intake,
+                terminal_state: LoopState::MergeGated,
+                failure: None,
+                artifacts,
+                broker_plan: None,
+                autonomous_publication: false,
+                merge_receipt: None,
+            });
+        }
         PublishDecision::Rejected(code) => {
             return Ok(blocked(
                 input,

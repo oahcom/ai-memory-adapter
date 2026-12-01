@@ -360,9 +360,25 @@ fn local_precheck_fails_closed_for_all_rejection_conditions() {
     req.changed_paths.clear();
     assert_rejected(&req, &snapshot(), now, BrokerErrorCode::PathNotAllowed);
 
+    // Merge is rejected even when it is absent from the action allowlist.
     let mut req = request();
     req.action = PublishAction::Merge;
-    assert_rejected(&req, &snapshot(), now, BrokerErrorCode::ActionNotAllowed);
+    assert_rejected(
+        &req,
+        &snapshot(),
+        now,
+        BrokerErrorCode::MergeGateNotVerified,
+    );
+
+    // Adding Merge to the allowlist must never bypass the independent Gate.
+    let mut state = snapshot();
+    state.allowed_actions.push(PublishAction::Merge);
+    assert_rejected(
+        &req,
+        &state,
+        now,
+        BrokerErrorCode::MergeGateNotVerified,
+    );
 
     let mut req = request();
     req.idempotency_key.clear();

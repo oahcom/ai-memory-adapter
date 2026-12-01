@@ -193,6 +193,7 @@ fn every_broker_rejection_code_has_an_explicit_fsm_mapping() {
         BrokerErrorCode::StorageUnavailable,
         BrokerErrorCode::ClockRollback,
         BrokerErrorCode::IdempotencyDuplicate,
+        BrokerErrorCode::MergeGateNotVerified,
         BrokerErrorCode::WorkItemMismatch,
         BrokerErrorCode::LeaseMissing,
         BrokerErrorCode::FencingSuperseded,
