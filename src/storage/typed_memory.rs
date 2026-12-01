@@ -20,7 +20,7 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, Sqlite, Transaction};
+use sqlx::{Row, SqliteConnection};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -999,7 +999,7 @@ fn decode_receipt(row: &sqlx::sqlite::SqliteRow) -> Result<StoreReceipt, TypedMe
 }
 
 async fn receipt_by_request(
-    tx: &mut Transaction<'_, Sqlite>,
+    connection: &mut SqliteConnection,
     request_id: &str,
 ) -> Result<Option<StoreReceipt>, TypedMemoryError> {
     let row = sqlx::query(
@@ -1007,7 +1007,7 @@ async fn receipt_by_request(
          FROM store_receipts WHERE request_id = ?",
     )
     .bind(request_id)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(&mut *connection)
     .await
     .map_err(storage)?;
     row.map(|row| decode_receipt(&row)).transpose()
@@ -1021,112 +1021,132 @@ impl SqliteStorage {
     ) -> Result<StoredTypedMemory, TypedMemoryError> {
         let (digest, scope_hash, identity) = validate_request(&request)?;
         let kind = TypedMemoryKind::parse(&request.memory.kind)?;
-        let mut tx = self.pool().begin().await.map_err(storage)?;
+        let mut connection = self.pool().acquire().await.map_err(storage)?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *connection)
+            .await
+            .map_err(storage)?;
 
-        if let Some(existing) = receipt_by_request(&mut tx, &request.request_id).await? {
-            if existing.request_digest != digest || existing.scope_key != scope_hash {
-                return Err(TypedMemoryError::IdempotencyConflict(
-                    "request_id is already bound to a different digest or scope".into(),
-                ));
+        let result = async {
+            if let Some(existing) = receipt_by_request(&mut connection, &request.request_id).await?
+            {
+                if existing.request_digest != digest || existing.scope_key != scope_hash {
+                    return Err(TypedMemoryError::IdempotencyConflict(
+                        "request_id is already bound to a different digest or scope".into(),
+                    ));
+                }
+                let row = sqlx::query("SELECT * FROM typed_memories WHERE memory_id = ?")
+                    .bind(&existing.memory_id)
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(storage)?;
+                let memory = decode_envelope(&row)?;
+                return Ok(StoredTypedMemory {
+                    memory,
+                    receipt: existing,
+                    duplicate: true,
+                });
             }
-            let row = sqlx::query("SELECT * FROM typed_memories WHERE memory_id = ?")
-                .bind(&existing.memory_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage)?;
-            let memory = decode_envelope(&row)?;
-            tx.commit().await.map_err(storage)?;
-            return Ok(StoredTypedMemory {
-                memory,
-                receipt: existing,
-                duplicate: true,
-            });
-        }
 
-        let existing = sqlx::query(
-            "SELECT * FROM typed_memories
+            let existing = sqlx::query(
+                "SELECT * FROM typed_memories
              WHERE work_item_id = ? AND repository = ? AND kind = ? AND identity_key = ?",
-        )
-        .bind(&request.scope.work_item_id)
-        .bind(&request.scope.repository)
-        .bind(kind.as_str())
-        .bind(&identity)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage)?;
+            )
+            .bind(&request.scope.work_item_id)
+            .bind(&request.scope.repository)
+            .bind(kind.as_str())
+            .bind(&identity)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(storage)?;
 
-        let (memory_id, memory, duplicate) = if let Some(_row) = existing {
-            return Err(TypedMemoryError::IdentityConflict(
-                "logical identity already exists for a different request_id".into(),
-            ));
-        } else {
-            let memory_id = Uuid::new_v4().to_string();
-            let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-            let envelope = TypedMemoryEnvelope {
-                memory_id: memory_id.clone(),
-                work_item_id: request.scope.work_item_id.clone(),
-                repository: request.scope.repository.clone(),
-                kind: request.memory.kind.clone(),
-                schema_version: request.memory.schema_version,
-                content_hash: request.memory.content_hash.clone(),
-                created_at,
-                created_by: request.memory.created_by.clone(),
-                provenance: request.memory.provenance.clone(),
-                verification_status: request.memory.verification_status.clone(),
-                payload: request.memory.payload.clone(),
-            };
-            sqlx::query(
-                "INSERT INTO typed_memories (
+            let (memory_id, memory, duplicate) = if let Some(_row) = existing {
+                return Err(TypedMemoryError::IdentityConflict(
+                    "logical identity already exists for a different request_id".into(),
+                ));
+            } else {
+                let memory_id = Uuid::new_v4().to_string();
+                let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+                let envelope = TypedMemoryEnvelope {
+                    memory_id: memory_id.clone(),
+                    work_item_id: request.scope.work_item_id.clone(),
+                    repository: request.scope.repository.clone(),
+                    kind: request.memory.kind.clone(),
+                    schema_version: request.memory.schema_version,
+                    content_hash: request.memory.content_hash.clone(),
+                    created_at,
+                    created_by: request.memory.created_by.clone(),
+                    provenance: request.memory.provenance.clone(),
+                    verification_status: request.memory.verification_status.clone(),
+                    payload: request.memory.payload.clone(),
+                };
+                sqlx::query(
+                    "INSERT INTO typed_memories (
                     memory_id, work_item_id, repository, kind, identity_key,
                     schema_version, content_hash, created_at, created_by_json,
                     provenance_json, verification_status, payload_json
                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&envelope.memory_id)
-            .bind(&envelope.work_item_id)
-            .bind(&request.scope.repository)
-            .bind(&envelope.kind)
-            .bind(&identity)
-            .bind(envelope.schema_version)
-            .bind(&envelope.content_hash)
-            .bind(&envelope.created_at)
-            .bind(encode(&envelope.created_by)?)
-            .bind(encode(&envelope.provenance)?)
-            .bind(&envelope.verification_status)
-            .bind(encode(&envelope.payload)?)
-            .execute(&mut *tx)
-            .await
-            .map_err(storage)?;
-            (memory_id, envelope, false)
-        };
+                )
+                .bind(&envelope.memory_id)
+                .bind(&envelope.work_item_id)
+                .bind(&request.scope.repository)
+                .bind(&envelope.kind)
+                .bind(&identity)
+                .bind(envelope.schema_version)
+                .bind(&envelope.content_hash)
+                .bind(&envelope.created_at)
+                .bind(encode(&envelope.created_by)?)
+                .bind(encode(&envelope.provenance)?)
+                .bind(&envelope.verification_status)
+                .bind(encode(&envelope.payload)?)
+                .execute(&mut *connection)
+                .await
+                .map_err(storage)?;
+                (memory_id, envelope, false)
+            };
 
-        let receipt = StoreReceipt {
-            request_id: request.request_id.clone(),
-            request_digest: digest,
-            scope_key: scope_hash,
-            memory_id,
-            created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-        };
-        sqlx::query(
-            "INSERT INTO store_receipts
+            let receipt = StoreReceipt {
+                request_id: request.request_id.clone(),
+                request_digest: digest,
+                scope_key: scope_hash,
+                memory_id,
+                created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            };
+            sqlx::query(
+                "INSERT INTO store_receipts
              (request_id, request_digest, scope_key, memory_id, created_at)
              VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(&receipt.request_id)
-        .bind(&receipt.request_digest)
-        .bind(&receipt.scope_key)
-        .bind(&receipt.memory_id)
-        .bind(&receipt.created_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage)?;
+            )
+            .bind(&receipt.request_id)
+            .bind(&receipt.request_digest)
+            .bind(&receipt.scope_key)
+            .bind(&receipt.memory_id)
+            .bind(&receipt.created_at)
+            .execute(&mut *connection)
+            .await
+            .map_err(storage)?;
 
-        tx.commit().await.map_err(storage)?;
-        Ok(StoredTypedMemory {
-            memory,
-            receipt,
-            duplicate,
-        })
+            Ok(StoredTypedMemory {
+                memory,
+                receipt,
+                duplicate,
+            })
+        }
+        .await;
+
+        match result {
+            Ok(value) => {
+                sqlx::query("COMMIT")
+                    .execute(&mut *connection)
+                    .await
+                    .map_err(storage)?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+                Err(error)
+            }
+        }
     }
 
     pub async fn get_typed_memory(

@@ -1,6 +1,6 @@
 use ai_memory_adapter::storage::{
-    calculate_content_hash, SqliteStorage, StoreMemory, TypedMemoryFilter, TypedScope,
-    TypedStoreRequest,
+    calculate_content_hash, SqliteStorage, StoreMemory, TypedMemoryError, TypedMemoryFilter,
+    TypedScope, TypedStoreRequest,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -291,6 +291,59 @@ async fn different_request_ids_for_same_logical_record_conflict_without_writes()
         .await
         .unwrap()
         .is_none());
+
+    cleanup(storage, path).await;
+}
+
+#[tokio::test]
+async fn concurrent_different_request_ids_for_same_logical_identity_conflict() {
+    let (storage, path) = open_db("logical-dedup-concurrent").await;
+
+    let (first, second) = tokio::join!(
+        storage.store_typed_memory(request(
+            "request-concurrent-001",
+            "invariant",
+            "inv-concurrent-001",
+        )),
+        storage.store_typed_memory(request(
+            "request-concurrent-002",
+            "invariant",
+            "inv-concurrent-001",
+        )),
+    );
+
+    let successes = usize::from(first.is_ok()) + usize::from(second.is_ok());
+    assert_eq!(successes, 1, "exactly one concurrent write must succeed");
+
+    let errors = [first.err(), second.err()];
+    let conflicts = errors
+        .iter()
+        .filter(|error| matches!(error, Some(TypedMemoryError::IdentityConflict(_))))
+        .count();
+    assert_eq!(conflicts, 1, "losing write must return IDENTITY_CONFLICT");
+
+    let memories: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM typed_memories")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM store_receipts")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+
+    assert_eq!(memories, 1);
+    assert_eq!(receipts, 1);
+
+    let first_receipt = storage
+        .get_store_receipt("request-concurrent-001")
+        .await
+        .unwrap();
+    let second_receipt = storage
+        .get_store_receipt("request-concurrent-002")
+        .await
+        .unwrap();
+
+    assert_ne!(first_receipt.is_some(), second_receipt.is_some());
 
     cleanup(storage, path).await;
 }
