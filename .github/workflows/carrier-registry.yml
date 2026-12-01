@@ -429,7 +429,7 @@ jobs:
 
               const recentSameConcern = closedPRs.filter(
                 item => {
-                  if (!item.closed_at) return false;
+                  if (!item.closed_at || item.merged_at) return false;
 
                   const itemConcern = field(
                     item.body || "",
