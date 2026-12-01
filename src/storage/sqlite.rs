@@ -318,8 +318,7 @@ async fn initialize_schema(
                         'anti_pattern',
                         'anchor'
                     )
-                ),
-                UNIQUE(work_item_id, content_hash)
+                )
             )",
         )
         .execute(&mut *connection)
@@ -362,7 +361,6 @@ async fn initialize_schema(
                 content_hash TEXT NOT NULL,
                 write_status TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                UNIQUE(work_item_id, content_hash),
                 FOREIGN KEY(memory_id)
                     REFERENCES engineering_memories(memory_id)
             )",
@@ -616,6 +614,355 @@ async fn initialize_schema(
             // copied into `typed_memories`, whose only logical uniqueness rule is
             // the four-column identity constraint above.
             let _legacy_had_content_hash_unique = legacy_content_hash_unique;
+        }
+
+        // Remove the historical UNIQUE(work_item_id, content_hash) constraint
+        // from both v0.1 tables. The legacy-row audit above deliberately runs
+        // before this rebuild so it observes the original table and its rows.
+        //
+        // Detect the constraint by its exact ordered columns, never by the
+        // SQLite-generated autoindex name.
+        let mut engineering_memories_has_hash_unique = false;
+        let mut engineering_memory_receipts_has_hash_unique = false;
+
+        for (table, found) in [
+            (
+                "engineering_memories",
+                &mut engineering_memories_has_hash_unique,
+            ),
+            (
+                "engineering_memory_receipts",
+                &mut engineering_memory_receipts_has_hash_unique,
+            ),
+        ] {
+            let indexes = sqlx::query(&format!("PRAGMA index_list('{table}')"))
+                .fetch_all(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+            for index in indexes {
+                let unique: i64 = index.try_get("unique").map_err(storage_error)?;
+                if unique != 1 {
+                    continue;
+                }
+
+                let index_name: String = index.try_get("name").map_err(storage_error)?;
+                let quoted = index_name.replace('"', "\"\"");
+                let pragma = format!("PRAGMA index_info(\"{quoted}\")");
+
+                let members = sqlx::query(&pragma)
+                    .fetch_all(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+
+                let columns: Vec<Option<String>> = members
+                    .iter()
+                    .map(|row| {
+                        row.try_get::<Option<String>, _>("name")
+                            .map_err(storage_error)
+                    })
+                    .collect::<Result<_, _>>()?;
+
+                if columns
+                    == vec![
+                        Some("work_item_id".to_owned()),
+                        Some("content_hash".to_owned()),
+                    ]
+                {
+                    *found = true;
+                    break;
+                }
+            }
+        }
+
+        if engineering_memories_has_hash_unique || engineering_memory_receipts_has_hash_unique {
+            // Record row counts before changing either table. These checks are
+            // intentionally inside the same BEGIN IMMEDIATE transaction.
+            let memories_before: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memories")
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+
+            let receipts_before: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memory_receipts")
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+
+            // Build the replacement parent table without the historical
+            // content-hash uniqueness rule.
+            sqlx::query(
+                "CREATE TABLE engineering_memories__dedup_new (
+                    memory_id TEXT PRIMARY KEY NOT NULL,
+                    work_item_id TEXT NOT NULL,
+                    memory_type TEXT NOT NULL,
+                    schema_version INTEGER NOT NULL,
+                    content TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    author_role TEXT NOT NULL,
+                    captured_at TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    supersedes TEXT,
+                    type_data_json TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    CHECK (
+                        memory_type IN (
+                            'blocker',
+                            'finding',
+                            'invariant',
+                            'ruling',
+                            'attempt',
+                            'anti_pattern',
+                            'anchor'
+                        )
+                    )
+                )",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            sqlx::query(
+                "INSERT INTO engineering_memories__dedup_new (
+                    memory_id,
+                    work_item_id,
+                    memory_type,
+                    schema_version,
+                    content,
+                    status,
+                    source_type,
+                    source_id,
+                    author_role,
+                    captured_at,
+                    content_hash,
+                    supersedes,
+                    type_data_json,
+                    metadata_json,
+                    created_at
+                 )
+                 SELECT
+                    memory_id,
+                    work_item_id,
+                    memory_type,
+                    schema_version,
+                    content,
+                    status,
+                    source_type,
+                    source_id,
+                    author_role,
+                    captured_at,
+                    content_hash,
+                    supersedes,
+                    type_data_json,
+                    metadata_json,
+                    created_at
+                 FROM engineering_memories",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            // Back up receipts into a temporary table without a foreign key.
+            // The old child table must be dropped before its referenced parent.
+            sqlx::query(
+                "CREATE TEMP TABLE engineering_memory_receipts__dedup_backup AS
+                 SELECT
+                    receipt_id,
+                    work_item_id,
+                    memory_id,
+                    content_hash,
+                    write_status,
+                    created_at
+                 FROM engineering_memory_receipts",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            // Drop child first, then parent. The replacement parent is renamed
+            // back to the original name before the replacement child is created.
+            sqlx::query("DROP TABLE engineering_memory_receipts")
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+            sqlx::query("DROP TABLE engineering_memories")
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+            sqlx::query(
+                "ALTER TABLE engineering_memories__dedup_new
+                 RENAME TO engineering_memories",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            // Recreate the child table without the old hash uniqueness rule.
+            // Deliberately do not add UNIQUE(memory_id): that would introduce
+            // a new one-receipt-per-memory restriction.
+            sqlx::query(
+                "CREATE TABLE engineering_memory_receipts (
+                    receipt_id TEXT PRIMARY KEY NOT NULL,
+                    work_item_id TEXT NOT NULL,
+                    memory_id TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    write_status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(memory_id)
+                        REFERENCES engineering_memories(memory_id)
+                )",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            sqlx::query(
+                "INSERT INTO engineering_memory_receipts (
+                    receipt_id,
+                    work_item_id,
+                    memory_id,
+                    content_hash,
+                    write_status,
+                    created_at
+                 )
+                 SELECT
+                    receipt_id,
+                    work_item_id,
+                    memory_id,
+                    content_hash,
+                    write_status,
+                    created_at
+                 FROM engineering_memory_receipts__dedup_backup",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            sqlx::query("DROP TABLE engineering_memory_receipts__dedup_backup")
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+            // DROP TABLE also drops the old table's ordinary indexes. Restore
+            // all three indexes that were defined for engineering_memories.
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_eng_memory_work_item_type_status
+                 ON engineering_memories(
+                     work_item_id, memory_type, status, memory_id
+                 )",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_eng_memory_work_item_captured
+                 ON engineering_memories(
+                     work_item_id, captured_at DESC, memory_id
+                 )",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_eng_memory_supersedes
+                 ON engineering_memories(work_item_id, supersedes)",
+            )
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+            // Verify that neither table lost or gained rows.
+            let memories_after: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memories")
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+
+            let receipts_after: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM engineering_memory_receipts")
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+
+            if memories_before != memories_after {
+                return Err(AdapterError::Storage(format!(
+                    "engineering_memories row count changed during dedup migration: before={memories_before}, after={memories_after}"
+                )));
+            }
+
+            if receipts_before != receipts_after {
+                return Err(AdapterError::Storage(format!(
+                    "engineering_memory_receipts row count changed during dedup migration: before={receipts_before}, after={receipts_after}"
+                )));
+            }
+        }
+
+        // Verify referential integrity after the optional rebuild. This is
+        // intentionally unconditional, so a previously migrated database is
+        // checked too.
+        let foreign_key_violations = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+
+        if !foreign_key_violations.is_empty() {
+            return Err(AdapterError::Storage(format!(
+                "foreign_key_check failed after engineering-memory dedup migration: {} violation(s)",
+                foreign_key_violations.len()
+            )));
+        }
+
+        // Final schema verification for both tables. A unique index is
+        // forbidden only when its ordered columns are exactly
+        // (work_item_id, content_hash).
+        for table in ["engineering_memories", "engineering_memory_receipts"] {
+            let indexes = sqlx::query(&format!("PRAGMA index_list('{table}')"))
+                .fetch_all(&mut *connection)
+                .await
+                .map_err(storage_error)?;
+
+            for index in indexes {
+                let unique: i64 = index.try_get("unique").map_err(storage_error)?;
+                if unique != 1 {
+                    continue;
+                }
+
+                let index_name: String = index.try_get("name").map_err(storage_error)?;
+                let quoted = index_name.replace('"', "\"\"");
+                let pragma = format!("PRAGMA index_info(\"{quoted}\")");
+
+                let members = sqlx::query(&pragma)
+                    .fetch_all(&mut *connection)
+                    .await
+                    .map_err(storage_error)?;
+
+                let columns: Vec<Option<String>> = members
+                    .iter()
+                    .map(|row| {
+                        row.try_get::<Option<String>, _>("name")
+                            .map_err(storage_error)
+                    })
+                    .collect::<Result<_, _>>()?;
+
+                if columns
+                    == vec![
+                        Some("work_item_id".to_owned()),
+                        Some("content_hash".to_owned()),
+                    ]
+                {
+                    return Err(AdapterError::Storage(format!(
+                        "{table} still has forbidden UNIQUE(work_item_id, content_hash) index"
+                    )));
+                }
+            }
         }
 
         // Rotation state is authoritative and independent of memories.
