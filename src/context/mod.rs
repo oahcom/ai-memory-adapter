@@ -3,6 +3,7 @@
 pub mod compile;
 pub mod injector;
 pub mod policy;
+pub mod wire;
 
 pub use compile::{CompileRequest, CompileResult, ContextCompiler};
 pub use injector::{CharBudget, ContextConfig, ContextInjector, ContextResult};

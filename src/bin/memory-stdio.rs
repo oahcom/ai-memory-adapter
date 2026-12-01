@@ -462,6 +462,10 @@ async fn handle(
         );
     }
 
+    // A capability-bearing request is always verified, even when the
+    // deployment is in legacy-compatible mode. Only a request with no
+    // capability and require_capability=false takes the original v0.1 path.
+    let mut verified_capability = None;
     if has_capability {
         let Some(key_path) = capability_key_path else {
             return error_response_with_envelope(
@@ -499,12 +503,21 @@ async fn handle(
             }
         };
 
-        let authorization = if version == CONTRACT_VERSION_V2 {
-            ai_memory_adapter::capability::authorize_typed_request(&request, &key)
-        } else {
+        if version == CONTRACT_VERSION_V2 {
+            verified_capability =
+                match ai_memory_adapter::capability::authorized_capability(&request, &key) {
+                    Ok(capability) => Some(capability),
+                    Err(failure) => {
+                        return error_response_with_envelope(
+                            version,
+                            request_id_value,
+                            &Failure::new(failure.code, failure.message),
+                        );
+                    }
+                };
+        } else if let Err(failure) =
             ai_memory_adapter::capability::authorize_request(&request, &key)
-        };
-        if let Err(failure) = authorization {
+        {
             return error_response_with_envelope(
                 version,
                 request_id_value,
@@ -545,6 +558,53 @@ async fn handle(
             ),
         );
     };
+
+    // The compile_context marker selects the typed, read-only compiler path.
+    // It is not a new wire operation: the operation remains "retrieve".
+    if payload.get("capability").and_then(Value::as_str) == Some("compile_context") {
+        if version != CONTRACT_VERSION_V2 || operation != "retrieve" {
+            return error_response_with_envelope(
+                version,
+                request_id_value,
+                &Failure::new(
+                    "INVALID_REQUEST",
+                    "compile_context requires a v0.2 retrieve request",
+                ),
+            );
+        }
+
+        let Some(capability) = verified_capability.as_ref() else {
+            return error_response_with_envelope(
+                version,
+                request_id_value,
+                &Failure::new(
+                    "CAPABILITY_MISSING",
+                    "compile_context requires a verified capability",
+                ),
+            );
+        };
+
+        return match ai_memory_adapter::context::wire::compile_context(db_path, payload, capability)
+            .await
+        {
+            Ok(result) => ok_response_with_envelope(version, request_id_value, result),
+            Err(code) => {
+                let message = match code {
+                    "CAPABILITY_ROLE_DENIED" => {
+                        "capability role is not permitted to compile typed context"
+                    }
+                    "COMPILE_CONTEXT_INVALID" => "compile_context request is invalid",
+                    _ => "typed context compilation failed",
+                };
+
+                error_response_with_envelope(
+                    version,
+                    request_id_value,
+                    &Failure::new(code, message),
+                )
+            }
+        };
+    }
 
     if version == CONTRACT_VERSION_V2 {
         let result = if operation == "store" {
