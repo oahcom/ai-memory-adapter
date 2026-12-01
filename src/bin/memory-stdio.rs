@@ -24,6 +24,7 @@ use ai_memory_adapter::{
 };
 use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 const CONTRACT_VERSION: &str = "0.1";
@@ -616,7 +617,7 @@ async fn handle(
     }
 
     let result = if operation == "store" {
-        store(payload, db_path, storage).await
+        store(payload, request_id, db_path, storage).await
     } else {
         retrieve(payload, db_path, storage).await
     };
@@ -992,6 +993,7 @@ async fn retrieve_typed(
 
 async fn store(
     payload: &Map<String, Value>,
+    request_id: &str,
     db_path: &str,
     slot: &mut Option<SqliteStorage>,
 ) -> Result<Value, Failure> {
@@ -1042,7 +1044,26 @@ async fn store(
     };
 
     let storage = open_storage(db_path, slot).await?;
-    let memory_id = storage.store(entry).await.map_err(storage_failure)?;
+    let digest_bytes = serde_json::to_vec(&(
+        entry.work_item_id.as_deref().unwrap_or_default(),
+        &entry.session_id,
+        &entry.content,
+        &entry.metadata,
+    ))
+    .map_err(|error| Failure::new("INTERNAL_ERROR", error.to_string()))?;
+    let digest = hex::encode(Sha256::digest(digest_bytes));
+    let memory_id = storage
+        .store_idempotent(entry, request_id, &digest)
+        .await
+        .map_err(|error| {
+            if matches!(&error, AdapterError::Validation(message)
+                if message == "IDEMPOTENCY_CONFLICT")
+            {
+                Failure::new("IDEMPOTENCY_CONFLICT", error.to_string())
+            } else {
+                storage_failure(error)
+            }
+        })?;
 
     Ok(json!({ "memory_id": memory_id.to_string() }))
 }
