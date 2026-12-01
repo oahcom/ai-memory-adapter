@@ -48,20 +48,6 @@ const MAX_RESPONSE_BYTES: usize = 65_536;
 const MAX_REQUEST_ID_BYTES: usize = 128;
 const MAX_JSON_DEPTH: usize = 64;
 
-struct Failure {
-    code: &'static str,
-    message: String,
-}
-
-impl Failure {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let db_path = match database_path() {
@@ -897,5 +883,20 @@ mod tests {
         }
         assert!(json_depth_within(&nested(MAX_JSON_DEPTH - 1), 1));
         assert!(!json_depth_within(&nested(MAX_JSON_DEPTH), 1));
+    }
+}
+
+#[derive(Debug)]
+struct Failure {
+    code: &'static str,
+    message: String,
+}
+
+impl Failure {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
     }
 }
