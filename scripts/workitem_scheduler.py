@@ -22,7 +22,7 @@ from pathlib import Path
 AID_RE = re.compile(r"^AID-[0-9]{4}-[0-9]{3}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
 EVENT_ID_RE = re.compile(r"^evt-[0-9a-f]{64}$")
-EVENT_TYPES = {"WORK_ITEM_MERGED"}
+EVENT_TYPES = {"WORK_ITEM_MERGED", "RETRY_FAILURE", "CIRCUIT_BREAKER_OPEN", "CIRCUIT_BREAKER_RELEASED"}  # STAGE2A_EVENT_TYPES
 
 TTL_SECONDS = 1800
 RENEW_INTERVAL_SECONDS = 600
@@ -266,6 +266,7 @@ def empty_state() -> dict:
             "schema_version": 1,
             "consumed": {},
             "dead_letters": [],
+            "failures": [],
             "pending": None,
         },
         "reports": {},
@@ -275,6 +276,51 @@ def empty_state() -> dict:
 def deterministic_event_id(work_item_id: str, event_type: str) -> str:
     canonical = f"{work_item_id}:{event_type}".encode("utf-8")
     return "evt-" + hashlib.sha256(canonical).hexdigest()
+
+
+def deterministic_retry_failure_event_id(
+    work_item_id: str,
+    failure_signature: str,
+    round_number: int,
+) -> str:
+    canonical = (
+        f"{work_item_id}:RETRY_FAILURE:{round_number}:{failure_signature}"
+    ).encode("utf-8")
+    return "evt-" + hashlib.sha256(canonical).hexdigest()
+
+
+# STAGE2A_EVENT_ID_HELPERS
+def deterministic_circuit_breaker_open_event_id(
+    work_item_id: str,
+    trigger_event_id: str,
+) -> str:
+    canonical = (
+        f"{work_item_id}:CIRCUIT_BREAKER_OPEN:{trigger_event_id}"
+    ).encode("utf-8")
+    return "evt-" + hashlib.sha256(canonical).hexdigest()
+
+
+def deterministic_circuit_breaker_released_event_id(
+    work_item_id: str,
+    breaker_event_id: str,
+) -> str:
+    canonical = (
+        f"{work_item_id}:CIRCUIT_BREAKER_RELEASED:{breaker_event_id}"
+    ).encode("utf-8")
+    return "evt-" + hashlib.sha256(canonical).hexdigest()
+
+
+def _parse_epoch(value: str) -> int:
+    if not isinstance(value, str):
+        raise SchedulerError("invalid occurred_at")
+    try:
+        stamp = value[:-1] + "+00:00" if value.endswith("Z") else value
+        parsed = datetime.fromisoformat(stamp)
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError("timezone required")
+        return int(parsed.timestamp())
+    except (ValueError, OverflowError) as exc:
+        raise SchedulerError("invalid occurred_at") from exc
 
 
 def validate_event(event: object) -> dict:
@@ -303,7 +349,43 @@ def validate_event(event: object) -> dict:
     if not isinstance(item_id, str) or not AID_RE.fullmatch(item_id):
         raise SchedulerError("invalid event work_item_id")
 
-    expected_id = deterministic_event_id(item_id, event_type)
+    # STAGE2A_EVENT_ID_VALIDATION
+    if event_type == "WORK_ITEM_MERGED":
+        expected_id = deterministic_event_id(item_id, event_type)
+    elif event_type == "RETRY_FAILURE":
+        payload_for_id = event["payload"]
+        if not isinstance(payload_for_id, dict):
+            raise SchedulerError("invalid RETRY_FAILURE payload")
+        signature_for_id = payload_for_id.get("failure_signature")
+        round_for_id = payload_for_id.get("round")
+        if (
+            not isinstance(signature_for_id, str)
+            or type(round_for_id) is not int
+        ):
+            raise SchedulerError("invalid RETRY_FAILURE payload")
+        expected_id = deterministic_retry_failure_event_id(
+            item_id, signature_for_id, round_for_id
+        )
+    elif event_type == "CIRCUIT_BREAKER_OPEN":
+        payload_for_id = event["payload"]
+        if not isinstance(payload_for_id, dict):
+            raise SchedulerError("invalid CIRCUIT_BREAKER_OPEN payload")
+        trigger_for_id = payload_for_id.get("trigger_event_id")
+        if not isinstance(trigger_for_id, str):
+            raise SchedulerError("invalid CIRCUIT_BREAKER_OPEN payload")
+        expected_id = deterministic_circuit_breaker_open_event_id(
+            item_id, trigger_for_id
+        )
+    else:
+        payload_for_id = event["payload"]
+        if not isinstance(payload_for_id, dict):
+            raise SchedulerError("invalid CIRCUIT_BREAKER_RELEASED payload")
+        breaker_for_id = payload_for_id.get("breaker_event_id")
+        if not isinstance(breaker_for_id, str):
+            raise SchedulerError("invalid CIRCUIT_BREAKER_RELEASED payload")
+        expected_id = deterministic_circuit_breaker_released_event_id(
+            item_id, breaker_for_id
+        )
     if event["event_id"] != expected_id:
         raise SchedulerError("non-canonical event_id")
 
@@ -320,12 +402,65 @@ def validate_event(event: object) -> dict:
         raise SchedulerError("invalid occurred_at") from exc
 
     payload = event["payload"]
-    if not isinstance(payload, dict) or set(payload) != {"merge_sha"}:
-        raise SchedulerError("invalid WORK_ITEM_MERGED payload")
+    if not isinstance(payload, dict):
+        raise SchedulerError(f"invalid {event_type} payload")
 
-    merge_sha = payload["merge_sha"]
-    if not isinstance(merge_sha, str) or not SHA_RE.fullmatch(merge_sha):
-        raise SchedulerError("invalid merge_sha")
+    # STAGE2A_PAYLOAD_VALIDATION
+    if event_type == "WORK_ITEM_MERGED":
+        if set(payload) != {"merge_sha"}:
+            raise SchedulerError("invalid WORK_ITEM_MERGED payload")
+        merge_sha = payload["merge_sha"]
+        if not isinstance(merge_sha, str) or not SHA_RE.fullmatch(merge_sha):
+            raise SchedulerError("invalid merge_sha")
+    elif event_type == "RETRY_FAILURE":
+        if set(payload) != {"failure_signature", "round"}:
+            raise SchedulerError("invalid RETRY_FAILURE payload")
+        signature = payload["failure_signature"]
+        round_number = payload["round"]
+        if (
+            not isinstance(signature, str)
+            or not signature.strip()
+            or len(signature) > 512
+        ):
+            raise SchedulerError("invalid failure_signature")
+        if type(round_number) is not int or round_number < 1:
+            raise SchedulerError("invalid retry round")
+    elif event_type == "CIRCUIT_BREAKER_OPEN":
+        if set(payload) != {
+            "failure_signature", "trigger_event_id", "cooldown_seconds"
+        }:
+            raise SchedulerError("invalid CIRCUIT_BREAKER_OPEN payload")
+        signature = payload["failure_signature"]
+        trigger_id = payload["trigger_event_id"]
+        cooldown = payload["cooldown_seconds"]
+        if (
+            not isinstance(signature, str)
+            or not signature.strip()
+            or len(signature) > 512
+        ):
+            raise SchedulerError("invalid failure_signature")
+        if not isinstance(trigger_id, str) or not EVENT_ID_RE.fullmatch(trigger_id):
+            raise SchedulerError("invalid trigger_event_id")
+        if type(cooldown) is not int or cooldown < 1:
+            raise SchedulerError("invalid cooldown_seconds")
+    else:
+        if set(payload) != {
+            "failure_signature", "breaker_event_id", "approved_by"
+        }:
+            raise SchedulerError("invalid CIRCUIT_BREAKER_RELEASED payload")
+        signature = payload["failure_signature"]
+        breaker_id = payload["breaker_event_id"]
+        approved_by = payload["approved_by"]
+        if (
+            not isinstance(signature, str)
+            or not signature.strip()
+            or len(signature) > 512
+        ):
+            raise SchedulerError("invalid failure_signature")
+        if not isinstance(breaker_id, str) or not EVENT_ID_RE.fullmatch(breaker_id):
+            raise SchedulerError("invalid breaker_event_id")
+        if not isinstance(approved_by, str) or not approved_by.strip():
+            raise SchedulerError("invalid approved_by")
 
     return event
 
@@ -432,6 +567,7 @@ class Scheduler:
                 "schema_version": 1,
                 "consumed": consumed,
                 "dead_letters": [],
+                "failures": [],
                 "pending": None,
             },
             "reports": data["reports"],
@@ -575,6 +711,8 @@ class Scheduler:
                 )
 
             state = self.load_state()
+            # STAGE2A_ACQUIRE_GUARD
+            self._assert_circuit_breaker_closed(item_id, state)
             now = int(time.time())
             state["leases"] = {
                 key: lease
@@ -624,6 +762,8 @@ class Scheduler:
             self.check_dependencies(item, by_id)
 
             state = self.load_state()
+            # STAGE2A_RENEW_GUARD
+            self._assert_circuit_breaker_closed(item_id, state)
             record = state["leases"].get(item_id)
             now = int(time.time())
 
@@ -677,6 +817,397 @@ class Scheduler:
             })
             self.save_state(state, expected_revision=state["revision"])
 
+    def record_retry_failure(
+        self,
+        item_id: str,
+        failure_signature: str,
+        round_number: int,
+        occurred_at: str | None = None,
+    ) -> dict:
+        stamp = occurred_at or datetime.now().astimezone().isoformat()
+        event = {
+            "schema_version": 1,
+            "event_id": deterministic_retry_failure_event_id(
+                item_id, failure_signature, round_number
+            ),
+            "event_type": "RETRY_FAILURE",
+            "occurred_at": stamp,
+            "work_item_id": item_id,
+            "payload": {
+                "failure_signature": failure_signature,
+                "round": round_number,
+            },
+        }
+        validate_event(event)
+
+        with self.mutex():
+            self._recover_pending()
+            config = self.load_config()
+            by_id = {item["id"]: item for item in config["items"]}
+            item = by_id.get(item_id)
+            if item is None:
+                raise SchedulerError(f"unknown WorkItem: {item_id}")
+            if item["status"] == "MERGED":
+                raise SchedulerError(
+                    "cannot record retry failure for MERGED WorkItem",
+                    EXIT_BLOCKED,
+                )
+
+            state = self.load_state()
+            failures = state["events"].get("failures")
+            if failures is None:
+                failures = []
+                state["events"]["failures"] = failures
+            if not isinstance(failures, list):
+                raise SchedulerError(
+                    "invalid retry failure history", EXIT_INTEGRITY
+                )
+
+            for previous in failures:
+                if not isinstance(previous, dict):
+                    raise SchedulerError(
+                        "invalid retry failure history record", EXIT_INTEGRITY
+                    )
+                if previous.get("event_id") != event["event_id"]:
+                    continue
+                identity = (
+                    previous.get("event_type"),
+                    previous.get("work_item_id"),
+                    previous.get("payload"),
+                )
+                expected_identity = (
+                    event["event_type"],
+                    event["work_item_id"],
+                    event["payload"],
+                )
+                if identity != expected_identity:
+                    raise SchedulerError(
+                        "retry failure replay payload mismatch", EXIT_BLOCKED
+                    )
+                return {
+                    "status": "REPLAYED",
+                    "event_id": event["event_id"],
+                    "work_item_id": item_id,
+                    "failure_signature": failure_signature,
+                    "round": round_number,
+                    "revision": state["revision"],
+                }
+
+            failures.append(event)
+            self.save_state(state, expected_revision=state["revision"])
+            return {
+                "status": "RECORDED",
+                "event_id": event["event_id"],
+                "work_item_id": item_id,
+                "failure_signature": failure_signature,
+                "round": round_number,
+                "revision": state["revision"],
+            }
+
+    # STAGE2A_BREAKER_METHODS
+    def _unresolved_circuit_breakers(
+        self,
+        item_id: str,
+        failures: list,
+    ) -> list[dict]:
+        if not isinstance(failures, list):
+            raise SchedulerError(
+                "invalid retry failure history", EXIT_INTEGRITY
+            )
+
+        opened: dict[str, dict] = {}
+        resolved: set[str] = set()
+
+        for record in failures:
+            if not isinstance(record, dict):
+                raise SchedulerError(
+                    "invalid retry failure history record", EXIT_INTEGRITY
+                )
+
+            event_type = record.get("event_type")
+            if event_type not in {
+                "CIRCUIT_BREAKER_OPEN", "CIRCUIT_BREAKER_RELEASED"
+            }:
+                continue
+
+            try:
+                validate_event(record)
+            except SchedulerError as exc:
+                raise SchedulerError(
+                    f"invalid circuit breaker history event: {exc}",
+                    EXIT_INTEGRITY,
+                ) from exc
+
+            if record.get("work_item_id") != item_id:
+                continue
+
+            payload = record["payload"]
+            if event_type == "CIRCUIT_BREAKER_OPEN":
+                event_id = record["event_id"]
+                if event_id in opened:
+                    raise SchedulerError(
+                        "duplicate circuit breaker OPEN event",
+                        EXIT_INTEGRITY,
+                    )
+                opened[event_id] = record
+                continue
+
+            breaker_id = payload["breaker_event_id"]
+            opened_record = opened.get(breaker_id)
+            if opened_record is None:
+                raise SchedulerError(
+                    "RELEASED event has no preceding matching OPEN event",
+                    EXIT_INTEGRITY,
+                )
+            if (
+                opened_record["work_item_id"] != record["work_item_id"]
+                or opened_record["payload"]["failure_signature"]
+                != payload["failure_signature"]
+            ):
+                raise SchedulerError(
+                    "RELEASED event does not match its OPEN event",
+                    EXIT_INTEGRITY,
+                )
+            if breaker_id in resolved:
+                raise SchedulerError(
+                    "duplicate RELEASED event for OPEN event",
+                    EXIT_INTEGRITY,
+                )
+            if _parse_epoch(record["occurred_at"]) < _parse_epoch(
+                opened_record["occurred_at"]
+            ):
+                raise SchedulerError(
+                    "RELEASED event predates its OPEN event",
+                    EXIT_INTEGRITY,
+                )
+            resolved.add(breaker_id)
+
+        return [
+            record for event_id, record in opened.items()
+            if event_id not in resolved
+        ]
+
+    def _assert_circuit_breaker_closed(
+        self,
+        item_id: str,
+        state: dict,
+    ) -> None:
+        failures = state["events"].get("failures", [])
+        if self._unresolved_circuit_breakers(item_id, failures):
+            raise SchedulerError(
+                f"circuit breaker is open for {item_id}", EXIT_BLOCKED
+            )
+
+    def open_circuit_breaker(
+        self,
+        item_id: str,
+        failure_signature: str,
+        trigger_event_id: str,
+        cooldown_seconds: int = 1800,
+        occurred_at: str | None = None,
+    ) -> dict:
+        stamp = occurred_at or datetime.now().astimezone().isoformat()
+        event = {
+            "schema_version": 1,
+            "event_id": deterministic_circuit_breaker_open_event_id(
+                item_id, trigger_event_id
+            ),
+            "event_type": "CIRCUIT_BREAKER_OPEN",
+            "occurred_at": stamp,
+            "work_item_id": item_id,
+            "payload": {
+                "failure_signature": failure_signature,
+                "trigger_event_id": trigger_event_id,
+                "cooldown_seconds": cooldown_seconds,
+            },
+        }
+        validate_event(event)
+
+        with self.mutex():
+            self._recover_pending()
+            config = self.load_config()
+            by_id = {item["id"]: item for item in config["items"]}
+            item = by_id.get(item_id)
+            if item is None:
+                raise SchedulerError(f"unknown WorkItem: {item_id}")
+            if item["status"] == "MERGED":
+                raise SchedulerError(
+                    "cannot open circuit breaker for MERGED WorkItem",
+                    EXIT_BLOCKED,
+                )
+
+            state = self.load_state()
+            failures = state["events"].get("failures")
+            if failures is None:
+                failures = []
+                state["events"]["failures"] = failures
+            if not isinstance(failures, list):
+                raise SchedulerError(
+                    "invalid retry failure history", EXIT_INTEGRITY
+                )
+
+            for previous in failures:
+                if not isinstance(previous, dict):
+                    raise SchedulerError(
+                        "invalid retry failure history record", EXIT_INTEGRITY
+                    )
+                if previous.get("event_id") != event["event_id"]:
+                    continue
+                identity = (
+                    previous.get("event_type"),
+                    previous.get("work_item_id"),
+                    previous.get("payload"),
+                )
+                expected = (
+                    event["event_type"],
+                    event["work_item_id"],
+                    event["payload"],
+                )
+                if identity != expected:
+                    raise SchedulerError(
+                        "circuit breaker open replay payload mismatch",
+                        EXIT_BLOCKED,
+                    )
+                return {
+                    "status": "REPLAYED",
+                    "event_id": event["event_id"],
+                    "work_item_id": item_id,
+                    "failure_signature": failure_signature,
+                    "revision": state["revision"],
+                }
+
+            failures.append(event)
+            self.save_state(state, expected_revision=state["revision"])
+            return {
+                "status": "RECORDED",
+                "event_id": event["event_id"],
+                "work_item_id": item_id,
+                "failure_signature": failure_signature,
+                "revision": state["revision"],
+            }
+
+    def release_circuit_breaker(
+        self,
+        item_id: str,
+        breaker_event_id: str,
+        approved_by: str,
+        now: int | None = None,
+        occurred_at: str | None = None,
+    ) -> dict:
+        stamp = occurred_at or datetime.now().astimezone().isoformat()
+        with self.mutex():
+            self._recover_pending()
+            config = self.load_config()
+            by_id = {item["id"]: item for item in config["items"]}
+            item = by_id.get(item_id)
+            if item is None:
+                raise SchedulerError(f"unknown WorkItem: {item_id}")
+            if item["status"] == "MERGED":
+                raise SchedulerError(
+                    "cannot release circuit breaker for MERGED WorkItem",
+                    EXIT_BLOCKED,
+                )
+
+            state = self.load_state()
+            failures = state["events"].get("failures")
+            if failures is None:
+                failures = []
+                state["events"]["failures"] = failures
+            if not isinstance(failures, list):
+                raise SchedulerError(
+                    "invalid retry failure history", EXIT_INTEGRITY
+                )
+
+            opened = None
+            for previous in failures:
+                if not isinstance(previous, dict):
+                    raise SchedulerError(
+                        "invalid retry failure history record", EXIT_INTEGRITY
+                    )
+                if (
+                    previous.get("event_type") == "CIRCUIT_BREAKER_OPEN"
+                    and previous.get("event_id") == breaker_event_id
+                    and previous.get("work_item_id") == item_id
+                ):
+                    opened = previous
+                    break
+
+            if opened is None:
+                raise SchedulerError(
+                    "circuit breaker is open: matching OPEN event not found",
+                    EXIT_BLOCKED,
+                )
+
+            signature = opened["payload"]["failure_signature"]
+            event = {
+                "schema_version": 1,
+                "event_id": deterministic_circuit_breaker_released_event_id(
+                    item_id, breaker_event_id
+                ),
+                "event_type": "CIRCUIT_BREAKER_RELEASED",
+                "occurred_at": stamp,
+                "work_item_id": item_id,
+                "payload": {
+                    "failure_signature": signature,
+                    "breaker_event_id": breaker_event_id,
+                    "approved_by": approved_by,
+                },
+            }
+            validate_event(event)
+
+            for previous in failures:
+                if previous.get("event_id") != event["event_id"]:
+                    continue
+                if (
+                    previous.get("event_type") != event["event_type"]
+                    or previous.get("work_item_id") != item_id
+                    or previous.get("payload") != event["payload"]
+                ):
+                    raise SchedulerError(
+                        "circuit breaker release replay payload mismatch",
+                        EXIT_BLOCKED,
+                    )
+                return {
+                    "status": "REPLAYED",
+                    "event_id": event["event_id"],
+                    "work_item_id": item_id,
+                    "failure_signature": signature,
+                    "breaker_event_id": breaker_event_id,
+                    "revision": state["revision"],
+                }
+
+            unresolved = self._unresolved_circuit_breakers(item_id, failures)
+            if not any(
+                record["event_id"] == breaker_event_id
+                for record in unresolved
+            ):
+                raise SchedulerError(
+                    "circuit breaker is open: OPEN event is already resolved",
+                    EXIT_BLOCKED,
+                )
+
+            current_epoch = int(time.time()) if now is None else now
+            if type(current_epoch) is not int:
+                raise SchedulerError("invalid release time")
+            open_epoch = _parse_epoch(opened["occurred_at"])
+            cooldown = opened["payload"]["cooldown_seconds"]
+            if current_epoch < open_epoch + cooldown:
+                raise SchedulerError(
+                    "circuit breaker cooldown has not elapsed",
+                    EXIT_BLOCKED,
+                )
+
+            failures.append(event)
+            self.save_state(state, expected_revision=state["revision"])
+            return {
+                "status": "RECORDED",
+                "event_id": event["event_id"],
+                "work_item_id": item_id,
+                "failure_signature": signature,
+                "breaker_event_id": breaker_event_id,
+                "revision": state["revision"],
+            }
+
     def apply_event(
         self,
         raw_event: object,
@@ -690,6 +1221,17 @@ class Scheduler:
             except SchedulerError:
                 pass
             raise
+
+        # STAGE2A_APPLY_EVENT_GUARD
+        if event["event_type"] in {
+            "RETRY_FAILURE",
+            "CIRCUIT_BREAKER_OPEN",
+            "CIRCUIT_BREAKER_RELEASED",
+        }:
+            raise SchedulerError(
+                "non-merge events must use their dedicated scheduler method",
+                EXIT_BLOCKED,
+            )
 
         with self.mutex():
             self._recover_pending()
@@ -919,6 +1461,27 @@ def main() -> int:
     show = event_sub.add_parser("show")
     show.add_argument("event_id")
 
+    record_failure = event_sub.add_parser("record-failure")
+    record_failure.add_argument("--item", required=True)
+    record_failure.add_argument("--signature", required=True)
+    record_failure.add_argument("--round", required=True, type=int)
+    record_failure.add_argument("--occurred-at", default=None)
+
+    # STAGE2A_CLI_PARSERS
+    open_breaker = event_sub.add_parser("open-breaker")
+    open_breaker.add_argument("--item", required=True)
+    open_breaker.add_argument("--signature", required=True)
+    open_breaker.add_argument("--trigger-event-id", required=True)
+    open_breaker.add_argument("--cooldown-seconds", type=int, default=1800)
+    open_breaker.add_argument("--occurred-at", default=None)
+
+    release_breaker = event_sub.add_parser("release-breaker")
+    release_breaker.add_argument("--item", required=True)
+    release_breaker.add_argument("--breaker-event-id", required=True)
+    release_breaker.add_argument("--approved-by", required=True)
+    release_breaker.add_argument("--now", type=int, default=None)
+    release_breaker.add_argument("--occurred-at", default=None)
+
     args = parser.parse_args()
     scheduler = Scheduler(args.root)
 
@@ -963,6 +1526,39 @@ def main() -> int:
         if args.command == "event" and args.event_command == "show":
             result = scheduler.show_event(args.event_id)
             print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "event" and args.event_command == "record-failure":
+            result = scheduler.record_retry_failure(
+                args.item,
+                args.signature,
+                args.round,
+                args.occurred_at,
+            )
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0
+
+        # STAGE2A_CLI_DISPATCH
+        if args.command == "event" and args.event_command == "open-breaker":
+            result = scheduler.open_circuit_breaker(
+                args.item,
+                args.signature,
+                args.trigger_event_id,
+                args.cooldown_seconds,
+                args.occurred_at,
+            )
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0
+
+        if args.command == "event" and args.event_command == "release-breaker":
+            result = scheduler.release_circuit_breaker(
+                args.item,
+                args.breaker_event_id,
+                args.approved_by,
+                args.now,
+                args.occurred_at,
+            )
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             return 0
 
     except SchedulerError as exc:

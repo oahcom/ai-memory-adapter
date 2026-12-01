@@ -9,6 +9,10 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
     steps:
     - uses: actions/checkout@v4
     - name: Prepare private SQLite test directory
@@ -30,6 +34,125 @@ jobs:
       run: python scripts/check_write_overlap.py --root .
     - name: Test MA loop status auditor
       run: python scripts/test_loop_status.py
+    - name: Enforce circuit-breaker ledger gate
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        audit_json="$RUNNER_TEMP/loop-status.json"
+        set +e
+        python scripts/loop_status.py \
+          --root "$GITHUB_WORKSPACE" \
+          --repo "$GITHUB_REPOSITORY" \
+          --json > "$audit_json"
+        auditor_rc=$?
+        set -e
+        if (( auditor_rc < 0 || auditor_rc > 2 )); then
+          printf 'CIRCUIT_BREAKER_GATE: FAIL auditor execution error rc=%s\n' \
+            "$auditor_rc" >&2
+          exit "$auditor_rc"
+        fi
+        python - "$audit_json" "$auditor_rc" <<'PY'
+        import json
+        import sys
+        from pathlib import Path
+
+        path = Path(sys.argv[1])
+        auditor_rc = int(sys.argv[2])
+
+        def fail(message):
+            print(f"CIRCUIT_BREAKER_GATE: FAIL: {message}", file=sys.stderr)
+            raise SystemExit(1)
+
+        try:
+            result = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            fail(f"auditor JSON cannot be parsed: {exc}")
+
+        if not isinstance(result, dict):
+            fail("auditor JSON root is not an object")
+
+        checks = result.get("checks")
+        summary = result.get("summary")
+        overall = result.get("overall")
+        if not isinstance(checks, list):
+            fail("checks is missing or is not an array")
+        if not isinstance(summary, dict):
+            fail("summary is missing or is not an object")
+        if overall not in ("OK", "DRIFT", "UNKNOWN"):
+            fail(f"invalid auditor overall status: {overall!r}")
+
+        def nonnegative_int(value):
+            return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+        total = summary.get("total")
+        ok = summary.get("ok")
+        drift = summary.get("drift")
+        unknown = summary.get("unknown")
+        for name, value in (
+            ("total", total),
+            ("ok", ok),
+            ("drift", drift),
+            ("unknown", unknown),
+        ):
+            if not nonnegative_int(value):
+                fail(f"summary.{name} is not a nonnegative integer")
+
+        if total != len(checks):
+            fail(f"summary.total={total} does not match len(checks)={len(checks)}")
+        if ok + drift + unknown != total:
+            fail("summary status counts do not add up to total")
+
+        expected_rc = {"OK": 0, "DRIFT": 1, "UNKNOWN": 2}[overall]
+        if auditor_rc != expected_rc:
+            fail(
+                f"auditor exit code {auditor_rc} does not match "
+                f"overall={overall} (expected {expected_rc})"
+            )
+
+        for index, check in enumerate(checks):
+            if not isinstance(check, dict):
+                fail(f"checks[{index}] is not an object")
+            if not isinstance(check.get("id"), str):
+                fail(f"checks[{index}].id is missing or invalid")
+            if check.get("status") not in ("OK", "DRIFT", "UNKNOWN"):
+                fail(f"checks[{index}].status is missing or invalid")
+
+        breaker_checks = [
+            check for check in checks if check["id"] == "circuit_breaker"
+        ]
+
+        if total == 0:
+            if checks or overall != "OK" or ok != 0 or drift != 0 or unknown != 0:
+                fail("empty audit result is internally inconsistent")
+            print(
+                "CIRCUIT_BREAKER_GATE: PASS checks=0 "
+                "(vacuous; no WorkItems, no breaker subjects)"
+            )
+            raise SystemExit(0)
+
+        if not breaker_checks:
+            fail("non-empty audit contains no circuit_breaker checks")
+
+        bad = [check for check in breaker_checks if check["status"] != "OK"]
+        if bad:
+            details = "; ".join(
+                f"{check.get('work_item_id', '-')}:"
+                f"{check['status']}:"
+                f"{check.get('reason', '')}"
+                for check in bad
+            )
+            fail(
+                f"{len(bad)} of {len(breaker_checks)} "
+                f"circuit_breaker checks are not OK; {details}"
+            )
+
+        print(
+            f"CIRCUIT_BREAKER_GATE: PASS checks={len(breaker_checks)} "
+            f"(non-breaker checks excluded; auditor aggregate exit={auditor_rc})"
+        )
+        PY
     - uses: actions-rust-lang/setup-rust-toolchain@v1
     - name: Test Convergence Capture and Intake/Gate integration
       run: python scripts/test_convergence_capture.py
