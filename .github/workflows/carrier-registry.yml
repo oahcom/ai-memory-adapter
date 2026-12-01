@@ -1,0 +1,407 @@
+name: Carrier Registry
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - edited
+      - ready_for_review
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: carrier-registry-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  validate-carrier:
+    name: carrier-registry
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout trusted base registry
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Validate concern registration
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+
+            const registryPath =
+              "docs/governance/carrier-registry.json";
+
+            if (!fs.existsSync(registryPath)) {
+              core.setFailed(
+                "CARRIER-000: Carrier Registry does not exist on the base branch."
+              );
+              return;
+            }
+
+            let registry;
+
+            try {
+              registry = JSON.parse(
+                fs.readFileSync(registryPath, "utf8")
+              );
+            } catch (error) {
+              core.setFailed(
+                `CARRIER-000: Carrier Registry is not valid JSON: ${error.message}`
+              );
+              return;
+            }
+
+            const pr = context.payload.pull_request;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            const fail = message => {
+              core.setFailed(message);
+            };
+
+            const field = (body, name) => {
+              const escaped = name.replace(
+                /[.*+?^${}()|[\]\\]/g,
+                "\\$&"
+              );
+
+              const match = body.match(
+                new RegExp(
+                  "^" + escaped + ":\\s*(.+?)\\s*$",
+                  "mi"
+                )
+              );
+
+              return match ? match[1].trim() : null;
+            };
+
+            if (registry.repository !== `${owner}/${repo}`) {
+              fail(
+                `CARRIER-000: Registry repository mismatch; expected ${owner}/${repo}.`
+              );
+              return;
+            }
+
+            if (!registry.policy ||
+                !Number.isInteger(
+                  registry.policy.revival_window_days
+                ) ||
+                registry.policy.revival_window_days < 0 ||
+                !registry.concerns ||
+                typeof registry.concerns !== "object") {
+              fail(
+                "CARRIER-000: Registry policy or concerns structure is invalid."
+              );
+              return;
+            }
+
+            const changedFiles = await github.paginate(
+              github.rest.pulls.listFiles,
+              {
+                owner,
+                repo,
+                pull_number: pr.number,
+                per_page: 100
+              }
+            );
+
+            const changedPaths = changedFiles.map(
+              file => file.filename
+            );
+
+            const labels = new Set(
+              (pr.labels || []).map(label => label.name)
+            );
+
+            const registryChanged = changedPaths.includes(
+              registryPath
+            );
+
+            const workflowChanged = changedPaths.includes(
+              ".github/workflows/carrier-registry.yml"
+            );
+
+            if (registryChanged &&
+                !labels.has("carrier-registry-approved")) {
+              fail(
+                "CARRIER-015: Registry changes require the carrier-registry-approved label from a trusted maintainer."
+              );
+              return;
+            }
+
+            if (workflowChanged &&
+                !labels.has("carrier-governance-approved")) {
+              fail(
+                "CARRIER-016: Carrier governance workflow changes require the carrier-governance-approved label from a trusted maintainer."
+              );
+              return;
+            }
+
+            const body = pr.body || "";
+
+            const concernId = field(body, "Concern");
+            const role = field(body, "Carrier-Role");
+            const carrierPR = field(body, "Carrier-PR");
+            const parentPR = field(body, "Protocol-Parent");
+            const previousPR = field(body, "Previous-Carrier");
+            const delta = field(body, "Delta-Evidence");
+
+            if (!concernId) {
+              fail(
+                "CARRIER-001: Missing required Concern field."
+              );
+              return;
+            }
+
+            const concern = registry.concerns[concernId];
+
+            if (!concern) {
+              fail(
+                `CARRIER-002: Unknown concern ID: ${concernId}.`
+              );
+              return;
+            }
+
+            if (!Array.isArray(concern.allowed_roles) ||
+                !role ||
+                !concern.allowed_roles.includes(role)) {
+              fail(
+                `CARRIER-008: Invalid Carrier-Role for ${concernId}.`
+              );
+              return;
+            }
+
+            if (!carrierPR ||
+                !/^\d+$/.test(carrierPR)) {
+              fail(
+                "CARRIER-009: Missing or invalid Carrier-PR."
+              );
+              return;
+            }
+
+            const carrierNumber = Number(carrierPR);
+
+            if (!Number.isSafeInteger(carrierNumber) ||
+                carrierNumber !== pr.number) {
+              fail(
+                "CARRIER-014: Carrier-PR does not match the current PR number."
+              );
+              return;
+            }
+
+            const retired = (
+              registry.retired_candidates || []
+            ).find(item =>
+              item.pr === pr.number &&
+              item.concern === concernId &&
+              item.status !== "CLOSED_DUPLICATE"
+            );
+
+            if (retired) {
+              fail(
+                `CARRIER-012: PR #${pr.number} is a retired or pending-close candidate and cannot claim ${concernId}.`
+              );
+              return;
+            }
+
+            if (role === "CANONICAL") {
+              if (concern.canonical_pr === null ||
+                  concern.canonical_pr === undefined ||
+                  carrierNumber !== concern.canonical_pr) {
+                fail(
+                  `CARRIER-003: Canonical carrier conflict for ${concernId}.`
+                );
+                return;
+              }
+            }
+
+            if (role === "SUBORDINATE") {
+              if (!Number.isSafeInteger(
+                    concern.protocol_parent
+                  ) ||
+                  !parentPR ||
+                  !/^\d+$/.test(parentPR) ||
+                  Number(parentPR) !==
+                    concern.protocol_parent) {
+                fail(
+                  `CARRIER-004: Missing or invalid protocol parent for ${concernId}.`
+                );
+                return;
+              }
+            }
+
+            if (role === "FOLLOWUP") {
+              if (!previousPR ||
+                  !/^\d+$/.test(previousPR) ||
+                  !delta ||
+                  delta.length < 30) {
+                fail(
+                  "CARRIER-005: Follow-up must reference Previous-Carrier and provide at least 30 characters of concrete Delta-Evidence."
+                );
+                return;
+              }
+
+              const previousNumber = Number(previousPR);
+
+              if (!Number.isSafeInteger(previousNumber)) {
+                fail(
+                  "CARRIER-005: Previous-Carrier is not a safe PR number."
+                );
+                return;
+              }
+
+              const closedPRs = await github.paginate(
+                github.rest.pulls.list,
+                {
+                  owner,
+                  repo,
+                  state: "closed",
+                  per_page: 100
+                }
+              );
+
+              const previous = closedPRs.find(
+                item => item.number === previousNumber
+              );
+
+              if (!previous ||
+                  previous.merged_at ||
+                  !previous.closed_at) {
+                fail(
+                  "CARRIER-010: Previous-Carrier must reference a closed, unmerged PR."
+                );
+                return;
+              }
+
+              const previousConcern = field(
+                previous.body || "",
+                "Concern"
+              );
+
+              const registeredPrevious = (
+                registry.retired_candidates || []
+              ).some(item =>
+                item.pr === previousNumber &&
+                item.concern === concernId
+              );
+
+              if (previousConcern !== concernId &&
+                  !registeredPrevious) {
+                fail(
+                  "CARRIER-011: Previous carrier concern cannot be verified."
+                );
+                return;
+              }
+
+              const now = Date.now();
+              const revivalWindowDays =
+                registry.policy.revival_window_days;
+
+              const previousAgeDays =
+                (now - Date.parse(previous.closed_at)) /
+                86400000;
+
+              if (previousAgeDays < 0 ||
+                  previousAgeDays > revivalWindowDays) {
+                fail(
+                  "CARRIER-013: Previous-Carrier is outside the configured revival window."
+                );
+                return;
+              }
+
+              const recentSameConcern = closedPRs.filter(
+                item => {
+                  if (!item.closed_at) return false;
+
+                  const itemConcern = field(
+                    item.body || "",
+                    "Concern"
+                  );
+
+                  const itemRegistered = (
+                    registry.retired_candidates || []
+                  ).some(candidate =>
+                    candidate.pr === item.number &&
+                    candidate.concern === concernId
+                  );
+
+                  if (itemConcern !== concernId &&
+                      !itemRegistered) {
+                    return false;
+                  }
+
+                  const ageDays =
+                    (now - Date.parse(item.closed_at)) /
+                    86400000;
+
+                  return ageDays >= 0 &&
+                    ageDays <= revivalWindowDays;
+                }
+              );
+
+              const newestRecent = recentSameConcern.sort(
+                (a, b) =>
+                  Date.parse(b.closed_at) -
+                  Date.parse(a.closed_at)
+              )[0];
+
+              if (newestRecent &&
+                  newestRecent.number !== previousNumber) {
+                fail(
+                  `CARRIER-013: Previous-Carrier must reference the most recent closed carrier within the revival window. Latest is #${newestRecent.number}.`
+                );
+                return;
+              }
+            }
+
+            const openPRs = await github.paginate(
+              github.rest.pulls.list,
+              {
+                owner,
+                repo,
+                state: "open",
+                per_page: 100
+              }
+            );
+
+            const conflicting = openPRs.filter(item => {
+              if (item.number === pr.number) return false;
+
+              const otherConcern = field(
+                item.body || "",
+                "Concern"
+              );
+
+              const otherRole = field(
+                item.body || "",
+                "Carrier-Role"
+              );
+
+              return otherConcern === concernId &&
+                otherRole === "CANONICAL";
+            });
+
+            if (role === "CANONICAL" &&
+                conflicting.length > 0) {
+              fail(
+                `CARRIER-003: Canonical carrier conflict for ${concernId}. Conflicting PRs: ${conflicting.map(item => "#" + item.number).join(", ")}.`
+              );
+              return;
+            }
+
+            if (concern.status === "BLOCKED_ON_AB_RULING") {
+              fail(
+                `CARRIER-007: Concern ${concernId} is blocked on an A/B protocol ruling.`
+              );
+              return;
+            }
+
+            core.info(
+              `CARRIER-OK: Concern ${concernId}, role ${role}, PR #${pr.number}.`
+            );
