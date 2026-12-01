@@ -760,6 +760,16 @@ class LoopStatusTests(unittest.TestCase):
             "MERGE_CONFLICT",
         )
 
+    def test_pr_readiness_merged_pr_is_ok_and_not_applicable(self):
+        auditor = self.auditor()
+        check = self.readiness_check(auditor)
+
+        self.assertEqual(check["status"], STATUS_OK)
+        self.assertEqual(
+            check["evidence"]["readiness"],
+            "MERGED",
+        )
+
     def test_pr_readiness_ci_pending(self):
         auditor, _ = self.readiness_auditor(
             mergeable=True,
@@ -971,6 +981,7 @@ class LoopStatusTests(unittest.TestCase):
     def make_v2_history_state(self, history):
         state = self.make_v2_state()
         state["events"]["failures"] = history
+        state["events"]["failures_history_complete"] = True
         return state
 
     @staticmethod
@@ -1023,11 +1034,20 @@ class LoopStatusTests(unittest.TestCase):
         result = self.auditor(state=state).audit()
         return self.by_id(result, "circuit_breaker")
 
-    def test_v2_failures_empty_array_is_unknown_distinct_from_missing(self):
+    def test_v2_failures_empty_array_is_ok_when_history_complete(self):
         check = self.run_v2_circuit([])
+        self.assertEqual(check["status"], STATUS_OK)
+        self.assertIn("失败历史已核验且为空", check["reason"])
+
+    def test_v2_failures_empty_array_is_unknown_when_history_incomplete(self):
+        state = self.make_v2_history_state([])
+        state["events"]["failures_history_complete"] = False
+        check = self.by_id(
+            self.auditor(state=state).audit(),
+            "circuit_breaker",
+        )
         self.assertEqual(check["status"], STATUS_UNKNOWN)
         self.assertIn("没有可核验的持久化失败历史", check["reason"])
-        self.assertNotIn("无 failures 字段", check["reason"])
 
     def test_v2_failures_field_missing_is_unknown(self):
         state = self.make_v2_state()
