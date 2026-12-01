@@ -34,6 +34,8 @@ pub enum BrokerStoreError {
     NotFound,
     #[error("authority snapshot compare-and-set failed")]
     ConcurrentModification,
+    #[error("fencing token must be non-zero and strictly increase")]
+    FencingTokenNotMonotonic,
     #[error("fencing token counter exhausted")]
     FencingTokenExhausted,
     #[error("invalid outbox state transition")]
@@ -410,11 +412,15 @@ impl BrokerStore {
     /// Stores a local cache of SO-MCP authority evidence.
     ///
     /// This SQLite snapshot is never an authorization source. Versions are
-    /// monotonic only for local optimistic concurrency control.
+    /// monotonic only for local optimistic concurrency control. Fencing tokens
+    /// may remain equal across cache refreshes, but may never be zero or regress.
     pub async fn put_authority_cache_snapshot(
         &self,
         snapshot: &AuthoritySnapshot,
     ) -> Result<(), BrokerStoreError> {
+        if snapshot.current_fencing_token == 0 {
+            return Err(BrokerStoreError::FencingTokenNotMonotonic);
+        }
         let json = serde_json::to_string(snapshot)
             .map_err(|error| BrokerStoreError::Serialization(error.to_string()))?;
         let mut connection = self.pool.acquire().await?;
@@ -426,18 +432,25 @@ impl BrokerStore {
             .await?;
 
         let result = async {
-            let existing =
-                sqlx::query("SELECT state_version FROM work_item_authority WHERE work_item_id = ?")
-                    .bind(&snapshot.work_item_id)
-                    .fetch_optional(&mut *connection)
-                    .await?;
+            let existing = sqlx::query(
+                "SELECT state_version, fencing_token FROM work_item_authority WHERE work_item_id = ?",
+            )
+            .bind(&snapshot.work_item_id)
+            .fetch_optional(&mut *connection)
+            .await?;
 
             if let Some(row) = existing {
                 let version: i64 = row.try_get("state_version")?;
                 let current_version =
                     u64::try_from(version).map_err(|_| BrokerStoreError::ConcurrentModification)?;
+                let current_fencing_token: i64 = row.try_get("fencing_token")?;
+                let current_fencing_token = u64::try_from(current_fencing_token)
+                    .map_err(|_| BrokerStoreError::ConcurrentModification)?;
                 if snapshot.state_version <= current_version {
                     return Err(BrokerStoreError::ConcurrentModification);
+                }
+                if snapshot.current_fencing_token < current_fencing_token {
+                    return Err(BrokerStoreError::FencingTokenNotMonotonic);
                 }
             }
 
@@ -453,7 +466,8 @@ impl BrokerStore {
                     state_version = excluded.state_version,
                     fencing_token = excluded.fencing_token,
                     snapshot_json = excluded.snapshot_json
-                 WHERE work_item_authority.state_version < excluded.state_version",
+                 WHERE work_item_authority.state_version < excluded.state_version
+                   AND work_item_authority.fencing_token <= excluded.fencing_token",
             )
             .bind(&snapshot.work_item_id)
             .bind(state_version)
@@ -473,6 +487,93 @@ impl BrokerStore {
             Ok(()) => {
                 sqlx::query("COMMIT").execute(&mut *connection).await?;
                 Ok(())
+            }
+            Err(error) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically advances and persists the local fencing generation for one
+    /// work item. The candidate state version and fencing token must both be
+    /// strictly greater than their currently stored values; token zero is
+    /// rejected. The returned token is the committed local value.
+    ///
+    /// This method only advances a locally persisted fencing generation. It
+    /// is not an SO-MCP lease, is not publication authorization, and does not
+    /// replace a verified SO-MCP signed receipt.
+    pub async fn issue_fencing_token_and_snapshot(
+        &self,
+        snapshot: &AuthoritySnapshot,
+    ) -> Result<u64, BrokerStoreError> {
+        if snapshot.current_fencing_token == 0 {
+            return Err(BrokerStoreError::FencingTokenNotMonotonic);
+        }
+
+        let state_version = i64::try_from(snapshot.state_version)
+            .map_err(|_| BrokerStoreError::FencingTokenExhausted)?;
+        let fencing_token = i64::try_from(snapshot.current_fencing_token)
+            .map_err(|_| BrokerStoreError::FencingTokenExhausted)?;
+        let json = serde_json::to_string(snapshot)
+            .map_err(|error| BrokerStoreError::Serialization(error.to_string()))?;
+
+        let mut connection = self.pool.acquire().await?;
+        sqlx::query("PRAGMA synchronous=FULL")
+            .execute(&mut *connection)
+            .await?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *connection)
+            .await?;
+
+        let result = async {
+            let existing = sqlx::query(
+                "SELECT state_version, fencing_token FROM work_item_authority WHERE work_item_id = ?",
+            )
+            .bind(&snapshot.work_item_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+
+            if let Some(row) = existing {
+                let current_state_version: i64 = row.try_get("state_version")?;
+                let current_fencing_token: i64 = row.try_get("fencing_token")?;
+                if state_version <= current_state_version
+                    || fencing_token <= current_fencing_token
+                {
+                    return Err(BrokerStoreError::FencingTokenNotMonotonic);
+                }
+            }
+
+            let updated = sqlx::query(
+                "INSERT INTO work_item_authority
+                    (work_item_id, state_version, fencing_token, snapshot_json)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(work_item_id) DO UPDATE SET
+                    state_version = excluded.state_version,
+                    fencing_token = excluded.fencing_token,
+                    snapshot_json = excluded.snapshot_json
+                 WHERE work_item_authority.state_version < excluded.state_version
+                   AND work_item_authority.fencing_token < excluded.fencing_token",
+            )
+            .bind(&snapshot.work_item_id)
+            .bind(state_version)
+            .bind(fencing_token)
+            .bind(json)
+            .execute(&mut *connection)
+            .await?;
+
+            if updated.rows_affected() != 1 {
+                return Err(BrokerStoreError::ConcurrentModification);
+            }
+
+            Ok::<u64, BrokerStoreError>(snapshot.current_fencing_token)
+        }
+        .await;
+
+        match result {
+            Ok(issued_token) => {
+                sqlx::query("COMMIT").execute(&mut *connection).await?;
+                Ok(issued_token)
             }
             Err(error) => {
                 let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
