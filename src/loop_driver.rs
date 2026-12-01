@@ -183,31 +183,17 @@ impl ProcessingState {
         }
 
         let required_guard = match (self, &to) {
-            (Self::Discovered, Self::Eligible) => {
-                ProcessingStateGuard::WorkItemValidated
-            }
-            (Self::Eligible, Self::Queued) => {
-                ProcessingStateGuard::DagDependenciesSatisfied
-            }
-            (Self::Queued, Self::Leased) => {
-                ProcessingStateGuard::AuthoritativeLeaseIssued
-            }
+            (Self::Discovered, Self::Eligible) => ProcessingStateGuard::WorkItemValidated,
+            (Self::Eligible, Self::Queued) => ProcessingStateGuard::DagDependenciesSatisfied,
+            (Self::Queued, Self::Leased) => ProcessingStateGuard::AuthoritativeLeaseIssued,
             (Self::Leased, Self::Running) => ProcessingStateGuard::FencingValid,
             (Self::Running, Self::EvidencePending) => {
                 ProcessingStateGuard::ExecutionEvidenceSubmitted
             }
-            (Self::EvidencePending, Self::Completed) => {
-                ProcessingStateGuard::EvidenceVerified
-            }
-            (Self::Running, Self::RetryWait) => {
-                ProcessingStateGuard::RetryableFailureCircuitClosed
-            }
-            (Self::RetryWait, Self::Queued) => {
-                ProcessingStateGuard::BackoffElapsedTokenUpdated
-            }
-            (_, Self::Blocked) => {
-                ProcessingStateGuard::BlockingConditionEstablished
-            }
+            (Self::EvidencePending, Self::Completed) => ProcessingStateGuard::EvidenceVerified,
+            (Self::Running, Self::RetryWait) => ProcessingStateGuard::RetryableFailureCircuitClosed,
+            (Self::RetryWait, Self::Queued) => ProcessingStateGuard::BackoffElapsedTokenUpdated,
+            (_, Self::Blocked) => ProcessingStateGuard::BlockingConditionEstablished,
             (_, Self::Superseded) => ProcessingStateGuard::RevisionSuperseded,
             _ => return Err(ProcessingStateTransitionError::InvalidTransition),
         };
