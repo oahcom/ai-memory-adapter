@@ -303,7 +303,7 @@ impl TypedMemoryStore for super::SqliteStorage {
     async fn store_typed(&self, request: StoreTypedRequest) -> AdapterResult<StoreTypedResponse> {
         request.validate()?;
 
-        let status = request.status.unwrap_or_else(|| match request.kind {
+        let status = request.status.unwrap_or(match request.kind {
             TypedMemoryKind::OpenFinding => MemoryStatus::Open,
             TypedMemoryKind::Attempt => MemoryStatus::Started,
             TypedMemoryKind::ExactAnchor
