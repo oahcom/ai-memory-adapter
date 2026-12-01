@@ -7,14 +7,13 @@ use async_trait::async_trait;
 use serde::{de::DeserializeOwned, Serialize};
 use sqlx::{Row, SqlitePool};
 
-use crate::adapter::AdapterError;
 use crate::adapter::models::{
-    CheckArtifactFields, CompiledItem, DeterministicCheckResult, DiffArtifactFields,
-    FindingState, MemoryStatus, MissingItem, MissingReason, QueryTypedForCompileRequest,
-    QueryTypedForCompileResponse, StoreTypedRequest, StoreTypedResponse,
-    TransitionFindingRequest, TransitionFindingResponse, TypedMemoryFields,
-    TypedMemoryKind, TypedMemoryRecord,
+    CheckArtifactFields, CompiledItem, DeterministicCheckResult, DiffArtifactFields, FindingState,
+    MemoryStatus, MissingItem, MissingReason, QueryTypedForCompileRequest,
+    QueryTypedForCompileResponse, StoreTypedRequest, StoreTypedResponse, TransitionFindingRequest,
+    TransitionFindingResponse, TypedMemoryFields, TypedMemoryKind, TypedMemoryRecord,
 };
+use crate::adapter::AdapterError;
 
 pub type AdapterResult<T> = Result<T, AdapterError>;
 
@@ -81,10 +80,7 @@ CREATE INDEX IF NOT EXISTS idx_typed_finding_transitions_finding_revision
 /// in-memory or fixture-backed implementation.
 #[async_trait]
 pub trait TypedMemoryStore: Send + Sync {
-    async fn store_typed(
-        &self,
-        request: StoreTypedRequest,
-    ) -> AdapterResult<StoreTypedResponse>;
+    async fn store_typed(&self, request: StoreTypedRequest) -> AdapterResult<StoreTypedResponse>;
 
     async fn query_typed_for_compile(
         &self,
@@ -102,7 +98,11 @@ pub trait TypedMemoryStore: Send + Sync {
 /// Call this from the SQLite storage initialization path. The legacy schema is
 /// intentionally untouched.
 pub async fn initialize_typed_schema(pool: &SqlitePool) -> AdapterResult<()> {
-    for statement in TYPED_SCHEMA.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+    for statement in TYPED_SCHEMA
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         sqlx::query(statement)
             .execute(pool)
             .await
@@ -117,17 +117,11 @@ pub async fn initialize_typed_schema(pool: &SqlitePool) -> AdapterResult<()> {
 /// compiler sees only `TypedMemoryStore`.
 #[async_trait]
 impl TypedMemoryStore for super::SqliteStorage {
-    async fn store_typed(
-        &self,
-        request: StoreTypedRequest,
-    ) -> AdapterResult<StoreTypedResponse> {
+    async fn store_typed(&self, request: StoreTypedRequest) -> AdapterResult<StoreTypedResponse> {
         let request_json = serde_json::to_value(&request)?;
-        let record_value = request_json
-            .get("record")
-            .cloned()
-            .ok_or_else(|| AdapterError::Validation(
-                "StoreTypedRequest.record is required".into(),
-            ))?;
+        let record_value = request_json.get("record").cloned().ok_or_else(|| {
+            AdapterError::Validation("StoreTypedRequest.record is required".into())
+        })?;
 
         let record: TypedMemoryRecord = serde_json::from_value(record_value)?;
         validate_record(&record)?;
@@ -162,8 +156,7 @@ impl TypedMemoryStore for super::SqliteStorage {
                     ));
                 }
 
-                let response_json: String =
-                    row.try_get("response_json").map_err(storage_error)?;
+                let response_json: String = row.try_get("response_json").map_err(storage_error)?;
                 let response = serde_json::from_str(&response_json)?;
                 tx.commit().await.map_err(storage_error)?;
                 return Ok(response);
@@ -214,10 +207,10 @@ impl TypedMemoryStore for super::SqliteStorage {
             "inserted": true,
             "replayed": false
         });
-        let response: StoreTypedResponse = serde_json::from_value(response_value.clone())
-            .map_err(|error| AdapterError::Internal(format!(
-                "StoreTypedResponse contract mismatch: {error}"
-            )))?;
+        let response: StoreTypedResponse =
+            serde_json::from_value(response_value.clone()).map_err(|error| {
+                AdapterError::Internal(format!("StoreTypedResponse contract mismatch: {error}"))
+            })?;
 
         if let Some(key) = idempotency_key.as_deref() {
             sqlx::query(
@@ -273,18 +266,12 @@ impl TypedMemoryStore for super::SqliteStorage {
 
         for row in rows {
             let memory_id: String = row.try_get("memory_id").map_err(storage_error)?;
-            let row_work_item_id: String =
-                row.try_get("work_item_id").map_err(storage_error)?;
-            let memory_type_json: String =
-                row.try_get("memory_type").map_err(storage_error)?;
-            let schema_version: i64 =
-                row.try_get("schema_version").map_err(storage_error)?;
-            let content_json: String =
-                row.try_get("content_json").map_err(storage_error)?;
-            let status_json: String =
-                row.try_get("status_json").map_err(storage_error)?;
-            let content_hash: String =
-                row.try_get("content_hash").map_err(storage_error)?;
+            let row_work_item_id: String = row.try_get("work_item_id").map_err(storage_error)?;
+            let memory_type_json: String = row.try_get("memory_type").map_err(storage_error)?;
+            let schema_version: i64 = row.try_get("schema_version").map_err(storage_error)?;
+            let content_json: String = row.try_get("content_json").map_err(storage_error)?;
+            let status_json: String = row.try_get("status_json").map_err(storage_error)?;
+            let content_hash: String = row.try_get("content_hash").map_err(storage_error)?;
 
             let memory_type: TypedMemoryKind = serde_json::from_str(&memory_type_json)?;
             if !type_is_requested(&include_types, &memory_type)? {
@@ -325,7 +312,11 @@ impl TypedMemoryStore for super::SqliteStorage {
         records.sort_by(|left, right| {
             kind_order(&left.memory_type)
                 .cmp(&kind_order(&right.memory_type))
-                .then_with(|| left.content_hash.as_bytes().cmp(right.content_hash.as_bytes()))
+                .then_with(|| {
+                    left.content_hash
+                        .as_bytes()
+                        .cmp(right.content_hash.as_bytes())
+                })
                 .then_with(|| left.memory_id.as_bytes().cmp(right.memory_id.as_bytes()))
         });
 
@@ -396,11 +387,7 @@ impl TypedMemoryStore for super::SqliteStorage {
             ));
         }
 
-        validate_finding_transition(
-            &expected_state,
-            &new_state,
-            &evidence_refs,
-        )?;
+        validate_finding_transition(&expected_state, &new_state, &evidence_refs)?;
 
         let mut tx = self.pool().begin().await.map_err(storage_error)?;
 
@@ -413,8 +400,7 @@ impl TypedMemoryStore for super::SqliteStorage {
         .await
         .map_err(storage_error)?
         {
-            let response_json: String =
-                row.try_get("response_json").map_err(storage_error)?;
+            let response_json: String = row.try_get("response_json").map_err(storage_error)?;
             let response = serde_json::from_str(&response_json)?;
             tx.commit().await.map_err(storage_error)?;
             return Ok(response);
@@ -429,16 +415,11 @@ impl TypedMemoryStore for super::SqliteStorage {
         .fetch_optional(&mut *tx)
         .await
         .map_err(storage_error)?
-        .ok_or_else(|| AdapterError::NotFound(format!(
-            "finding state not found: {finding_id}"
-        )))?;
+        .ok_or_else(|| AdapterError::NotFound(format!("finding state not found: {finding_id}")))?;
 
-        let stored_work_item: String =
-            state_row.try_get("work_item_id").map_err(storage_error)?;
-        let stored_state_json: String =
-            state_row.try_get("state_json").map_err(storage_error)?;
-        let stored_revision: i64 =
-            state_row.try_get("revision").map_err(storage_error)?;
+        let stored_work_item: String = state_row.try_get("work_item_id").map_err(storage_error)?;
+        let stored_state_json: String = state_row.try_get("state_json").map_err(storage_error)?;
+        let stored_revision: i64 = state_row.try_get("revision").map_err(storage_error)?;
         let stored_state: FindingState = serde_json::from_str(&stored_state_json)?;
 
         if stored_work_item != work_item_id
@@ -459,9 +440,9 @@ impl TypedMemoryStore for super::SqliteStorage {
         )
         .await?;
 
-        let next_revision = expected_revision.checked_add(1).ok_or_else(|| {
-            AdapterError::Storage("finding revision overflow".into())
-        })?;
+        let next_revision = expected_revision
+            .checked_add(1)
+            .ok_or_else(|| AdapterError::Storage("finding revision overflow".into()))?;
 
         let changed = sqlx::query(
             "UPDATE typed_finding_state
@@ -494,8 +475,8 @@ impl TypedMemoryStore for super::SqliteStorage {
             "replayed": false
         });
 
-        let response: TransitionFindingResponse =
-            serde_json::from_value(response_value.clone()).map_err(|error| {
+        let response: TransitionFindingResponse = serde_json::from_value(response_value.clone())
+            .map_err(|error| {
                 AdapterError::Internal(format!(
                     "TransitionFindingResponse contract mismatch: {error}"
                 ))
@@ -582,14 +563,15 @@ fn canonicalize(value: serde_json::Value) -> serde_json::Value {
 fn is_sha256_hash(value: &str) -> bool {
     value
         .strip_prefix("sha256:")
-        .map(|digest| {
-            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
+        .map(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .unwrap_or(false)
 }
 
 fn optional_string(value: &serde_json::Value, key: &str) -> Option<String> {
-    value.get(key).and_then(serde_json::Value::as_str).map(str::to_owned)
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
 }
 
 fn required_string(value: &serde_json::Value, key: &str) -> AdapterResult<String> {
@@ -618,17 +600,14 @@ fn deserialize_field<T: DeserializeOwned>(
     serde_json::from_value(field).map_err(AdapterError::from)
 }
 
-fn type_is_requested(
-    requested: &serde_json::Value,
-    kind: &TypedMemoryKind,
-) -> AdapterResult<bool> {
+fn type_is_requested(requested: &serde_json::Value, kind: &TypedMemoryKind) -> AdapterResult<bool> {
     if requested.is_null() {
         return Ok(true);
     }
 
-    let values = requested.as_array().ok_or_else(|| {
-        AdapterError::Validation("include_types must be an array".into())
-    })?;
+    let values = requested
+        .as_array()
+        .ok_or_else(|| AdapterError::Validation("include_types must be an array".into()))?;
 
     for value in values {
         let parsed: TypedMemoryKind = serde_json::from_value(value.clone())?;
@@ -649,15 +628,11 @@ fn role_allows_record(role: &str, record: &TypedMemoryRecord) -> bool {
                 | TypedMemoryKind::DiffArtifact
                 | TypedMemoryKind::CheckArtifact
         ),
-        "implementer" => !matches!(
-            record.memory_type,
-            TypedMemoryKind::AntiPattern
-        ),
+        "implementer" => !matches!(record.memory_type, TypedMemoryKind::AntiPattern),
         "coordinator" => true,
         _ => false,
     }
 }
-
 
 fn kind_order(kind: &TypedMemoryKind) -> u8 {
     match kind {
@@ -671,8 +646,6 @@ fn kind_order(kind: &TypedMemoryKind) -> u8 {
         TypedMemoryKind::AntiPattern => 7,
     }
 }
-
-
 
 fn state_name(state: &FindingState) -> String {
     serde_json::to_value(state)
@@ -695,9 +668,7 @@ async fn verify_transition_evidence(
 
     let refs = evidence_refs
         .as_array()
-        .ok_or_else(|| AdapterError::Validation(
-            "evidence_refs must be an array".into(),
-        ))?;
+        .ok_or_else(|| AdapterError::Validation("evidence_refs must be an array".into()))?;
 
     if refs.is_empty() {
         return Err(AdapterError::Validation(
@@ -708,10 +679,14 @@ async fn verify_transition_evidence(
     for reference in refs {
         let reference_id = reference
             .as_str()
-            .or_else(|| reference.get("memory_id").and_then(serde_json::Value::as_str))
-            .ok_or_else(|| AdapterError::Validation(
-                "each evidence reference must identify a memory_id".into(),
-            ))?;
+            .or_else(|| {
+                reference
+                    .get("memory_id")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .ok_or_else(|| {
+                AdapterError::Validation("each evidence reference must identify a memory_id".into())
+            })?;
 
         let row = sqlx::query(
             "SELECT memory_type, content_json
@@ -723,9 +698,11 @@ async fn verify_transition_evidence(
         .fetch_optional(&mut **tx)
         .await
         .map_err(storage_error)?
-        .ok_or_else(|| AdapterError::Validation(format!(
-            "transition evidence is missing or outside work item: {reference_id}"
-        )))?;
+        .ok_or_else(|| {
+            AdapterError::Validation(format!(
+                "transition evidence is missing or outside work item: {reference_id}"
+            ))
+        })?;
 
         let kind_json: String = row.try_get("memory_type").map_err(storage_error)?;
         let content_json: String = row.try_get("content_json").map_err(storage_error)?;
@@ -782,10 +759,7 @@ fn storage_error(error: impl std::fmt::Display) -> AdapterError {
     AdapterError::Storage(error.to_string())
 }
 
-fn record_matches_anchor(
-    record: &TypedMemoryRecord,
-    anchor_sha: &str,
-) -> AdapterResult<bool> {
+fn record_matches_anchor(record: &TypedMemoryRecord, anchor_sha: &str) -> AdapterResult<bool> {
     let content = serde_json::to_value(&record.content)?;
 
     let matches = [
@@ -818,8 +792,7 @@ fn calculate_missing_items(
 
     if let Some(required) = required {
         for kind_value in required {
-            let memory_type: TypedMemoryKind =
-                serde_json::from_value(kind_value.clone())?;
+            let memory_type: TypedMemoryKind = serde_json::from_value(kind_value.clone())?;
 
             if !records
                 .iter()
@@ -828,8 +801,7 @@ fn calculate_missing_items(
                 missing.push(MissingItem {
                     memory_type,
                     item_id: None,
-                    requirement: "A record of this required memory type must be present"
-                        .into(),
+                    requirement: "A record of this required memory type must be present".into(),
                     reason: MissingReason::RequiredTypeAbsent,
                 });
             }

@@ -538,7 +538,6 @@ pub struct ExactAnchorFields {
     pub checked_at: DateTime<Utc>,
 }
 
-
 /// Structured deterministic check result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -563,7 +562,6 @@ impl DeterministicCheckResult {
         self == Self::Passed
     }
 }
-
 
 /// Exactly one kind-specific payload per typed memory record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -635,9 +633,8 @@ impl TypedMemoryFields {
         }
 
         fn validate_utc_rfc3339(value: &str, field: &str) -> AdapterResult<()> {
-            let parsed = DateTime::parse_from_rfc3339(value).map_err(|_| {
-                AdapterError::Validation(format!("{field} must be RFC3339"))
-            })?;
+            let parsed = DateTime::parse_from_rfc3339(value)
+                .map_err(|_| AdapterError::Validation(format!("{field} must be RFC3339")))?;
             if parsed.offset().local_minus_utc() != 0 {
                 return Err(AdapterError::Validation(format!(
                     "{field} must use a UTC offset"
@@ -651,13 +648,8 @@ impl TypedMemoryFields {
                 required(&fields.invariant_code, "invariant_code", 128)?;
                 required(&fields.approved_by, "approved_by", 128)?;
 
-                if !matches!(
-                    fields.scope.as_str(),
-                    "global" | "repository" | "work_item"
-                ) {
-                    return Err(AdapterError::Validation(
-                        "invalid invariant scope".into(),
-                    ));
+                if !matches!(fields.scope.as_str(), "global" | "repository" | "work_item") {
+                    return Err(AdapterError::Validation("invalid invariant scope".into()));
                 }
 
                 if fields.priority != "frozen" {
@@ -696,18 +688,14 @@ impl TypedMemoryFields {
                     fields.attempt_kind.as_str(),
                     "implementation" | "fix" | "test" | "review" | "investigation"
                 ) {
-                    return Err(AdapterError::Validation(
-                        "invalid attempt_kind".into(),
-                    ));
+                    return Err(AdapterError::Validation("invalid attempt_kind".into()));
                 }
 
                 if !matches!(
                     fields.result.as_str(),
                     "succeeded" | "failed" | "inconclusive"
                 ) {
-                    return Err(AdapterError::Validation(
-                        "invalid attempt result".into(),
-                    ));
+                    return Err(AdapterError::Validation("invalid attempt result".into()));
                 }
 
                 if let Some(value) = &fields.base_sha {
@@ -727,11 +715,7 @@ impl TypedMemoryFields {
             }
             Self::AntiPattern(fields) => {
                 required(&fields.pattern_code, "pattern_code", 128)?;
-                required(
-                    &fields.recommended_response,
-                    "recommended_response",
-                    4096,
-                )?;
+                required(&fields.recommended_response, "recommended_response", 4096)?;
 
                 if fields.occurrence_count == 0 {
                     return Err(AdapterError::Validation(
@@ -765,9 +749,7 @@ impl TypedMemoryFields {
                     fields.ci_state.as_str(),
                     "unknown" | "pending" | "passed" | "failed" | "cancelled"
                 ) {
-                    return Err(AdapterError::Validation(
-                        "invalid ci_state".into(),
-                    ));
+                    return Err(AdapterError::Validation("invalid ci_state".into()));
                 }
 
                 if let Some(pr) = &fields.pr {
@@ -863,14 +845,9 @@ impl TypedMemoryRecord {
             ));
         }
 
-        let digest = self
-            .content_hash
-            .strip_prefix("sha256:")
-            .ok_or_else(|| {
-                AdapterError::Validation(
-                    "content_hash must use the sha256: prefix".into(),
-                )
-            })?;
+        let digest = self.content_hash.strip_prefix("sha256:").ok_or_else(|| {
+            AdapterError::Validation("content_hash must use the sha256: prefix".into())
+        })?;
 
         if digest.len() != 64
             || !digest
@@ -911,7 +888,10 @@ impl TypedMemoryRecord {
                 MemoryStatus::Current | MemoryStatus::Stale | MemoryStatus::Superseded
             ),
             TypedMemoryKind::DiffArtifact | TypedMemoryKind::CheckArtifact => {
-                matches!(self.status, MemoryStatus::Current | MemoryStatus::Superseded)
+                matches!(
+                    self.status,
+                    MemoryStatus::Current | MemoryStatus::Superseded
+                )
             }
         };
 
@@ -1101,9 +1081,10 @@ impl TransitionFindingRequest {
 
         if self.evidence_refs.is_empty()
             || self.evidence_refs.len() > 64
-            || self.evidence_refs.iter().any(|value| {
-                value.trim().is_empty() || value.len() > 2048
-            })
+            || self
+                .evidence_refs
+                .iter()
+                .any(|value| value.trim().is_empty() || value.len() > 2048)
         {
             return Err(AdapterError::Validation(
                 "evidence_refs must contain between 1 and 64 non-empty references".into(),
@@ -1137,9 +1118,7 @@ fn canonicalize_json(value: Value) -> Value {
 
             Value::Object(canonical)
         }
-        Value::Array(items) => {
-            Value::Array(items.into_iter().map(canonicalize_json).collect())
-        }
+        Value::Array(items) => Value::Array(items.into_iter().map(canonicalize_json).collect()),
         other => other,
     }
 }
@@ -1279,10 +1258,6 @@ impl CompiledItem {
     }
 }
 
-
-
-
-
 /// Result of deterministic context compilation.
 ///
 /// `complete` means that no required item is missing. It does not mean that
@@ -1352,50 +1327,50 @@ impl CompiledContext {
         Ok(())
     }
 
-        fn validate_reviewer_items(&self) -> AdapterResult<()> {
-            for item in &self.items {
-                if !matches!(
-                    item.memory_type,
-                    TypedMemoryKind::Invariant
-                        | TypedMemoryKind::Ruling
-                        | TypedMemoryKind::OpenFinding
-                        | TypedMemoryKind::ExactAnchor
-                        | TypedMemoryKind::DiffArtifact
-                        | TypedMemoryKind::CheckArtifact
-                ) {
-                    return Err(AdapterError::Validation(
-                        "reviewer context contains a forbidden memory kind".into(),
-                    ));
-                }
-
-                match &item.content {
-                    TypedMemoryFields::DiffArtifact(fields)
-                        if self.anchor_sha.as_deref() != Some(fields.anchor_sha.as_str()) =>
-                    {
-                        return Err(AdapterError::Validation(
-                            "reviewer diff artifact does not match the compiled anchor".into(),
-                        ));
-                    }
-                    TypedMemoryFields::CheckArtifact(fields)
-                        if self.anchor_sha.as_deref() != Some(fields.anchor_sha.as_str()) =>
-                    {
-                        return Err(AdapterError::Validation(
-                            "reviewer check artifact does not match the compiled anchor".into(),
-                        ));
-                    }
-                    TypedMemoryFields::ExactAnchor(fields)
-                        if self.anchor_sha.as_deref() != Some(fields.anchor_sha.as_str()) =>
-                    {
-                        return Err(AdapterError::Validation(
-                            "reviewer exact anchor does not match the compiled anchor".into(),
-                        ));
-                    }
-                    _ => {}
-                }
+    fn validate_reviewer_items(&self) -> AdapterResult<()> {
+        for item in &self.items {
+            if !matches!(
+                item.memory_type,
+                TypedMemoryKind::Invariant
+                    | TypedMemoryKind::Ruling
+                    | TypedMemoryKind::OpenFinding
+                    | TypedMemoryKind::ExactAnchor
+                    | TypedMemoryKind::DiffArtifact
+                    | TypedMemoryKind::CheckArtifact
+            ) {
+                return Err(AdapterError::Validation(
+                    "reviewer context contains a forbidden memory kind".into(),
+                ));
             }
 
-            Ok(())
+            match &item.content {
+                TypedMemoryFields::DiffArtifact(fields)
+                    if self.anchor_sha.as_deref() != Some(fields.anchor_sha.as_str()) =>
+                {
+                    return Err(AdapterError::Validation(
+                        "reviewer diff artifact does not match the compiled anchor".into(),
+                    ));
+                }
+                TypedMemoryFields::CheckArtifact(fields)
+                    if self.anchor_sha.as_deref() != Some(fields.anchor_sha.as_str()) =>
+                {
+                    return Err(AdapterError::Validation(
+                        "reviewer check artifact does not match the compiled anchor".into(),
+                    ));
+                }
+                TypedMemoryFields::ExactAnchor(fields)
+                    if self.anchor_sha.as_deref() != Some(fields.anchor_sha.as_str()) =>
+                {
+                    return Err(AdapterError::Validation(
+                        "reviewer exact anchor does not match the compiled anchor".into(),
+                    ));
+                }
+                _ => {}
+            }
         }
+
+        Ok(())
+    }
 }
 
 /// Reviewer-only context view retained as an additional validation boundary.
@@ -1409,10 +1384,7 @@ pub struct ReviewerContext {
 }
 
 impl ReviewerContext {
-    pub fn try_new(
-        work_item_id: String,
-        entries: Vec<TypedMemoryRecord>,
-    ) -> AdapterResult<Self> {
+    pub fn try_new(work_item_id: String, entries: Vec<TypedMemoryRecord>) -> AdapterResult<Self> {
         if work_item_id.trim().is_empty() {
             return Err(AdapterError::Validation(
                 "reviewer context requires work_item_id".into(),
@@ -1476,10 +1448,7 @@ mod tests {
         let mut entry = sample_entry();
         entry.session_id = " ".into();
 
-        assert!(matches!(
-            entry.validate(),
-            Err(AdapterError::Validation(_))
-        ));
+        assert!(matches!(entry.validate(), Err(AdapterError::Validation(_))));
     }
 
     #[test]
@@ -1487,10 +1456,7 @@ mod tests {
         let mut entry = sample_entry();
         entry.access_count = -1;
 
-        assert!(matches!(
-            entry.validate(),
-            Err(AdapterError::Validation(_))
-        ));
+        assert!(matches!(entry.validate(), Err(AdapterError::Validation(_))));
     }
 
     #[test]
@@ -1498,10 +1464,7 @@ mod tests {
         let mut entry = sample_entry();
         entry.embedding = Some(vec![0.1, f32::NAN]);
 
-        assert!(matches!(
-            entry.validate(),
-            Err(AdapterError::Validation(_))
-        ));
+        assert!(matches!(entry.validate(), Err(AdapterError::Validation(_))));
     }
 
     #[test]
@@ -1509,10 +1472,7 @@ mod tests {
         let mut entry = sample_entry();
         entry.last_accessed = entry.created_at - chrono::Duration::seconds(1);
 
-        assert!(matches!(
-            entry.validate(),
-            Err(AdapterError::Validation(_))
-        ));
+        assert!(matches!(entry.validate(), Err(AdapterError::Validation(_))));
     }
 
     #[test]
@@ -1559,10 +1519,7 @@ mod tests {
         let mut entry = sample_entry();
         entry.work_item_id = Some("  ".into());
 
-        assert!(matches!(
-            entry.validate(),
-            Err(AdapterError::Validation(_))
-        ));
+        assert!(matches!(entry.validate(), Err(AdapterError::Validation(_))));
 
         let query = Query {
             text: "Rust".into(),
@@ -1572,10 +1529,7 @@ mod tests {
             threshold: 0.5,
         };
 
-        assert!(matches!(
-            query.validate(),
-            Err(AdapterError::Validation(_))
-        ));
+        assert!(matches!(query.validate(), Err(AdapterError::Validation(_))));
     }
 
     #[test]
@@ -1784,10 +1738,7 @@ mod tests {
             role: CompileRole::Reviewer,
             max_chars: 1000,
             findings_open_only: true,
-            include_types: Some(vec![
-                TypedMemoryKind::Invariant,
-                TypedMemoryKind::Invariant,
-            ]),
+            include_types: Some(vec![TypedMemoryKind::Invariant, TypedMemoryKind::Invariant]),
             include_attempts: false,
             include_metadata: true,
             base_sha: None,
@@ -1835,90 +1786,90 @@ mod tests {
         assert!(context.validate().is_err());
     }
 
-        #[test]
-        fn missing_items_have_stable_ordering() {
-            let mut missing = [
-                MissingItem {
-                    memory_type: TypedMemoryKind::CheckArtifact,
-                    item_id: None,
-                    requirement: "check".into(),
-                    reason: MissingReason::NotFound,
-                },
-                MissingItem {
-                    memory_type: TypedMemoryKind::Invariant,
-                    item_id: Some("z-item".into()),
-                    requirement: "z item".into(),
-                    reason: MissingReason::NotFound,
-                },
-                MissingItem {
-                    memory_type: TypedMemoryKind::Invariant,
-                    item_id: Some("a-item".into()),
-                    requirement: "z requirement".into(),
-                    reason: MissingReason::NotFound,
-                },
-                MissingItem {
-                    memory_type: TypedMemoryKind::Invariant,
-                    item_id: Some("a-item".into()),
-                    requirement: "invalid artifact".into(),
-                    reason: MissingReason::InvalidArtifact,
-                },
-                MissingItem {
-                    memory_type: TypedMemoryKind::Invariant,
-                    item_id: None,
-                    requirement: "required type".into(),
-                    reason: MissingReason::RequiredTypeAbsent,
-                },
-                MissingItem {
-                    memory_type: TypedMemoryKind::Invariant,
-                    item_id: None,
-                    requirement: "not found".into(),
-                    reason: MissingReason::NotFound,
-                },
-                MissingItem {
-                    memory_type: TypedMemoryKind::Invariant,
-                    item_id: Some("a-item".into()),
-                    requirement: "a requirement".into(),
-                    reason: MissingReason::NotFound,
-                },
-                MissingItem {
-                    memory_type: TypedMemoryKind::Ruling,
-                    item_id: None,
-                    requirement: "ruling".into(),
-                    reason: MissingReason::NotFound,
-                },
-            ];
+    #[test]
+    fn missing_items_have_stable_ordering() {
+        let mut missing = [
+            MissingItem {
+                memory_type: TypedMemoryKind::CheckArtifact,
+                item_id: None,
+                requirement: "check".into(),
+                reason: MissingReason::NotFound,
+            },
+            MissingItem {
+                memory_type: TypedMemoryKind::Invariant,
+                item_id: Some("z-item".into()),
+                requirement: "z item".into(),
+                reason: MissingReason::NotFound,
+            },
+            MissingItem {
+                memory_type: TypedMemoryKind::Invariant,
+                item_id: Some("a-item".into()),
+                requirement: "z requirement".into(),
+                reason: MissingReason::NotFound,
+            },
+            MissingItem {
+                memory_type: TypedMemoryKind::Invariant,
+                item_id: Some("a-item".into()),
+                requirement: "invalid artifact".into(),
+                reason: MissingReason::InvalidArtifact,
+            },
+            MissingItem {
+                memory_type: TypedMemoryKind::Invariant,
+                item_id: None,
+                requirement: "required type".into(),
+                reason: MissingReason::RequiredTypeAbsent,
+            },
+            MissingItem {
+                memory_type: TypedMemoryKind::Invariant,
+                item_id: None,
+                requirement: "not found".into(),
+                reason: MissingReason::NotFound,
+            },
+            MissingItem {
+                memory_type: TypedMemoryKind::Invariant,
+                item_id: Some("a-item".into()),
+                requirement: "a requirement".into(),
+                reason: MissingReason::NotFound,
+            },
+            MissingItem {
+                memory_type: TypedMemoryKind::Ruling,
+                item_id: None,
+                requirement: "ruling".into(),
+                reason: MissingReason::NotFound,
+            },
+        ];
 
-            missing.sort_by_key(MissingItem::sort_key);
+        missing.sort_by_key(MissingItem::sort_key);
 
-            assert_eq!(missing.len(), 8);
+        assert_eq!(missing.len(), 8);
 
-            // memory_type ordering: Invariant, Ruling, CheckArtifact.
-            assert_eq!(missing[0].memory_type, TypedMemoryKind::Invariant);
-            assert_eq!(missing[7].memory_type, TypedMemoryKind::CheckArtifact);
-            assert_eq!(missing[6].memory_type, TypedMemoryKind::Ruling);
+        // memory_type ordering: Invariant, Ruling, CheckArtifact.
+        assert_eq!(missing[0].memory_type, TypedMemoryKind::Invariant);
+        assert_eq!(missing[7].memory_type, TypedMemoryKind::CheckArtifact);
+        assert_eq!(missing[6].memory_type, TypedMemoryKind::Ruling);
 
-            // For the same memory_type, item_id=None sorts before Some(...).
-            assert_eq!(missing[0].item_id, None);
-            assert_eq!(missing[1].item_id, None);
+        // For the same memory_type, item_id=None sorts before Some(...).
+        assert_eq!(missing[0].item_id, None);
+        assert_eq!(missing[1].item_id, None);
 
-            // For item_id=None, reason ordering precedes requirement ordering.
-            assert_eq!(missing[0].reason, MissingReason::NotFound);
-            assert_eq!(missing[0].requirement, "not found");
-            assert_eq!(missing[1].reason, MissingReason::RequiredTypeAbsent);
+        // For item_id=None, reason ordering precedes requirement ordering.
+        assert_eq!(missing[0].reason, MissingReason::NotFound);
+        assert_eq!(missing[0].requirement, "not found");
+        assert_eq!(missing[1].reason, MissingReason::RequiredTypeAbsent);
 
-            // For item_id=Some(...), item_id value sorts before reason.
-            assert_eq!(missing[2].item_id.as_deref(), Some("a-item"));
-            assert_eq!(missing[3].item_id.as_deref(), Some("a-item"));
-            assert_eq!(missing[4].item_id.as_deref(), Some("a-item"));
-            assert_eq!(missing[5].item_id.as_deref(), Some("z-item"));
+        // For item_id=Some(...), item_id value sorts before reason.
+        assert_eq!(missing[2].item_id.as_deref(), Some("a-item"));
+        assert_eq!(missing[3].item_id.as_deref(), Some("a-item"));
+        assert_eq!(missing[4].item_id.as_deref(), Some("a-item"));
+        assert_eq!(missing[5].item_id.as_deref(), Some("z-item"));
 
-            // For identical memory_type and item_id, reason then requirement sort.
-            assert_eq!(missing[2].reason, MissingReason::NotFound);
-            assert_eq!(missing[2].requirement, "a requirement");
-            assert_eq!(missing[3].reason, MissingReason::NotFound);
-            assert_eq!(missing[3].requirement, "z requirement");
-            assert_eq!(missing[4].reason, MissingReason::InvalidArtifact);
-        }
+        // For identical memory_type and item_id, reason then requirement sort.
+        assert_eq!(missing[2].reason, MissingReason::NotFound);
+        assert_eq!(missing[2].requirement, "a requirement");
+        assert_eq!(missing[3].reason, MissingReason::NotFound);
+        assert_eq!(missing[3].requirement, "z requirement");
+        assert_eq!(missing[4].reason, MissingReason::InvalidArtifact);
+    }
 
     #[test]
     fn transition_finding_rejects_forbidden_edges() {
@@ -2037,5 +1988,3 @@ impl MissingItem {
         )
     }
 }
-
-

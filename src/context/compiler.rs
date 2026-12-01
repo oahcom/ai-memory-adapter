@@ -10,11 +10,10 @@ use async_trait::async_trait;
 use chrono::DateTime;
 
 use crate::adapter::{
-    AdapterError, AdapterResult, CheckArtifactFields, CompileRole, CompiledContext,
-    CompiledItem, DiffArtifactFields, ExactAnchorFields, MemoryStatus, MissingItem,
-    MissingReason, OpenFindingFields, TypedMemoryFields, TypedMemoryKind, TypedMemoryRecord,
+    AdapterError, AdapterResult, CheckArtifactFields, CompileRole, CompiledContext, CompiledItem,
+    DiffArtifactFields, ExactAnchorFields, MemoryStatus, MissingItem, MissingReason,
+    OpenFindingFields, TypedMemoryFields, TypedMemoryKind, TypedMemoryRecord,
 };
-
 
 /// The storage query used by the compiler.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,10 +40,6 @@ pub trait TypedMemoryStore: Send + Sync {
         request: QueryTypedForCompileRequest,
     ) -> AdapterResult<QueryTypedForCompileResponse>;
 }
-
-
-
-
 
 #[derive(Debug, Clone)]
 struct Candidate {
@@ -82,7 +77,6 @@ pub async fn compile(
 ) -> AdapterResult<CompiledContext> {
     compile_at_anchor(store, work_item_id, role, None, budget_chars).await
 }
-
 
 fn is_active_record(record: &TypedMemoryRecord) -> bool {
     record.status.as_str() == "active"
@@ -142,9 +136,7 @@ fn validate_reviewer_evidence(
     let valid_diffs: Vec<&DiffArtifactFields> = records
         .iter()
         .filter_map(|record| match &record.content {
-            TypedMemoryFields::DiffArtifact(fields)
-                if valid_diff(fields, &anchor.anchor_sha) =>
-            {
+            TypedMemoryFields::DiffArtifact(fields) if valid_diff(fields, &anchor.anchor_sha) => {
                 Some(fields)
             }
             _ => None,
@@ -152,9 +144,9 @@ fn validate_reviewer_evidence(
         .collect();
 
     if valid_diffs.is_empty() {
-        let invalid = records.iter().find(|record| {
-            record.memory_type == TypedMemoryKind::DiffArtifact
-        });
+        let invalid = records
+            .iter()
+            .find(|record| record.memory_type == TypedMemoryKind::DiffArtifact);
         missing.push(MissingItem {
             memory_type: TypedMemoryKind::DiffArtifact,
             item_id: invalid.map(|record| record.memory_id.clone()),
@@ -177,14 +169,15 @@ fn validate_reviewer_evidence(
     });
 
     if !valid_check {
-        let invalid = records.iter().find(|record| {
-            record.memory_type == TypedMemoryKind::CheckArtifact
-        });
+        let invalid = records
+            .iter()
+            .find(|record| record.memory_type == TypedMemoryKind::CheckArtifact);
         missing.push(MissingItem {
             memory_type: TypedMemoryKind::CheckArtifact,
             item_id: invalid.map(|record| record.memory_id.clone()),
-            requirement: "At least one deterministic check bound to the selected diff and anchor is required"
-                .into(),
+            requirement:
+                "At least one deterministic check bound to the selected diff and anchor is required"
+                    .into(),
             reason: if invalid.is_some() {
                 MissingReason::NotDeterministic
             } else {
@@ -202,8 +195,7 @@ fn validate_reviewer_evidence(
         missing.push(MissingItem {
             memory_type: TypedMemoryKind::Invariant,
             item_id: None,
-            requirement: "Frozen specification or approved ruling records are required"
-                .into(),
+            requirement: "Frozen specification or approved ruling records are required".into(),
             reason: MissingReason::NotFound,
         });
     }
@@ -220,9 +212,7 @@ fn validate_requested_anchor_evidence(
 
     for record in records {
         match &record.content {
-            TypedMemoryFields::DiffArtifact(fields)
-                if !valid_diff(fields, &anchor.anchor_sha) =>
-            {
+            TypedMemoryFields::DiffArtifact(fields) if !valid_diff(fields, &anchor.anchor_sha) => {
                 missing.push(MissingItem {
                     memory_type: TypedMemoryKind::DiffArtifact,
                     item_id: Some(record.memory_id.clone()),
@@ -245,7 +235,6 @@ fn validate_requested_anchor_evidence(
     }
 }
 
-
 fn finding_is_open(fields: &OpenFindingFields) -> bool {
     fields.resolved_at.is_none()
         && fields
@@ -253,7 +242,6 @@ fn finding_is_open(fields: &OpenFindingFields) -> bool {
             .as_ref()
             .is_none_or(|resolution| resolution.trim().is_empty())
 }
-
 
 fn valid_check_artifact(
     fields: &CheckArtifactFields,
@@ -265,7 +253,6 @@ fn valid_check_artifact(
         && is_git_sha(&fields.subject_sha)
         && diffs.iter().any(|diff| diff.head_sha == fields.subject_sha)
 }
-
 
 fn is_git_sha(value: &str) -> bool {
     matches!(value.len(), 40 | 64)
@@ -346,7 +333,6 @@ fn valid_diff(fields: &DiffArtifactFields, anchor_sha: &str) -> bool {
         && !fields.generated_by.trim().is_empty()
         && generated_at_is_utc
 }
-
 
 fn sort_missing_items(items: &mut [MissingItem]) {
     items.sort_by_key(MissingItem::sort_key);
@@ -450,10 +436,7 @@ pub async fn compile_at_anchor(
             &mut missing_items,
         );
         projected.retain(|record| {
-            reviewer_record_is_valid(
-                record,
-                selected_anchor.as_ref().map(|(_, fields)| fields),
-            )
+            reviewer_record_is_valid(record, selected_anchor.as_ref().map(|(_, fields)| fields))
         });
     } else {
         validate_requested_anchor_evidence(
@@ -494,8 +477,7 @@ pub async fn compile_at_anchor(
             missing_items.push(MissingItem {
                 memory_type: candidate.item.memory_type,
                 item_id: Some(candidate.item.memory_id.clone()),
-                requirement: "The complete serialized memory must fit the context budget"
-                    .into(),
+                requirement: "The complete serialized memory must fit the context budget".into(),
                 reason: MissingReason::BudgetExceeded,
             });
             continue;
