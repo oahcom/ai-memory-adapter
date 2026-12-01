@@ -68,7 +68,7 @@ impl TypedMemoryKind {
             "exact_anchor" => Ok(Self::ExactAnchor),
             "frozen_spec" => Ok(Self::FrozenSpec),
             "deterministic_check_output" => Ok(Self::DeterministicCheckOutput),
-            _ => Err(invalid(format!("unsupported kind {value:?}"))),
+            _ => Err(TypedMemoryError::UnknownMemoryKind(value.to_owned())),
         }
     }
 }
@@ -139,6 +139,8 @@ pub struct TypedMemoryFilter {
 pub enum TypedMemoryError {
     #[error("INVALID_TYPED_MEMORY: {0}")]
     InvalidTypedMemory(String),
+    #[error("UNKNOWN_MEMORY_KIND: {0}")]
+    UnknownMemoryKind(String),
     #[error("INVALID_WORK_ITEM_ID: {0}")]
     InvalidWorkItemId(String),
     #[error("IDENTITY_CONFLICT: {0}")]
@@ -352,16 +354,7 @@ fn validate_envelope_metadata(memory: &StoreMemory) -> Result<(), TypedMemoryErr
         &[],
         "provenance",
     )?;
-    enum_string(
-        &provenance["source_type"],
-        "provenance.source_type",
-        &[
-            "conversation",
-            "user_instruction",
-            "execution_result",
-            "external_reference",
-        ],
-    )?;
+    string(&provenance["source_type"], "provenance.source_type")?;
     string(&provenance["source_id"], "provenance.source_id")?;
     timestamp(
         string(&provenance["captured_at"], "provenance.captured_at")?,
@@ -372,18 +365,10 @@ fn validate_envelope_metadata(memory: &StoreMemory) -> Result<(), TypedMemoryErr
 
 fn validate_payload(kind: TypedMemoryKind, payload: &Value) -> Result<(), TypedMemoryError> {
     let p = object(payload, "payload")?;
-    if !p.contains_key("scope") {
-        return Err(invalid("payload.scope is required"));
-    }
-    let scope = object(&p["scope"], "payload.scope")?;
-    exact_keys(scope, &["work_item_id", "repository"], &[], "payload.scope")?;
-    string(&scope["work_item_id"], "payload.scope.work_item_id")?;
-    string(&scope["repository"], "payload.scope.repository")?;
 
     let (required, optional): (&[&str], &[&str]) = match kind {
         TypedMemoryKind::Invariant => (
             &[
-                "scope",
                 "invariant_id",
                 "statement",
                 "severity",
@@ -395,7 +380,6 @@ fn validate_payload(kind: TypedMemoryKind, payload: &Value) -> Result<(), TypedM
         ),
         TypedMemoryKind::Ruling => (
             &[
-                "scope",
                 "ruling_id",
                 "subject",
                 "decision",
@@ -408,7 +392,6 @@ fn validate_payload(kind: TypedMemoryKind, payload: &Value) -> Result<(), TypedM
         ),
         TypedMemoryKind::OpenFinding => (
             &[
-                "scope",
                 "finding_id",
                 "severity",
                 "description",
@@ -425,7 +408,6 @@ fn validate_payload(kind: TypedMemoryKind, payload: &Value) -> Result<(), TypedM
         ),
         TypedMemoryKind::AttemptRecord => (
             &[
-                "scope",
                 "attempt_id",
                 "round",
                 "actor_role",
@@ -443,7 +425,6 @@ fn validate_payload(kind: TypedMemoryKind, payload: &Value) -> Result<(), TypedM
         ),
         TypedMemoryKind::AntiPattern => (
             &[
-                "scope",
                 "anti_pattern_id",
                 "pattern_key",
                 "description",
@@ -456,7 +437,6 @@ fn validate_payload(kind: TypedMemoryKind, payload: &Value) -> Result<(), TypedM
         ),
         TypedMemoryKind::ExactAnchor => (
             &[
-                "scope",
                 "anchor_id",
                 "repo",
                 "pr",
@@ -473,7 +453,6 @@ fn validate_payload(kind: TypedMemoryKind, payload: &Value) -> Result<(), TypedM
         ),
         TypedMemoryKind::FrozenSpec => (
             &[
-                "scope",
                 "spec_id",
                 "version",
                 "content",
@@ -485,7 +464,6 @@ fn validate_payload(kind: TypedMemoryKind, payload: &Value) -> Result<(), TypedM
         ),
         TypedMemoryKind::DeterministicCheckOutput => (
             &[
-                "scope",
                 "check_id",
                 "anchor_id",
                 "check_name",
@@ -500,9 +478,6 @@ fn validate_payload(kind: TypedMemoryKind, payload: &Value) -> Result<(), TypedM
     exact_keys(p, required, optional, "payload")?;
 
     for (key, value) in p {
-        if key == "scope" {
-            continue;
-        }
         if value.is_string() {
             string(value, &format!("payload.{key}"))?;
         }
@@ -883,10 +858,6 @@ pub fn calculate_content_hash(
     validate_scope(scope)?;
     validate_envelope_metadata(memory)?;
     validate_payload(TypedMemoryKind::parse(&memory.kind)?, &memory.payload)?;
-    let payload_scope = object(&memory.payload, "payload")?["scope"].clone();
-    if payload_scope != scope_value(scope) {
-        return Err(invalid("payload.scope differs from Store scope"));
-    }
     let preimage = content_preimage(&scope.work_item_id, &scope.repository, memory)?;
     Ok(sha256(&restricted_jcs(&preimage)?))
 }

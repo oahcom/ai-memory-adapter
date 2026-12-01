@@ -36,13 +36,8 @@ fn metadata() -> (Value, Value) {
 }
 
 fn payload(kind: &str, id: &str) -> Value {
-    let scope = json!({
-        "work_item_id": scope().work_item_id,
-        "repository": "oahcom/ai-memory-adapter"
-    });
     match kind {
         "invariant" => json!({
-            "scope": scope,
             "invariant_id": id,
             "statement": "All typed reads must be WorkItem scoped.",
             "severity": "mandatory",
@@ -51,7 +46,6 @@ fn payload(kind: &str, id: &str) -> Value {
             "supersedes": null
         }),
         "ruling" => json!({
-            "scope": scope,
             "ruling_id": id,
             "subject": "storage",
             "decision": "Use SQLite for typed storage.",
@@ -61,7 +55,6 @@ fn payload(kind: &str, id: &str) -> Value {
             "supersedes": null
         }),
         "open_finding" => json!({
-            "scope": scope,
             "finding_id": id,
             "severity": "MAJOR",
             "description": "A stale retrieval path is not scoped.",
@@ -75,7 +68,6 @@ fn payload(kind: &str, id: &str) -> Value {
             "related_anchor_ids": []
         }),
         "attempt_record" => json!({
-            "scope": scope,
             "attempt_id": id,
             "round": 1,
             "actor_role": "implementer",
@@ -90,7 +82,6 @@ fn payload(kind: &str, id: &str) -> Value {
             "summary": "The focused test run failed."
         }),
         "anti_pattern" => json!({
-            "scope": scope,
             "anti_pattern_id": id,
             "pattern_key": "retry-stale-base",
             "description": "Retrying a patch on a changed base.",
@@ -100,7 +91,6 @@ fn payload(kind: &str, id: &str) -> Value {
             "recommended_avoidance": "Rebase and rerun validation."
         }),
         "frozen_spec" => json!({
-            "scope": scope,
             "spec_id": id,
             "version": 1,
             "content": "The typed storage contract.",
@@ -109,7 +99,6 @@ fn payload(kind: &str, id: &str) -> Value {
             "authority": "coordinator"
         }),
         "deterministic_check_output" => json!({
-            "scope": scope,
             "check_id": id,
             "anchor_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
             "check_name": "cargo-test",
@@ -175,10 +164,6 @@ async fn accepts_all_eight_contract_kinds() {
 
     // ExactAnchor is generated from its six-field canonical identity input.
     let mut anchor = json!({
-        "scope": {
-            "work_item_id": scope().work_item_id,
-            "repository": "oahcom/ai-memory-adapter"
-        },
         "anchor_id": "",
         "repo": "oahcom/ai-memory-adapter",
         "pr": 300,
@@ -349,7 +334,6 @@ async fn invalid_work_item_id_is_rejected() {
     let (storage, path) = open_db("bad-work-item").await;
     let mut value = request("request-001", "invariant", "inv-001");
     value.scope.work_item_id = "WI-001".into();
-    value.memory.payload["scope"]["work_item_id"] = json!("WI-001");
     let error = storage.store_typed_memory(value).await.unwrap_err();
     assert!(error.to_string().contains("INVALID_WORK_ITEM_ID"));
     cleanup(storage, path).await;
@@ -438,12 +422,41 @@ async fn typed_listing_is_work_item_scoped_and_filtered() {
 }
 
 #[tokio::test]
-async fn unknown_kind_is_rejected() {
+async fn unknown_kind_returns_unknown_memory_kind() {
     let (storage, path) = open_db("unknown-kind").await;
     let mut value = request("request-001", "invariant", "inv-001");
     value.memory.kind = "unknown".into();
     let error = storage.store_typed_memory(value).await.unwrap_err();
+    assert!(error.to_string().contains("UNKNOWN_MEMORY_KIND"));
+    cleanup(storage, path).await;
+}
+
+#[tokio::test]
+async fn payload_scope_member_is_rejected() {
+    let value = request("request-001", "invariant", "inv-001");
+    let mut memory = value.memory;
+    memory.payload["scope"] = json!({
+        "work_item_id": value.scope.work_item_id,
+        "repository": value.scope.repository
+    });
+
+    let error = calculate_content_hash(&value.scope, &memory).unwrap_err();
     assert!(error.to_string().contains("INVALID_TYPED_MEMORY"));
+}
+
+#[tokio::test]
+async fn arbitrary_nonempty_source_type_is_accepted() {
+    let (storage, path) = open_db("arbitrary-source-type").await;
+    let mut value = request("request-001", "invariant", "inv-001");
+    value.memory.provenance["source_type"] = json!("owner_defined_future_source");
+    value.memory.content_hash = calculate_content_hash(&value.scope, &value.memory).unwrap();
+
+    storage.store_typed_memory(value).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM typed_memories")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
     cleanup(storage, path).await;
 }
 
