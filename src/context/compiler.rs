@@ -347,34 +347,6 @@ fn valid_diff(fields: &DiffArtifactFields, anchor_sha: &str) -> bool {
         && generated_at_is_utc
 }
 
-fn is_valid_check_shape(fields: &CheckArtifactFields) -> bool {
-    let result_name = fields.result.as_str();
-
-    let exit_matches = match result_name.as_deref() {
-        Some("passed") => fields.exit_code == 0,
-        Some("failed") => fields.exit_code != 0,
-        Some("skipped") | Some("error") => true,
-        _ => false,
-    };
-
-    let generated_at_is_utc = DateTime::parse_from_rfc3339(&fields.generated_at)
-        .map(|value| value.offset().local_minus_utc() == 0)
-        .unwrap_or(false);
-
-    exit_matches
-        && is_git_sha(&fields.anchor_sha)
-        && is_git_sha(&fields.subject_sha)
-        && is_sha256(&fields.command_digest)
-        && is_sha256(&fields.log_sha256)
-        && !fields.artifact_id.trim().is_empty()
-        && !fields.finding_id.trim().is_empty()
-        && !fields.work_item_id.trim().is_empty()
-        && !fields.check_id.trim().is_empty()
-        && !fields.log_ref.trim().is_empty()
-        && !fields.generated_by.trim().is_empty()
-        && generated_at_is_utc
-        && matches!(result_name.as_deref(), Some("passed"))
-}
 
 fn sort_missing_items(items: &mut [MissingItem]) {
     items.sort_by_key(MissingItem::sort_key);
@@ -567,4 +539,33 @@ pub async fn compile_at_anchor(
         included_chars,
         budget_chars,
     })
+}
+
+fn is_valid_check_shape(fields: &CheckArtifactFields) -> bool {
+    let result_name = fields.result.as_str();
+
+    let exit_matches = match result_name {
+        "passed" => fields.exit_code == 0,
+        "failed" => fields.exit_code != 0,
+        "skipped" | "error" => true,
+        _ => false,
+    };
+
+    let generated_at_is_utc = DateTime::parse_from_rfc3339(&fields.generated_at)
+        .map(|value| value.offset().local_minus_utc() == 0)
+        .unwrap_or(false);
+
+    exit_matches
+        && is_git_sha(&fields.anchor_sha)
+        && is_git_sha(&fields.subject_sha)
+        && is_sha256(&fields.command_digest)
+        && is_sha256(&fields.log_sha256)
+        && !fields.artifact_id.trim().is_empty()
+        && !fields.finding_id.trim().is_empty()
+        && !fields.work_item_id.trim().is_empty()
+        && !fields.check_id.trim().is_empty()
+        && !fields.log_ref.trim().is_empty()
+        && !fields.generated_by.trim().is_empty()
+        && generated_at_is_utc
+        && result_name == "passed"
 }
