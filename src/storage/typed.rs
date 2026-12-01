@@ -4,16 +4,15 @@
 // table. Compilation depends on `TypedMemoryStore`, not on `SqliteStorage`.
 
 use async_trait::async_trait;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::Serialize;
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::adapter::{
     AdapterError, AdapterResult, CheckArtifactFields, CompileRole, DeterministicCheckResult,
-    DiffArtifactFields, FindingState, MemoryStatus, MissingItem, MissingReason,
-    QueryTypedForCompileRequest, QueryTypedForCompileResponse, StoreTypedRequest,
-    StoreTypedResponse, TransitionFindingRequest, TransitionFindingResponse, TypedMemoryFields,
-    TypedMemoryKind, TypedMemoryRecord,
+    DiffArtifactFields, FindingState, MemoryStatus, QueryTypedForCompileRequest,
+    QueryTypedForCompileResponse, StoreTypedRequest, StoreTypedResponse, TransitionFindingRequest,
+    TransitionFindingResponse, TypedMemoryFields, TypedMemoryKind, TypedMemoryRecord,
 };
 use crate::context::compiler::TypedMemoryStore;
 
@@ -114,13 +113,6 @@ fn canonicalize(value: serde_json::Value) -> serde_json::Value {
         }
         other => other,
     }
-}
-
-fn is_sha256_hash(value: &str) -> bool {
-    value
-        .strip_prefix("sha256:")
-        .map(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .unwrap_or(false)
 }
 
 fn kind_order(kind: &TypedMemoryKind) -> u8 {
