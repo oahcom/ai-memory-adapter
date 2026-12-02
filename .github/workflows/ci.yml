@@ -25,6 +25,8 @@ jobs:
       uses: actions/setup-python@v5
       with:
         python-version: '3.12'
+    - name: Test branch protection guard
+      run: python tools/protection_guard.py --self-test
     - name: Test WorkItem scheduler
       run: python scripts/test_workitem_scheduler.py
     - name: Test read-only MA scheduler
