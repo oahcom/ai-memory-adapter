@@ -116,6 +116,8 @@ fn make_entry(
                 category,
                 Category::OlderRelevant | Category::RecentRelevant
             ),
+            "confidentiality": "public",
+            "tainted": false,
         }),
         created_at: timestamp,
         access_count: 0,
@@ -950,7 +952,7 @@ async fn store_chinese_entry(storage: &SqliteStorage, session: &str, content: &s
             work_item_id: Some("wi-chinese-retrieval".into()),
             content: content.to_string(),
             embedding: None,
-            metadata: json!({"source": "chinese-retrieval-test"}),
+            metadata: json!({"source": "chinese-retrieval-test", "confidentiality": "public", "tainted": false}),
             created_at: now,
             access_count: 0,
             last_accessed: now,

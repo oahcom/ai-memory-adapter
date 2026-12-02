@@ -34,6 +34,9 @@ pub struct StructuredPrincipal {
     principal_id: String,
     capability_id: String,
     expires_at: u64,
+    work_item_ids: BTreeSet<String>,
+    session_ids: BTreeSet<String>,
+    operations: BTreeSet<String>,
 }
 
 /// Converts a cryptographically verified capability into a role-scoped principal.
@@ -60,6 +63,9 @@ impl PrincipalAuthenticator {
             principal_id: capability.subject().to_owned(),
             capability_id: capability.capability_id().to_owned(),
             expires_at: capability.expires_at(),
+            work_item_ids: capability.work_item_ids().iter().cloned().collect(),
+            session_ids: capability.session_ids().iter().cloned().collect(),
+            operations: capability.operations().iter().cloned().collect(),
         })
     }
 
@@ -80,11 +86,34 @@ impl PrincipalAuthenticator {
         {
             return Err(AdapterError::Storage("ROLE_ISOLATION_VIOLATION".to_owned()));
         }
+        let claim_strings = |key: &str| -> AdapterResult<BTreeSet<String>> {
+            assertion
+                .claims()
+                .get(key)
+                .and_then(Value::as_array)
+                .filter(|values| !values.is_empty())
+                .map(|values| {
+                    values
+                        .iter()
+                        .map(|v| {
+                            v.as_str().map(str::to_owned).ok_or_else(|| {
+                                AdapterError::Storage("ROLE_ISOLATION_VIOLATION".to_owned())
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    Err(AdapterError::Storage("ROLE_ISOLATION_VIOLATION".to_owned()))
+                })
+        };
         Ok(StructuredPrincipal {
             role,
             principal_id: assertion.signer_identity().to_owned(),
             capability_id: assertion.digest().to_owned(),
             expires_at: assertion.expires_at().max(0) as u64,
+            work_item_ids: claim_strings("work_item_ids")?,
+            session_ids: claim_strings("session_ids")?,
+            operations: claim_strings("operations")?,
         })
     }
 }
@@ -98,6 +127,29 @@ impl StructuredPrincipal {
     }
     pub fn capability_id(&self) -> &str {
         &self.capability_id
+    }
+    pub fn permits_work_item(&self, work_item_id: &str) -> bool {
+        self.work_item_ids.contains(work_item_id)
+    }
+    pub fn permits_session(&self, session_id: &str) -> bool {
+        self.session_ids.contains(session_id)
+    }
+    pub fn permits_operation(&self, operation: &str) -> bool {
+        self.operations.contains(operation)
+    }
+    pub fn validate_scope(&self, work_item_id: &str, operation: &str) -> AdapterResult<()> {
+        self.validate(self.role)?;
+        if !self.permits_work_item(work_item_id) || !self.permits_operation(operation) {
+            return Err(AdapterError::Storage("CAPABILITY_SCOPE_DENIED".to_owned()));
+        }
+        Ok(())
+    }
+    pub fn validate_session_scope(&self, session_id: &str, operation: &str) -> AdapterResult<()> {
+        self.validate(self.role)?;
+        if !self.permits_session(session_id) || !self.permits_operation(operation) {
+            return Err(AdapterError::Storage("CAPABILITY_SCOPE_DENIED".to_owned()));
+        }
+        Ok(())
     }
     pub fn validate(&self, requested_role: AuthorRole) -> AdapterResult<()> {
         if self.expires_at <= chrono::Utc::now().timestamp().max(0) as u64
@@ -116,6 +168,9 @@ impl StructuredPrincipal {
             principal_id: "test-principal".into(),
             capability_id: "test-capability".into(),
             expires_at: u64::MAX,
+            work_item_ids: BTreeSet::from(["WI-TEST".into()]),
+            session_ids: BTreeSet::from(["test-session".into()]),
+            operations: BTreeSet::from(["memory.store".into(), "memory.retrieve".into()]),
         }
     }
     #[cfg(test)]
@@ -125,6 +180,9 @@ impl StructuredPrincipal {
             principal_id: "test-principal".into(),
             capability_id: "test-capability".into(),
             expires_at: 1,
+            work_item_ids: BTreeSet::from(["WI-TEST".into()]),
+            session_ids: BTreeSet::from(["test-session".into()]),
+            operations: BTreeSet::from(["memory.store".into(), "memory.retrieve".into()]),
         }
     }
     #[cfg(test)]
@@ -134,6 +192,9 @@ impl StructuredPrincipal {
             principal_id: String::new(),
             capability_id: String::new(),
             expires_at: 0,
+            work_item_ids: BTreeSet::new(),
+            session_ids: BTreeSet::new(),
+            operations: BTreeSet::new(),
         }
     }
 }
@@ -222,7 +283,12 @@ impl StructuredMemoryStore {
                 level: ConfidentialityLevel::Restricted,
                 permitted_principals: BTreeSet::from([principal.principal_id().to_owned()]),
                 permitted_purposes: BTreeSet::from(["memory.context.compile".to_owned()]),
-                permitted_audiences: BTreeSet::from([principal.role().as_str().to_owned()]),
+                permitted_audiences: BTreeSet::from([
+                    principal.role().as_str().to_owned(),
+                    AuthorRole::Implementer.as_str().to_owned(),
+                    AuthorRole::Coordinator.as_str().to_owned(),
+                    AuthorRole::Reviewer.as_str().to_owned(),
+                ]),
             };
             let node = ProvenanceNode {
                 provenance_node_id: uuid::Uuid::new_v4().to_string(),
@@ -387,7 +453,10 @@ impl StructuredMemoryStore {
         if work_item_id.trim().is_empty() {
             return Err(AdapterError::Storage("work_item_id is required".to_owned()));
         }
-        principal.validate(role)?;
+        principal.validate_scope(work_item_id, "memory.retrieve")?;
+        if principal.role() != role {
+            return Err(AdapterError::Storage("ROLE_ISOLATION_VIOLATION".to_owned()));
+        }
 
         // Implementer and Coordinator are scoped only by WorkItem.
         // Reviewer receives the additional contractual visibility predicate.
@@ -438,6 +507,31 @@ impl StructuredMemoryStore {
 
         for row in rows {
             let entry = decode_structured_row(&row)?;
+            let session_id = entry
+                .memory()
+                .metadata
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|session_id| !session_id.trim().is_empty())
+                .ok_or_else(|| AdapterError::Storage("CAPABILITY_SESSION_DENIED".to_owned()))?;
+            if !principal.permits_session(session_id) {
+                continue;
+            }
+            let (confidentiality, provenance) = self
+                .storage
+                .verify_engineering_memory_provenance(entry.memory())
+                .await
+                .map_err(|error| AdapterError::Storage(error.to_string()))?;
+            if !confidentiality.permits(
+                principal.principal_id(),
+                "memory.context.compile",
+                role.as_str(),
+            ) || provenance.evidence_trust_class == EvidenceTrustClass::Untrusted
+                || (role == AuthorRole::Reviewer
+                    && !provenance.evidence_trust_class.permits_reviewer_evidence())
+            {
+                continue;
+            }
 
             // Defense in depth for the Reviewer predicate. The SQL predicate
             // remains authoritative for row selection; this check prevents a
@@ -717,7 +811,11 @@ mod tests {
         let (store, path) = store().await;
         let principal = StructuredPrincipal::test_verified(AuthorRole::Implementer);
 
-        let first = execution("same-business-record", json!({}), finding());
+        let first = execution(
+            "same-business-record",
+            json!({"session_id": "test-session"}),
+            finding(),
+        );
         let mut second = first.clone();
 
         // memory_id and captured_at are excluded from content_hash.
@@ -762,6 +860,24 @@ mod tests {
             second_row.stored.content_hash
         );
         assert_eq!(first_row.stored.content_hash, first_hash);
+
+        // B07 must not collapse the same content hash when provenance identity differs.
+        let provenance_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM engineering_provenance_nodes
+             WHERE object_id IN ('same-business-record', 'different-memory-id')",
+        )
+        .fetch_one(store.storage.pool())
+        .await
+        .unwrap();
+        assert_eq!(provenance_rows, 2);
+        let distinct_provenance_ids: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT provenance_node_id) FROM engineering_provenance_nodes
+             WHERE object_id IN ('same-business-record', 'different-memory-id')",
+        )
+        .fetch_one(store.storage.pool())
+        .await
+        .unwrap();
+        assert_eq!(distinct_provenance_ids, 2);
 
         drop(store);
         let _ = fs::remove_file(path);
@@ -982,7 +1098,11 @@ mod tests {
     #[tokio::test]
     async fn reviewer_excludes_unverified_execution_but_other_roles_see_it() {
         let (store, path) = store().await;
-        let memory = execution("unverified", json!({}), finding());
+        let memory = execution(
+            "unverified",
+            json!({"session_id": "test-session"}),
+            finding(),
+        );
 
         assert!(store
             .insert(
@@ -1020,13 +1140,16 @@ mod tests {
     async fn reviewer_authored_unverified_execution_result_is_hidden_from_reviewer_only() {
         let (store, path) = store().await;
 
+        let mut public_memory = elevated_provenance_memory(
+            "reviewer-unverified",
+            EvidenceTrustClass::Observed,
+            AuthorRole::Reviewer,
+        );
+        public_memory.metadata["session_id"] = json!("test-session");
+        public_memory.metadata["verification_state"] = json!("unverified");
         assert!(store
             .insert(
-                execution(
-                    "reviewer-unverified",
-                    json!({"verification_state": "unverified"}),
-                    finding(),
-                ),
+                public_memory,
                 &StructuredPrincipal::test_verified(AuthorRole::Reviewer),
             )
             .await
@@ -1064,7 +1187,7 @@ mod tests {
             .insert(
                 execution(
                     "reviewer-verified",
-                    json!({"verification_state": "verified"}),
+                    json!({"session_id": "test-session", "verification_state": "verified"}),
                     finding(),
                 ),
                 &StructuredPrincipal::test_verified(AuthorRole::Reviewer),
@@ -1098,6 +1221,7 @@ mod tests {
                 execution(
                     "composite",
                     json!({
+                        "session_id": "test-session",
                         "composite_summary": true,
                         "verification_state": "verified"
                     }),
@@ -1156,7 +1280,11 @@ mod tests {
         for (id, data) in [("attempt", attempt), ("anti-pattern", anti_pattern)] {
             assert!(store
                 .insert(
-                    execution(id, json!({"verification_state": "verified"}), data,),
+                    execution(
+                        id,
+                        json!({"session_id": "test-session", "verification_state": "verified"}),
+                        data,
+                    ),
                     &StructuredPrincipal::test_verified(AuthorRole::Implementer),
                 )
                 .await
@@ -1184,6 +1312,126 @@ mod tests {
             .unwrap();
 
         assert!(reviewer.is_empty());
+        drop(store);
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn persisted_provenance_content_tampering_fails_closed_on_reload() {
+        let (store, path) = store().await;
+        let principal = StructuredPrincipal::test_verified(AuthorRole::Implementer);
+        assert!(store
+            .insert(
+                execution(
+                    "tampered-provenance",
+                    json!({"session_id": "test-session"}),
+                    finding(),
+                ),
+                &principal
+            )
+            .await
+            .unwrap());
+
+        sqlx::query("UPDATE engineering_provenance_nodes SET content = ? WHERE object_id = ?")
+            .bind(b"tampered bytes".as_slice())
+            .bind("tampered-provenance")
+            .execute(store.storage.pool())
+            .await
+            .unwrap();
+
+        let result = store
+            .load_for_role("WI-TEST", AuthorRole::Implementer, &principal)
+            .await;
+        assert!(result.is_err(), "tampered provenance must never reload");
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("PROVENANCE_DIGEST_MISMATCH"));
+
+        drop(store);
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn supersession_and_reverse_link_commit_atomically() {
+        let (store, path) = store().await;
+        let principal = StructuredPrincipal::test_verified(AuthorRole::Implementer);
+        assert!(store
+            .insert(
+                execution("supersession-old", json!({}), finding()),
+                &principal
+            )
+            .await
+            .unwrap());
+
+        let mut successor = execution("supersession-new", json!({}), finding());
+        successor.supersedes = Some("supersession-old".into());
+        assert!(store.insert(successor, &principal).await.unwrap());
+
+        let old_status: String = sqlx::query_scalar(
+            "SELECT status FROM engineering_memories WHERE memory_id = 'supersession-old'",
+        )
+        .fetch_one(store.storage.pool())
+        .await
+        .unwrap();
+        let successor_link: String = sqlx::query_scalar(
+            "SELECT memory_id FROM engineering_memories
+             WHERE work_item_id = 'WI-TEST' AND supersedes = 'supersession-old'",
+        )
+        .fetch_one(store.storage.pool())
+        .await
+        .unwrap();
+        assert_eq!(old_status, "superseded");
+        assert_eq!(successor_link, "supersession-new");
+
+        drop(store);
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn b07_provenance_node_id_rebinding_conflicts_without_partial_write() {
+        let (store, path) = store().await;
+        let principal = StructuredPrincipal::test_verified(AuthorRole::Implementer);
+
+        let mut first = elevated_provenance_memory(
+            "b07-rebind-first",
+            EvidenceTrustClass::Authenticated,
+            AuthorRole::Implementer,
+        );
+        let mut first_node: ProvenanceNode =
+            serde_json::from_value(first.metadata.get("provenance_node").unwrap().clone()).unwrap();
+        first_node.provenance_node_id = "b07-shared-node-id".into();
+        let first_digest = first_node.canonical_digest().unwrap();
+        first.metadata["provenance_node"] = serde_json::to_value(&first_node).unwrap();
+        first.metadata["provenance_node_digest"] = Value::String(first_digest);
+        assert!(store.insert(first, &principal).await.unwrap());
+
+        let mut second = elevated_provenance_memory(
+            "b07-rebind-second",
+            EvidenceTrustClass::Authenticated,
+            AuthorRole::Implementer,
+        );
+        let mut second_node: ProvenanceNode =
+            serde_json::from_value(second.metadata.get("provenance_node").unwrap().clone())
+                .unwrap();
+        second_node.provenance_node_id = "b07-shared-node-id".into();
+        let second_digest = second_node.canonical_digest().unwrap();
+        second.metadata["provenance_node"] = serde_json::to_value(&second_node).unwrap();
+        second.metadata["provenance_node_digest"] = Value::String(second_digest);
+
+        let result = store.insert(second, &principal).await;
+        assert!(result.is_err(), "one provenance node ID cannot be rebound");
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM engineering_memories WHERE memory_id LIKE 'b07-rebind-%'",
+        )
+        .fetch_one(store.storage.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            count, 1,
+            "conflicting provenance write must roll back atomically"
+        );
+
         drop(store);
         let _ = fs::remove_file(path);
     }
@@ -1219,6 +1467,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn load_for_role_rejects_records_from_sessions_outside_verified_scope() {
+        let (store, path) = store().await;
+        let principal = StructuredPrincipal::test_verified(AuthorRole::Implementer);
+        let memory = execution(
+            "out-of-scope-session",
+            json!({"session_id": "unauthorized-session"}),
+            finding(),
+        );
+        assert!(store.insert(memory, &principal).await.unwrap());
+        let loaded = store
+            .load_for_role("WI-TEST", AuthorRole::Implementer, &principal)
+            .await
+            .unwrap();
+        assert!(
+            loaded.is_empty(),
+            "session-scoped records must not escape the verified session set"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn load_for_role_rejects_missing_null_empty_and_non_string_sessions() {
+        for (index, metadata) in [
+            json!({}),
+            json!({"session_id": null}),
+            json!({"session_id": ""}),
+            json!({"session_id": 42}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (store, path) = store().await;
+            let principal = StructuredPrincipal::test_verified(AuthorRole::Implementer);
+            let memory = execution(&format!("malformed-session-{index}"), metadata, finding());
+            store.insert(memory, &principal).await.unwrap();
+
+            let error = store
+                .load_for_role("WI-TEST", AuthorRole::Implementer, &principal)
+                .await
+                .expect_err("malformed session metadata must fail closed");
+            assert!(matches!(
+                error,
+                AdapterError::Storage(message) if message == "CAPABILITY_SESSION_DENIED"
+            ));
+            drop(store);
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
     async fn missing_or_unverified_principal_fails_closed_and_scope_is_required() {
         let (store, path) = store().await;
 
@@ -1237,6 +1536,22 @@ mod tests {
             .await
             .is_err());
 
+        drop(store);
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn structured_read_rejects_work_item_outside_verified_capability_scope() {
+        let (store, path) = store().await;
+        let error = store
+            .load_for_role(
+                "WI-OTHER",
+                AuthorRole::Implementer,
+                &StructuredPrincipal::test_verified(AuthorRole::Implementer),
+            )
+            .await
+            .expect_err("mismatched work-item scope must fail closed");
+        assert!(error.to_string().contains("CAPABILITY_SCOPE_DENIED"));
         drop(store);
         let _ = fs::remove_file(path);
     }

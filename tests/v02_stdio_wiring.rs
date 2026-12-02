@@ -2,21 +2,28 @@
 //! receipt lookup, and capability enforcement.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
 use ai_memory_adapter::{
-    capability::{canonical_signing_bytes, Capability},
+    capability::{canonical_signing_bytes, verify_and_authenticate, Capability},
+    provenance::{
+        AuthorshipEvent, ConfidentialityLabel, ConfidentialityLevel, ContentDigest,
+        EvidenceTrustClass, ProvenanceNode,
+    },
     storage::{
-        typed_memory::{calculate_content_hash, StoreMemory, TypedScope, TypedStoreRequest},
+        typed_memory::{
+            calculate_content_hash, StoreMemory, TypedMemoryFilter, TypedScope, TypedStoreRequest,
+        },
         SqliteStorage,
     },
 };
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -51,10 +58,6 @@ struct Outcome {
     stdout: String,
     stderr: String,
     code: i32,
-}
-
-fn invoke(db: &Path, request: &Value) -> Outcome {
-    invoke_configured(db, request, None, false)
 }
 
 fn invoke_configured(
@@ -143,8 +146,8 @@ fn typed_store_request(
         schema_version: 1,
         content_hash: "0".repeat(64),
         created_by: json!({
-            "actor_id": "actor-integration-test",
-            "role": "coordinator",
+            "actor_id": "v02-integration-test",
+            "role": "implementer",
             "session_id": session_id
         }),
         provenance: json!({
@@ -212,6 +215,20 @@ fn typed_retrieve_request(
     request
 }
 
+fn store_status_request(item: &str, session: &str) -> Value {
+    json!({
+        "contract_version": "0.2",
+        "request_id": "status-request",
+        "operation": "get_store_status",
+        "payload": {
+            "work_item_id": item,
+            "session_id": session,
+            "idempotency_key": "status-key",
+            "payload_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+    })
+}
+
 fn signed_capability(role: &str, item: &str, sessions: &[&str], operations: &[&str]) -> Value {
     let mut capability = Capability {
         capability_id: format!("cap-{}", Uuid::new_v4()),
@@ -268,29 +285,43 @@ async fn database_counts(db: &Path) -> (i64, i64, i64) {
 fn v02_multi_repository_work_item_is_isolated_in_sql() {
     let db = database_path("multi-repository");
     let _cleanup = Removal(db.clone());
+    let (key_path, _key_cleanup) = key_file("multi-repository");
     let item = work_item();
+    let sessions = ["session-alpha", "session-beta"];
+    let operations = ["memory.store", "memory.retrieve"];
 
-    let alpha = response(&invoke(
-        &db,
-        &typed_store_request(
+    let alpha_request = attach_capability(
+        typed_store_request(
             "multi_repo_alpha",
             &item,
             REPO_ALPHA,
             "invariant-alpha",
             "session-alpha",
         ),
-    ));
-    let beta = response(&invoke(
-        &db,
-        &typed_store_request(
+        signed_capability("Worker", &item, &sessions, &operations),
+    );
+    let beta_request = attach_capability(
+        typed_store_request(
             "multi_repo_beta",
             &item,
             REPO_BETA,
             "invariant-beta",
             "session-beta",
         ),
+        signed_capability("Worker", &item, &sessions, &operations),
+    );
+    let alpha = response(&invoke_configured(
+        &db,
+        &alpha_request,
+        Some(&key_path),
+        true,
     ));
-
+    let beta = response(&invoke_configured(
+        &db,
+        &beta_request,
+        Some(&key_path),
+        true,
+    ));
     assert_eq!(alpha["ok"], Value::Bool(true), "{alpha}");
     assert_eq!(beta["ok"], Value::Bool(true), "{beta}");
 
@@ -302,15 +333,15 @@ fn v02_multi_repository_work_item_is_isolated_in_sql() {
         .as_str()
         .expect("beta memory_id");
 
-    let mut list = typed_retrieve_request("multi_repo_list", &item, REPO_ALPHA, None);
-    list["payload"]["filter"] = json!({
-        "kind": "invariant",
-        "verification_status": "verified",
-        "limit": 50,
-        "offset": 0
-    });
-    let listed = response(&invoke(&db, &list));
-
+    let mut list =
+        typed_retrieve_request("multi_repo_list", &item, REPO_ALPHA, Some("session-alpha"));
+    list["payload"]["filter"] =
+        json!({"kind":"invariant","verification_status":"verified","limit":50,"offset":0});
+    let list = attach_capability(
+        list,
+        signed_capability("Worker", &item, &sessions, &operations),
+    );
+    let listed = response(&invoke_configured(&db, &list, Some(&key_path), true));
     assert_eq!(listed["ok"], Value::Bool(true), "{listed}");
     assert_eq!(listed["result"]["count"], 1);
     let memories = listed["result"]["memories"]
@@ -321,11 +352,23 @@ fn v02_multi_repository_work_item_is_isolated_in_sql() {
     assert_eq!(memories[0]["repository"], REPO_ALPHA);
     assert_ne!(memories[0]["memory_id"], beta_memory_id);
 
-    let mut cross_repository_get =
-        typed_retrieve_request("multi_repo_cross_get", &item, REPO_BETA, None);
+    let mut cross_repository_get = typed_retrieve_request(
+        "multi_repo_cross_get",
+        &item,
+        REPO_BETA,
+        Some("session-alpha"),
+    );
     cross_repository_get["payload"]["memory_id"] = Value::String(alpha_memory_id);
-    let isolated = response(&invoke(&db, &cross_repository_get));
-
+    let cross_repository_get = attach_capability(
+        cross_repository_get,
+        signed_capability("Worker", &item, &sessions, &operations),
+    );
+    let isolated = response(&invoke_configured(
+        &db,
+        &cross_repository_get,
+        Some(&key_path),
+        true,
+    ));
     assert_eq!(isolated["ok"], Value::Bool(true), "{isolated}");
     assert_eq!(isolated["result"]["count"], 0);
     assert_eq!(isolated["result"]["memories"], json!([]));
@@ -335,25 +378,33 @@ fn v02_multi_repository_work_item_is_isolated_in_sql() {
 fn v02_receipt_lookup_is_scoped_to_work_item_and_repository() {
     let db = database_path("receipt-scope");
     let _cleanup = Removal(db.clone());
+    let (key_path, _key_cleanup) = key_file("receipt-scope");
     let item_a = work_item();
     let item_b = work_item();
+    let session = "receipt-session";
+    let sessions = [session];
+    let operations = ["memory.store", "memory.retrieve"];
 
-    let stored = response(&invoke(
-        &db,
-        &typed_store_request(
+    let store = attach_capability(
+        typed_store_request(
             "receipt_origin",
             &item_a,
             REPO_ALPHA,
             "receipt-invariant",
-            "receipt-session",
+            session,
         ),
-    ));
+        signed_capability("Worker", &item_a, &sessions, &operations),
+    );
+    let stored = response(&invoke_configured(&db, &store, Some(&key_path), true));
     assert_eq!(stored["ok"], Value::Bool(true), "{stored}");
 
-    let mut lookup = typed_retrieve_request("receipt_lookup", &item_a, REPO_ALPHA, None);
+    let mut lookup = typed_retrieve_request("receipt_lookup", &item_a, REPO_ALPHA, Some(session));
     lookup["payload"]["receipt_request_id"] = json!("receipt_origin");
-    let found = response(&invoke(&db, &lookup));
-
+    let lookup = attach_capability(
+        lookup,
+        signed_capability("Worker", &item_a, &sessions, &operations),
+    );
+    let found = response(&invoke_configured(&db, &lookup, Some(&key_path), true));
     assert_eq!(found["ok"], Value::Bool(true), "{found}");
     let receipt = &found["result"]["receipt"];
     assert_eq!(receipt["request_id"], "receipt_origin");
@@ -365,16 +416,36 @@ fn v02_receipt_lookup_is_scoped_to_work_item_and_repository() {
         );
     }
 
-    let mut wrong_item = typed_retrieve_request("receipt_wrong_item", &item_b, REPO_ALPHA, None);
+    let mut wrong_item =
+        typed_retrieve_request("receipt_wrong_item", &item_b, REPO_ALPHA, Some(session));
     wrong_item["payload"]["receipt_request_id"] = json!("receipt_origin");
-    let missing_item = response(&invoke(&db, &wrong_item));
-    assert_eq!(missing_item["ok"], Value::Bool(true), "{missing_item}");
-    assert_eq!(missing_item["result"]["receipt"], Value::Null);
+    let wrong_item = attach_capability(
+        wrong_item,
+        signed_capability("Worker", &item_a, &sessions, &operations),
+    );
+    assert_eq!(
+        error_code(&response(&invoke_configured(
+            &db,
+            &wrong_item,
+            Some(&key_path),
+            true
+        ))),
+        "CAPABILITY_SCOPE_DENIED"
+    );
 
     let mut wrong_repository =
-        typed_retrieve_request("receipt_wrong_repo", &item_a, REPO_BETA, None);
+        typed_retrieve_request("receipt_wrong_repo", &item_a, REPO_BETA, Some(session));
     wrong_repository["payload"]["receipt_request_id"] = json!("receipt_origin");
-    let missing_repository = response(&invoke(&db, &wrong_repository));
+    let wrong_repository = attach_capability(
+        wrong_repository,
+        signed_capability("Worker", &item_a, &sessions, &operations),
+    );
+    let missing_repository = response(&invoke_configured(
+        &db,
+        &wrong_repository,
+        Some(&key_path),
+        true,
+    ));
     assert_eq!(
         missing_repository["ok"],
         Value::Bool(true),
@@ -383,21 +454,225 @@ fn v02_receipt_lookup_is_scoped_to_work_item_and_repository() {
     assert_eq!(missing_repository["result"]["receipt"], Value::Null);
 
     let mut combined_memory_id =
-        typed_retrieve_request("receipt_with_memory_id", &item_a, REPO_ALPHA, None);
+        typed_retrieve_request("receipt_with_memory_id", &item_a, REPO_ALPHA, Some(session));
     combined_memory_id["payload"]["receipt_request_id"] = json!("receipt_origin");
     combined_memory_id["payload"]["memory_id"] = stored["result"]["memory_id"].clone();
+    let combined_memory_id = attach_capability(
+        combined_memory_id,
+        signed_capability("Worker", &item_a, &sessions, &operations),
+    );
     assert_eq!(
-        error_code(&response(&invoke(&db, &combined_memory_id))),
+        error_code(&response(&invoke_configured(
+            &db,
+            &combined_memory_id,
+            Some(&key_path),
+            true
+        ))),
         "INVALID_TYPED_MEMORY"
     );
 
     let mut combined_filter =
-        typed_retrieve_request("receipt_with_filter", &item_a, REPO_ALPHA, None);
+        typed_retrieve_request("receipt_with_filter", &item_a, REPO_ALPHA, Some(session));
     combined_filter["payload"]["receipt_request_id"] = json!("receipt_origin");
-    combined_filter["payload"]["filter"] = json!({"kind": "invariant"});
+    combined_filter["payload"]["filter"] = json!({"kind":"invariant"});
+    let combined_filter = attach_capability(
+        combined_filter,
+        signed_capability("Worker", &item_a, &sessions, &operations),
+    );
     assert_eq!(
-        error_code(&response(&invoke(&db, &combined_filter))),
+        error_code(&response(&invoke_configured(
+            &db,
+            &combined_filter,
+            Some(&key_path),
+            true
+        ))),
         "INVALID_TYPED_MEMORY"
+    );
+}
+
+#[test]
+fn v02_attempt_records_are_never_returned_by_authorized_retrieval() {
+    let db = database_path("attempt-record-isolation");
+    let _cleanup = Removal(db.clone());
+    let (key_path, _key_cleanup) = key_file("attempt-record-isolation");
+    let item = work_item();
+    let session = "attempt-session";
+    let sessions = [session];
+    let operations = ["memory.store", "memory.retrieve"];
+    let scope = TypedScope {
+        work_item_id: item.clone(),
+        repository: REPO_ALPHA.into(),
+    };
+    let mut memory = StoreMemory {
+        kind: "attempt_record".into(),
+        schema_version: 1,
+        content_hash: "0".repeat(64),
+        created_by: json!({"actor_id":"v02-integration-test","role":"implementer","session_id":session}),
+        provenance: json!({"source_type":"work_item","source_id":item,"captured_at":"2026-11-21T10:00:00Z"}),
+        verification_status: "verified".into(),
+        payload: json!({
+            "attempt_id":"attempt-isolated-001", "round":1, "actor_role":"implementer",
+            "base_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "outcome":"failed", "started_at":"2026-11-21T10:00:00Z",
+            "finished_at":"2026-11-21T10:10:00Z", "error_fingerprints":[],
+            "affected_finding_ids":[], "execution_anchor_ids":[], "summary":"isolated attempt"
+        }),
+    };
+    memory.content_hash = calculate_content_hash(&scope, &memory).expect("attempt content hash");
+    let request_id = "attempt-isolated-store";
+    let request = json!({"contract_version":"0.2","request_id":request_id,"operation":"store","payload":{"scope":scope,"memory":memory}});
+    let request = attach_capability(
+        request,
+        signed_capability("Worker", &item, &sessions, &operations),
+    );
+    let stored = response(&invoke_configured(&db, &request, Some(&key_path), true));
+    assert_eq!(stored["ok"], Value::Bool(true), "{stored}");
+    let memory_id = stored["result"]["memory_id"].as_str().expect("memory id");
+
+    let mut retrieve = typed_retrieve_request(
+        "attempt-isolated-retrieve",
+        &item,
+        REPO_ALPHA,
+        Some(session),
+    );
+    retrieve["payload"]["memory_id"] = Value::String(memory_id.to_owned());
+    let retrieve = attach_capability(
+        retrieve,
+        signed_capability("Worker", &item, &sessions, &operations),
+    );
+    let result = response(&invoke_configured(&db, &retrieve, Some(&key_path), true));
+    assert_eq!(result["ok"], Value::Bool(true), "{result}");
+    assert_eq!(result["result"]["count"], 0);
+    assert_eq!(result["result"]["memories"], json!([]));
+}
+
+#[tokio::test]
+async fn v02_provenance_ancestor_graph_is_persisted_and_verified() {
+    let db = database_path("provenance-ancestor-graph");
+    let _cleanup = Removal(db.clone());
+    let (key_path, _key_cleanup) = key_file("provenance-ancestor-graph");
+    let item = work_item();
+    let session = "provenance-session";
+    let sessions = [session];
+    let operations = ["memory.store", "memory.retrieve"];
+    let capability = signed_capability("Worker", &item, &sessions, &operations);
+    let capability_id = capability["capability_id"].as_str().unwrap().to_owned();
+    let mut request = typed_store_request(
+        "provenance-graph-store",
+        &item,
+        REPO_ALPHA,
+        "provenance-graph-invariant",
+        session,
+    );
+    let mut memory: StoreMemory =
+        serde_json::from_value(request["payload"]["memory"].clone()).unwrap();
+    let payload_bytes = serde_json::to_string(&memory.payload).unwrap().into_bytes();
+    let source_content = json!({"source":"verified ancestor bytes"});
+    let source_bytes = serde_json::to_string(&source_content).unwrap().into_bytes();
+    let digest = |bytes: &[u8]| hex::encode(sha2::Sha256::digest(bytes));
+    let label = || ConfidentialityLabel {
+        level: ConfidentialityLevel::Restricted,
+        permitted_principals: BTreeSet::from(["v02-integration-test".into()]),
+        permitted_purposes: BTreeSet::from(["memory.context.retrieve".into()]),
+        permitted_audiences: BTreeSet::from(["implementer".into(), "reviewer".into()]),
+    };
+    let source_id = "typed-source-node-1".to_owned();
+    let source_node = ProvenanceNode {
+        provenance_node_id: source_id.clone(),
+        object_id: digest(&source_bytes),
+        content_digest: ContentDigest {
+            algorithm: "SHA-256".into(),
+            value: digest(&source_bytes),
+        },
+        producer_identity: "v02-integration-test".into(),
+        producer_role: "implementer".into(),
+        created_at: "2026-12-01T00:00:00Z".into(),
+        transformation_id: "source".into(),
+        transformation_version: "1".into(),
+        source_node_ids: vec![],
+        source_node_digests: BTreeMap::new(),
+        authorship_events: vec![AuthorshipEvent {
+            event_id: "source-event-1".into(),
+            principal: "v02-integration-test".into(),
+            role: "implementer".into(),
+            occurred_at: "2026-12-01T00:00:00Z".into(),
+        }],
+        signature_or_attestation_refs: vec![capability_id.clone()],
+        confidentiality_labels: vec![label()],
+        evidence_trust_class: EvidenceTrustClass::Authenticated,
+    };
+    let source_digest = source_node.canonical_digest().unwrap();
+    let root_node = ProvenanceNode {
+        provenance_node_id: "typed-root-node-1".into(),
+        object_id: digest(&payload_bytes),
+        content_digest: ContentDigest {
+            algorithm: "SHA-256".into(),
+            value: digest(&payload_bytes),
+        },
+        producer_identity: "v02-integration-test".into(),
+        producer_role: "implementer".into(),
+        created_at: "2026-12-01T00:00:01Z".into(),
+        transformation_id: "source".into(),
+        transformation_version: "1".into(),
+        source_node_ids: vec![source_id.clone()],
+        source_node_digests: BTreeMap::from([(source_id.clone(), source_digest)]),
+        authorship_events: vec![AuthorshipEvent {
+            event_id: "root-event-1".into(),
+            principal: "v02-integration-test".into(),
+            role: "implementer".into(),
+            occurred_at: "2026-12-01T00:00:01Z".into(),
+        }],
+        signature_or_attestation_refs: vec![capability_id],
+        confidentiality_labels: vec![label()],
+        evidence_trust_class: EvidenceTrustClass::Authenticated,
+    };
+    memory.provenance["provenance_node"] = serde_json::to_value(&root_node).unwrap();
+    memory.provenance["provenance_node_digest"] = json!(root_node.canonical_digest().unwrap());
+    memory.provenance["provenance_nodes"] =
+        json!([{"provenance_node":source_node,"content":source_content}]);
+    memory.content_hash = calculate_content_hash(
+        &TypedScope {
+            work_item_id: item.clone(),
+            repository: REPO_ALPHA.into(),
+        },
+        &memory,
+    )
+    .unwrap();
+    request["payload"]["memory"] = serde_json::to_value(memory).unwrap();
+    request = attach_capability(request, capability);
+    let stored = response(&invoke_configured(&db, &request, Some(&key_path), true));
+    assert_eq!(stored["ok"], Value::Bool(true), "{stored}");
+    let memory_id = stored["result"]["memory_id"].as_str().unwrap();
+    let storage = SqliteStorage::open(&db).await.unwrap();
+    let node_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM typed_provenance_nodes")
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+    assert_eq!(node_count, 2, "root and ancestor nodes must both persist");
+    sqlx::query("UPDATE typed_provenance_nodes SET content = ? WHERE provenance_node_id = ?")
+        .bind(b"tampered ancestor".as_slice())
+        .bind(&source_id)
+        .execute(storage.pool())
+        .await
+        .unwrap();
+    drop(storage);
+    let mut retrieve = typed_retrieve_request(
+        "provenance-graph-retrieve",
+        &item,
+        REPO_ALPHA,
+        Some(session),
+    );
+    retrieve["payload"]["memory_id"] = json!(memory_id);
+    retrieve = attach_capability(
+        retrieve,
+        signed_capability("Worker", &item, &sessions, &operations),
+    );
+    let rejected = response(&invoke_configured(&db, &retrieve, Some(&key_path), true));
+    assert_eq!(
+        rejected["ok"],
+        Value::Bool(false),
+        "tampered ancestor graph must fail closed: {rejected}"
     );
 }
 
@@ -436,6 +711,33 @@ fn v02_capability_worker_and_reviewer_enforcement() {
         .expect("Worker store must return memory_id")
         .to_owned();
 
+    // A caller may have several authorized sessions, but each request is
+    // constrained to the explicitly selected session.
+    let other_session_store = attach_capability(
+        typed_store_request(
+            "cap_worker_store_other_session",
+            &item_a,
+            REPO_ALPHA,
+            "capability-worker-other-session-invariant",
+            reviewer_session,
+        ),
+        signed_capability("Worker", &item_a, &sessions, &operations),
+    );
+    let other_session_stored = response(&invoke_configured(
+        &db,
+        &other_session_store,
+        Some(&key_path),
+        true,
+    ));
+    assert_eq!(
+        other_session_stored["ok"],
+        Value::Bool(true),
+        "{other_session_stored}"
+    );
+    let other_session_memory_id = other_session_stored["result"]["memory_id"]
+        .as_str()
+        .expect("second session store must return memory_id");
+
     let worker_retrieve = attach_capability(
         typed_retrieve_request(
             "cap_worker_retrieve",
@@ -454,20 +756,24 @@ fn v02_capability_worker_and_reviewer_enforcement() {
     assert_eq!(retrieved["ok"], Value::Bool(true), "{retrieved}");
     assert_eq!(retrieved["result"]["count"], 1);
     assert_eq!(retrieved["result"]["memories"][0]["memory_id"], memory_id);
+    assert_ne!(
+        retrieved["result"]["memories"][0]["memory_id"],
+        other_session_memory_id
+    );
 
     let counts = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("runtime must build")
         .block_on(database_counts(&db));
-    assert_eq!(counts, (0, 1, 1));
+    assert_eq!(counts, (0, 2, 2));
 
     let reviewer_retrieve = attach_capability(
         typed_retrieve_request(
             "cap_reviewer_retrieve",
             &item_a,
             REPO_ALPHA,
-            Some(reviewer_session),
+            Some(worker_session),
         ),
         signed_capability("Reviewer", &item_a, &sessions, &["memory.retrieve"]),
     );
@@ -609,4 +915,242 @@ fn v02_capability_worker_and_reviewer_enforcement() {
         .expect("runtime must build")
         .block_on(database_counts(&db));
     assert_eq!(final_counts, counts);
+}
+
+#[tokio::test]
+async fn typed_authorized_reads_and_receipts_are_bound_to_the_requested_session() {
+    let db = database_path("typed-session-binding");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let session_a = "typed-session-a";
+    let session_b = "typed-session-b";
+    let sessions = [session_a, session_b];
+    let operations = ["memory.store", "memory.retrieve"];
+    let request_a = typed_store_request(
+        "typed-session-request-a",
+        &item,
+        REPO_ALPHA,
+        "typed-session-invariant-a",
+        session_a,
+    );
+    let request_b = typed_store_request(
+        "typed-session-request-b",
+        &item,
+        REPO_ALPHA,
+        "typed-session-invariant-b",
+        session_b,
+    );
+    let capability = signed_capability("Worker", &item, &sessions, &operations);
+    let verified = verify_and_authenticate(&attach_capability(request_a.clone(), capability), KEY)
+        .expect("capability authorizing both sessions must verify");
+    let parse_store = |wire: &Value| -> TypedStoreRequest {
+        serde_json::from_value(json!({
+            "request_id": wire["request_id"],
+            "scope": wire["payload"]["scope"],
+            "memory": wire["payload"]["memory"]
+        }))
+        .expect("typed store request must decode")
+    };
+
+    let storage = SqliteStorage::open(&db).await.unwrap();
+
+    let mut wrong_actor = request_a.clone();
+    wrong_actor["payload"]["memory"]["created_by"]["actor_id"] =
+        Value::String("spoofed-actor".into());
+    let actor_error = storage
+        .store_typed_memory_authorized(parse_store(&wrong_actor), &verified)
+        .await
+        .expect_err("actor identity mismatch must be rejected");
+    assert!(actor_error
+        .to_string()
+        .contains("CAPABILITY_ACTOR_BINDING_MISMATCH"));
+
+    let mut wrong_role = request_a.clone();
+    wrong_role["payload"]["memory"]["created_by"]["role"] = Value::String("reviewer".into());
+    let role_error = storage
+        .store_typed_memory_authorized(parse_store(&wrong_role), &verified)
+        .await
+        .expect_err("actor role mismatch must be rejected");
+    assert!(role_error
+        .to_string()
+        .contains("CAPABILITY_ACTOR_BINDING_MISMATCH"));
+
+    let mut invalid_graph = request_a.clone();
+    invalid_graph["request_id"] = Value::String("typed-invalid-graph-request".into());
+    invalid_graph["payload"]["memory"]["payload"]["invariant_id"] =
+        Value::String("typed-invalid-graph-invariant".into());
+    let mut invalid_memory: StoreMemory =
+        serde_json::from_value(invalid_graph["payload"]["memory"].clone()).unwrap();
+    let invalid_scope: TypedScope =
+        serde_json::from_value(invalid_graph["payload"]["scope"].clone()).unwrap();
+    invalid_memory.content_hash = calculate_content_hash(&invalid_scope, &invalid_memory).unwrap();
+    invalid_graph["payload"]["memory"] = serde_json::to_value(invalid_memory).unwrap();
+    invalid_graph["payload"]["memory"]["provenance"]["provenance_node"] =
+        json!({"malformed": true});
+    invalid_graph["payload"]["memory"]["provenance"]["provenance_node_digest"] =
+        Value::String("invalid-digest".into());
+    let graph_error = storage
+        .store_typed_memory_authorized(parse_store(&invalid_graph), &verified)
+        .await
+        .expect_err("invalid provenance graph must abort the complete store transaction");
+    assert!(
+        graph_error.to_string().contains("invalid provenance_node"),
+        "unexpected graph failure: {graph_error}"
+    );
+    let memory_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM typed_memories WHERE work_item_id = ? AND kind = 'invariant'",
+    )
+    .bind(&item)
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+    let receipt_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM store_receipts WHERE request_id = 'typed-invalid-graph-request'",
+    )
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        memory_count, 0,
+        "failed graph validation must roll back memory rows"
+    );
+    assert_eq!(
+        receipt_count, 0,
+        "failed graph validation must roll back receipt rows"
+    );
+
+    let stored_a = storage
+        .store_typed_memory_authorized(parse_store(&request_a), &verified)
+        .await
+        .unwrap();
+    let stored_b = storage
+        .store_typed_memory_authorized(parse_store(&request_b), &verified)
+        .await
+        .unwrap();
+
+    assert!(storage
+        .get_typed_memory_in_scope_authorized(
+            &item,
+            Some(REPO_ALPHA),
+            &stored_b.memory.memory_id,
+            &verified,
+            session_a,
+        )
+        .await
+        .unwrap()
+        .is_none());
+    let listed = storage
+        .list_typed_memories_in_scope_authorized(
+            &item,
+            Some(REPO_ALPHA),
+            TypedMemoryFilter::default(),
+            &verified,
+            session_a,
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].memory_id, stored_a.memory.memory_id);
+    assert!(storage
+        .get_store_receipt_in_scope_authorized(
+            &item,
+            Some(REPO_ALPHA),
+            &stored_b.receipt.request_id,
+            &verified,
+            session_a,
+        )
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn get_store_status_enforces_signed_capability_work_item_and_session_scope() {
+    let db = database_path("store-status-capability");
+    let _cleanup = Removal(db.clone());
+    let (key_path, _key_cleanup) = key_file("store-status-capability");
+    let item = work_item();
+    let other_item = work_item();
+    let session = "status-authorized-session";
+    let operations = ["memory.retrieve"];
+    let capability = signed_capability("Worker", &item, &[session], &operations);
+
+    let authorized = attach_capability(store_status_request(&item, session), capability.clone());
+    let authorized_response = response(&invoke_configured(&db, &authorized, Some(&key_path), true));
+    assert_eq!(
+        authorized_response["ok"],
+        Value::Bool(true),
+        "{authorized_response}"
+    );
+    assert_eq!(authorized_response["result"]["status"], "NOT_FOUND");
+
+    let unauthorized_work_item = attach_capability(
+        store_status_request(&other_item, session),
+        capability.clone(),
+    );
+    let denied_work_item = response(&invoke_configured(
+        &db,
+        &unauthorized_work_item,
+        Some(&key_path),
+        true,
+    ));
+    assert_eq!(error_code(&denied_work_item), "CAPABILITY_SCOPE_DENIED");
+    let denied_work_item_without_enforcement = response(&invoke_configured(
+        &db,
+        &unauthorized_work_item,
+        Some(&key_path),
+        false,
+    ));
+    assert_eq!(
+        error_code(&denied_work_item_without_enforcement),
+        "CAPABILITY_SCOPE_DENIED"
+    );
+
+    let unauthorized_session = attach_capability(
+        store_status_request(&item, "status-unauthorized-session"),
+        capability.clone(),
+    );
+    let denied_session = response(&invoke_configured(
+        &db,
+        &unauthorized_session,
+        Some(&key_path),
+        true,
+    ));
+    assert_eq!(error_code(&denied_session), "CAPABILITY_SESSION_DENIED");
+    let denied_session_without_enforcement = response(&invoke_configured(
+        &db,
+        &unauthorized_session,
+        Some(&key_path),
+        false,
+    ));
+    assert_eq!(
+        error_code(&denied_session_without_enforcement),
+        "CAPABILITY_SESSION_DENIED"
+    );
+
+    let missing = response(&invoke_configured(
+        &db,
+        &store_status_request(&item, session),
+        Some(&key_path),
+        true,
+    ));
+    assert_eq!(error_code(&missing), "CAPABILITY_MISSING");
+    assert_eq!(
+        missing["error"]["message"],
+        "get_store_status requires a verified capability"
+    );
+    let missing_without_enforcement = response(&invoke_configured(
+        &db,
+        &store_status_request(&item, session),
+        Some(&key_path),
+        false,
+    ));
+    assert_eq!(
+        error_code(&missing_without_enforcement),
+        "CAPABILITY_MISSING"
+    );
+    assert_eq!(
+        missing_without_enforcement["error"]["message"],
+        "get_store_status requires a verified capability"
+    );
 }

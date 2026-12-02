@@ -61,7 +61,7 @@ async fn seed_v01_database(path: &Path) -> String {
     .bind(&memory_id)
     .bind("legacy-session-001")
     .bind("legacy migration payload remains readable")
-    .bind(r#"{"origin":"v0.1","preserved":true}"#)
+    .bind(r#"{"origin":"v0.1","preserved":true,"confidentiality":"public","tainted":false}"#)
     .bind("2026-11-30T10:00:00Z")
     .bind("2026-11-30T10:00:00Z")
     .execute(&pool)
@@ -357,6 +357,28 @@ async fn legacy_engineering_memories_are_rejected_without_typed_promotion() {
 
     assert_eq!(rejection_count, 1);
 
+    cleanup_storage(storage, &path).await;
+}
+
+#[tokio::test]
+async fn legacy_memories_without_explicit_public_label_are_hidden_after_migration() {
+    let path = database_path("legacy-unlabelled-hidden");
+    let _memory_id = seed_v01_database(&path).await;
+    let storage = SqliteStorage::open(&path).await.unwrap();
+    sqlx::query("UPDATE memories SET metadata_json = ? WHERE session_id = ?")
+        .bind(r#"{"origin":"v0.1","preserved":true}"#)
+        .bind("legacy-session-001")
+        .execute(storage.pool())
+        .await
+        .unwrap();
+    let query = Query {
+        text: "legacy migration".into(),
+        session_id: Some("legacy-session-001".into()),
+        work_item_id: None,
+        limit: 10,
+        threshold: 0.0,
+    };
+    assert!(storage.query(&query).await.unwrap().is_empty());
     cleanup_storage(storage, &path).await;
 }
 

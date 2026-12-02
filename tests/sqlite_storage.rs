@@ -27,7 +27,7 @@ fn entry(session_id: &str, content: &str) -> MemoryEntry {
         work_item_id: None,
         content: content.into(),
         embedding: Some(vec![0.1, 0.2, 0.3]),
-        metadata: json!({"source": "integration-test"}),
+        metadata: json!({"source": "integration-test", "confidentiality": "public", "tainted": false}),
         created_at: now,
         access_count: 0,
         last_accessed: now,
@@ -531,7 +531,7 @@ async fn opening_legacy_database_adds_nullable_work_item_scope_without_losing_ro
         .bind("legacy-session")
         .bind("legacy memory remains readable")
         .bind(Option::<String>::None)
-        .bind("{}")
+        .bind(r#"{"confidentiality":"public","tainted":false}"#)
         .bind(now.to_rfc3339())
         .bind(0_i32)
         .bind(now.to_rfc3339())
@@ -1079,9 +1079,9 @@ async fn query_and_context_skip_oversized_legacy_metadata_and_embedding_without_
         .unwrap();
 
         sqlx::query(
-            "INSERT INTO memories
+            r##"INSERT INTO memories
              (id, session_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed)
-             VALUES (?, ?, ?, '[0.1,0.2]', '{}', ?, 0, ?)",
+             VALUES (?, ?, ?, '[0.1,0.2]', '{"confidentiality":"public","tainted":false}', ?, 0, ?)"##,
         )
         .bind(&valid_id)
         .bind("legacy-json-bounds")
