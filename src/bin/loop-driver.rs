@@ -25,7 +25,6 @@ use ai_memory_adapter::{
     },
 };
 
-const DEFAULT_DELIVERY_SCRIPT: &str = r"D:\code\chatgpt-session-ops\scripts\chatgpt_send.py";
 const LEDGER_TABLE: &str = "loop_driver_ledger";
 const DELIVERY_PROTOCOL_ERROR: &str = "LOOP_DRIVER_DELIVERY_PROTOCOL_INVALID";
 const DELIVERY_UNVERIFIED_ERROR: &str = "LOOP_DRIVER_DELIVERY_UNVERIFIED";
@@ -109,7 +108,11 @@ fn parse_args() -> Result<Config> {
     let mut prompt_file = None;
     let mut repo_name = None;
     let mut repo_path = None;
-    let mut delivery_cmd = OsString::from("python");
+    let mut delivery_cmd = if cfg!(windows) {
+        OsString::from("python")
+    } else {
+        OsString::from("python3")
+    };
     let mut delivery_args = Vec::new();
     let mut dry_run = false;
     let mut max_context_chars = 16_000usize;
@@ -204,6 +207,31 @@ fn required_arg(args: &mut impl Iterator<Item = OsString>, option: &str) -> Resu
         .with_context(|| format!("{option} requires a value"))
 }
 
+fn delivery_script_path() -> Result<PathBuf> {
+    let candidate = if let Some(path) = env::var_os("SO_DELIVERY_SCRIPT") {
+        PathBuf::from(path)
+    } else if let Some(root) = env::var_os("CHATGPT_SESSION_OPS_ROOT") {
+        PathBuf::from(root).join("scripts").join("chatgpt_send.py")
+    } else if cfg!(windows) {
+        env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("chatgpt-session-ops")
+            .join("scripts")
+            .join("chatgpt_send.py")
+    } else {
+        PathBuf::from("/opt/chatgpt-session-ops/scripts/chatgpt_send.py")
+    };
+
+    if !candidate.is_file() {
+        bail!(
+            "LOOP_DRIVER_DELIVERY_SCRIPT_NOT_FOUND: {} is not a file; set SO_DELIVERY_SCRIPT to the script path or CHATGPT_SESSION_OPS_ROOT to the checkout root",
+            candidate.display()
+        );
+    }
+    Ok(candidate)
+}
+
 fn authenticate_structured_principal(
     capability_value: &Value,
     key: &[u8],
@@ -291,8 +319,8 @@ fn build_plan(
         .map(|value| value.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
 
-    if config.delivery_cmd == "python" {
-        arguments.push(DEFAULT_DELIVERY_SCRIPT.to_owned());
+    if config.delivery_cmd == "python" || config.delivery_cmd == "python3" {
+        arguments.push(delivery_script_path()?.to_string_lossy().into_owned());
     }
     arguments.push("--account".to_owned());
     arguments.push(config.account.clone());
@@ -556,8 +584,8 @@ async fn execute_delivery(config: &Config, prompt: &str) -> Result<std::process:
     let mut command = Command::new(&config.delivery_cmd);
     command.args(&config.delivery_args);
 
-    if config.delivery_cmd == "python" {
-        command.arg(DEFAULT_DELIVERY_SCRIPT);
+    if config.delivery_cmd == "python" || config.delivery_cmd == "python3" {
+        command.arg(delivery_script_path()?);
     }
 
     command.arg("--account").arg(&config.account);
