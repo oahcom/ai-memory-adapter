@@ -23,7 +23,7 @@ fn memory(session_id: &str, content: &str) -> MemoryEntry {
         work_item_id: None,
         content: content.into(),
         embedding: None,
-        metadata: json!({"source": "context-injector-test"}),
+        metadata: json!({"source": "context-injector-test", "confidentiality": "public", "tainted": false}),
         created_at: now,
         access_count: 0,
         last_accessed: now,
@@ -381,7 +381,7 @@ async fn inject_escapes_control_and_record_delimiter_characters() {
 }
 
 fn with_provenance(mut entry: MemoryEntry, provenance: serde_json::Value) -> MemoryEntry {
-    entry.metadata = json!({ "_so_contract": { "provenance": provenance } });
+    entry.metadata = json!({ "confidentiality": "public", "tainted": false, "_so_contract": { "provenance": provenance } });
     entry
 }
 

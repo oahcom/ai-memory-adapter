@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use super::sqlite_permissions::{prepare_database_path, secure_database_artifacts};
 use crate::adapter::{AdapterError, AdapterResult, MemoryAdapter, MemoryEntry, Query};
-use crate::context::injector::escape_context_content;
+use crate::context::{exposure::legacy_context_metadata_is_safe, injector::escape_context_content};
+use crate::storage::structured::StructuredPrincipal;
 
 /// Result of looking up a flat v0.2 store idempotency receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -487,6 +488,84 @@ async fn initialize_schema(
         .await
         .map_err(storage_error)?;
 
+        // Provenance is normalized independently of metadata_json so B07
+        // identity/content dedup and ancestry reload verification survive
+        // storage-boundary round trips. This is not request idempotency.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS engineering_provenance_nodes (
+                provenance_node_id TEXT PRIMARY KEY NOT NULL,
+                object_id TEXT NOT NULL UNIQUE,
+                content_digest TEXT NOT NULL CHECK (
+                    length(content_digest) = 64
+                    AND content_digest NOT GLOB '*[^0-9a-f]*'
+                ),
+                canonical_digest TEXT NOT NULL CHECK (
+                    length(canonical_digest) = 64
+                    AND canonical_digest NOT GLOB '*[^0-9a-f]*'
+                ),
+                node_json TEXT NOT NULL,
+                content BLOB NOT NULL,
+                UNIQUE(provenance_node_id, content_digest)
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_engineering_provenance_content
+             ON engineering_provenance_nodes(content_digest)",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        // Backfill the normalized provenance ledger for databases created
+        // before Phase 2B. Invalid or incomplete legacy nodes are deliberately
+        // not blessed; subsequent structured reads fail closed for them.
+        let legacy_provenance_rows = sqlx::query(
+            "SELECT memory_id, content, metadata_json FROM engineering_memories
+             WHERE json_valid(metadata_json)",
+        )
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+        for row in legacy_provenance_rows {
+            let memory_id: String = row.try_get("memory_id").map_err(storage_error)?;
+            let content: String = row.try_get("content").map_err(storage_error)?;
+            let metadata_json: String = row.try_get("metadata_json").map_err(storage_error)?;
+            let Ok(metadata) = serde_json::from_str::<serde_json::Value>(&metadata_json) else {
+                continue;
+            };
+            let Some(value) = metadata.get("provenance_node") else { continue };
+            let Ok(node) = serde_json::from_value::<crate::provenance::ProvenanceNode>(value.clone()) else {
+                continue;
+            };
+            if node.object_id != memory_id || node.verify_content(content.as_bytes()).is_err() {
+                continue;
+            }
+            let Ok(canonical_digest) = node.canonical_digest() else { continue };
+            if metadata.get("provenance_node_digest").and_then(serde_json::Value::as_str)
+                != Some(canonical_digest.as_str())
+            {
+                continue;
+            }
+            sqlx::query(
+                "INSERT OR IGNORE INTO engineering_provenance_nodes (
+                    provenance_node_id, object_id, content_digest, canonical_digest,
+                    node_json, content
+                 ) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&node.provenance_node_id)
+            .bind(&node.object_id)
+            .bind(&node.content_digest.value)
+            .bind(&canonical_digest)
+            .bind(serde_json::to_string(&node).map_err(storage_error)?)
+            .bind(content.as_bytes())
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+        }
+
         // v0.2 typed-memory storage. This is independent of the v0.1 `memories`
         // table and its request-receipt mechanism.
         sqlx::query(
@@ -517,6 +596,8 @@ async fn initialize_schema(
                     verification_status IN ('unverified', 'verified', 'rejected')
                 ),
                 payload_json TEXT NOT NULL,
+                provenance_node_id TEXT,
+                provenance_node_digest TEXT,
                 UNIQUE(work_item_id, repository, kind, identity_key)
             )",
         )
@@ -1295,6 +1376,22 @@ async fn initialize_schema(
             .await
             .map_err(|error| AdapterError::Storage(error.to_string()))?;
 
+        // Additive v0.2 C/P graph migration follows the established DDL hooks.
+        // Existing rows stay unproven until an authenticated write attaches a root.
+        let typed_columns = sqlx::query("PRAGMA table_info(typed_memories)")
+            .fetch_all(&mut *connection).await.map_err(storage_error)?;
+        let has_column = |name: &str| typed_columns.iter().any(|row| row.try_get::<String, _>("name").ok().as_deref() == Some(name));
+        if !has_column("provenance_node_id") {
+            sqlx::query("ALTER TABLE typed_memories ADD COLUMN provenance_node_id TEXT")
+                .execute(&mut *connection).await.map_err(storage_error)?;
+        }
+        if !has_column("provenance_node_digest") {
+            sqlx::query("ALTER TABLE typed_memories ADD COLUMN provenance_node_digest TEXT")
+                .execute(&mut *connection).await.map_err(storage_error)?;
+        }
+        sqlx::query("CREATE TABLE IF NOT EXISTS typed_provenance_nodes (provenance_node_id TEXT PRIMARY KEY NOT NULL, canonical_digest TEXT NOT NULL, node_json TEXT NOT NULL, content BLOB NOT NULL)")
+            .execute(&mut *connection).await.map_err(storage_error)?;
+
         // Publish the MA schema version only after every schema component,
         // including BrokerStore, has been initialized successfully.
         // This statement participates in the same transaction as all DDL.
@@ -1944,6 +2041,9 @@ impl MemoryAdapter for SqliteStorage {
 
         for row in rows {
             let entry = decode_entry(&row)?;
+            if !legacy_context_metadata_is_safe(&entry.metadata) {
+                continue;
+            }
             let score = lexical_score(&query_tokens, &entry.content);
             if score >= query.threshold {
                 matches.push((score, entry));
@@ -1979,6 +2079,102 @@ impl MemoryAdapter for SqliteStorage {
         Ok(results)
     }
 
+    async fn query_authorized(
+        &self,
+        query: &Query,
+        principal: &StructuredPrincipal,
+    ) -> AdapterResult<Vec<MemoryEntry>> {
+        let work_item_id = query
+            .work_item_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| AdapterError::Storage("CAPABILITY_SCOPE_DENIED".to_owned()))?;
+        principal.validate_scope(work_item_id, "memory.retrieve")?;
+        let session_id = query
+            .session_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| AdapterError::Storage("CAPABILITY_SESSION_DENIED".to_owned()))?;
+        if !principal.permits_session(session_id) {
+            return Err(AdapterError::Storage(
+                "CAPABILITY_SESSION_DENIED".to_owned(),
+            ));
+        }
+        // Legacy MemoryEntry has no independently persisted provenance graph.
+        // Therefore even an authenticated caller receives only explicitly public
+        // records through this API; additionally constrain every row to a session
+        // explicitly carried by the verified capability.
+        let mut entries = self.query(query).await?;
+        entries.retain(|entry| principal.permits_session(&entry.session_id));
+        Ok(entries)
+    }
+
+    async fn inject_context_authorized(
+        &self,
+        session_id: &str,
+        work_item_id: &str,
+        principal: &StructuredPrincipal,
+    ) -> AdapterResult<String> {
+        principal.validate_scope(work_item_id, "memory.retrieve")?;
+        if !principal.permits_session(session_id) {
+            return Err(AdapterError::Storage(
+                "CAPABILITY_SESSION_DENIED".to_owned(),
+            ));
+        }
+        let query = Query {
+            text: String::new(),
+            session_id: Some(session_id.to_owned()),
+            work_item_id: Some(work_item_id.to_owned()),
+            limit: 10,
+            threshold: 0.0,
+        };
+        let entries = self.query_authorized(&query, principal).await?;
+        Ok(entries
+            .iter()
+            .map(|entry| {
+                format!(
+                    "[{}] {}",
+                    entry.created_at.to_rfc3339(),
+                    escape_context_content(&entry.content)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    async fn inject_work_item_authorized(
+        &self,
+        work_item_id: &str,
+        query_text: &str,
+        principal: &StructuredPrincipal,
+    ) -> AdapterResult<String> {
+        if work_item_id.trim().is_empty() || query_text.trim().is_empty() {
+            return Err(AdapterError::Validation(
+                "work_item_id and query_text must not be empty".into(),
+            ));
+        }
+        principal.validate_scope(work_item_id, "memory.retrieve")?;
+        let query = Query {
+            text: query_text.to_owned(),
+            session_id: None,
+            work_item_id: Some(work_item_id.to_owned()),
+            limit: 10,
+            threshold: 0.0,
+        };
+        let entries = self.query_authorized(&query, principal).await?;
+        Ok(entries
+            .iter()
+            .map(|entry| {
+                format!(
+                    "[{}] {}",
+                    entry.created_at.to_rfc3339(),
+                    escape_context_content(&entry.content)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
     async fn inject_context(&self, session_id: &str) -> AdapterResult<String> {
         if session_id.trim().is_empty() {
             return Err(AdapterError::Validation(
@@ -1999,6 +2195,9 @@ impl MemoryAdapter for SqliteStorage {
 
         for row in rows {
             let mut entry = decode_entry(&row)?;
+            if !legacy_context_metadata_is_safe(&entry.metadata) {
+                continue;
+            }
             record_access(&mut entry, now)?;
             sqlx::query("UPDATE memories SET access_count = ?, last_accessed = ? WHERE id = ?")
                 .bind(entry.access_count)
@@ -2276,7 +2475,7 @@ mod tests {
             work_item_id: None,
             content: content.into(),
             embedding: Some(vec![0.1, 0.2, 0.3]),
-            metadata: serde_json::json!({"source": "unit-test"}),
+            metadata: serde_json::json!({"source": "unit-test", "confidentiality_level": "public"}),
             created_at: now,
             access_count: 0,
             last_accessed: now,
@@ -2769,6 +2968,40 @@ mod tests {
     // --------------------------------------------------------
 
     #[tokio::test]
+    async fn unauthenticated_legacy_query_exposes_only_explicitly_public_records() {
+        let path = temp_db_path("legacy-public-only");
+        let storage = SqliteStorage::open(&path).await.unwrap();
+        let session = "legacy-public-only-session";
+        let mut restricted = test_entry(session, "shared needle restricted secret");
+        restricted.metadata = serde_json::json!({"confidentiality_level":"restricted"});
+        let mut unlabeled = test_entry(session, "shared needle unlabeled secret");
+        unlabeled.metadata = serde_json::json!({"source":"legacy-import"});
+        let public = test_entry(session, "shared needle explicitly public");
+        storage.store(restricted).await.unwrap();
+        storage.store(unlabeled).await.unwrap();
+        let public_id = public.id;
+        storage.store(public).await.unwrap();
+        let results = storage
+            .query(&Query {
+                text: "shared needle".into(),
+                work_item_id: None,
+                session_id: Some(session.into()),
+                limit: 10,
+                threshold: 0.0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, public_id);
+        let injected = storage.inject_context(session).await.unwrap();
+        assert!(injected.contains("explicitly public"));
+        assert!(!injected.contains("restricted secret"));
+        assert!(!injected.contains("unlabeled secret"));
+        drop(storage);
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
     async fn query_and_inject_context_update_access_statistics() {
         let path = temp_db_path("access-stats");
         let storage = SqliteStorage::open(&path).await.unwrap();
@@ -3234,7 +3467,7 @@ mod tests {
                 "legacy-session-a".to_string(),
                 "legacy migration row alpha".to_string(),
                 None,
-                r#"{"source":"legacy-a"}"#.to_string(),
+                r#"{"source":"legacy-a","confidentiality_level":"public"}"#.to_string(),
                 "2024-01-01T00:00:00.000000000Z".to_string(),
                 3_i32,
                 "2024-03-03T00:00:00.000000000Z".to_string(),
@@ -3244,7 +3477,7 @@ mod tests {
                 "legacy-session-b".to_string(),
                 "legacy migration row beta".to_string(),
                 Some("[0.125,-0.5,0.75]".to_string()),
-                r#"{"source":"legacy-b","rev":2}"#.to_string(),
+                r#"{"source":"legacy-b","rev":2,"confidentiality_level":"public"}"#.to_string(),
                 "2024-02-02T00:00:00.000000000Z".to_string(),
                 7_i32,
                 "2024-04-04T00:00:00.000000000Z".to_string(),
@@ -3482,7 +3715,7 @@ mod tests {
                 "index-session-a".to_string(),
                 "legacy index row alpha".to_string(),
                 None,
-                r#"{"source":"legacy-a"}"#.to_string(),
+                r#"{"source":"legacy-a","confidentiality_level":"public"}"#.to_string(),
                 "2024-05-05T00:00:00.000000000Z".to_string(),
                 3_i32,
                 "2024-07-07T00:00:00.000000000Z".to_string(),
@@ -3492,7 +3725,7 @@ mod tests {
                 "index-session-b".to_string(),
                 "legacy index row beta".to_string(),
                 Some("[0.125,-0.5,0.75]".to_string()),
-                r#"{"source":"legacy-b","rev":2}"#.to_string(),
+                r#"{"source":"legacy-b","rev":2,"confidentiality_level":"public"}"#.to_string(),
                 "2024-06-06T00:00:00.000000000Z".to_string(),
                 7_i32,
                 "2024-08-08T00:00:00.000000000Z".to_string(),

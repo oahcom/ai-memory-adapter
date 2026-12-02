@@ -37,6 +37,7 @@ pub struct VerifiedCapability {
     expires_at: u64,
     work_item_ids: Vec<String>,
     session_ids: Vec<String>,
+    operations: Vec<String>,
 }
 impl VerifiedCapability {
     pub fn capability_id(&self) -> &str {
@@ -56,6 +57,18 @@ impl VerifiedCapability {
     }
     pub fn permits_session(&self, session_id: &str) -> bool {
         self.session_ids.iter().any(|id| id == session_id)
+    }
+    pub fn permits_operation(&self, operation: &str) -> bool {
+        self.operations.iter().any(|allowed| allowed == operation)
+    }
+    pub fn work_item_ids(&self) -> &[String] {
+        &self.work_item_ids
+    }
+    pub fn session_ids(&self) -> &[String] {
+        &self.session_ids
+    }
+    pub fn operations(&self) -> &[String] {
+        &self.operations
     }
 }
 
@@ -250,6 +263,7 @@ pub fn verify_and_authenticate(
         expires_at: capability.expires_at,
         work_item_ids: capability.work_item_ids,
         session_ids: capability.session_ids,
+        operations: capability.operations,
     })
 }
 
@@ -268,7 +282,11 @@ pub fn verify_typed_and_authenticate(
     request: &Value,
     key: &[u8],
 ) -> Result<VerifiedCapability, CapabilityFailure> {
-    let capability = authorize_request_inner(request, key, true)?;
+    let operation = request
+        .get("operation")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let capability = authorize_request_inner(request, key, operation != "get_store_status")?;
     if !matches!(capability.role.as_str(), "Worker" | "Reviewer" | "System") {
         return Err(CapabilityFailure::new(
             "CAPABILITY_ROLE_DENIED",
@@ -282,6 +300,7 @@ pub fn verify_typed_and_authenticate(
         expires_at: capability.expires_at,
         work_item_ids: capability.work_item_ids,
         session_ids: capability.session_ids,
+        operations: capability.operations,
     })
 }
 

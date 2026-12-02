@@ -14,7 +14,7 @@ pub use super::typed_memory_v01::{
     StoredEngineeringMemory,
 };
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,14 @@ use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
-use crate::storage::SqliteStorage;
+use crate::{
+    capability::VerifiedCapability,
+    provenance::{
+        AuthorshipEvent, ConfidentialityLabel, ConfidentialityLevel, ContentDigest,
+        EvidenceTrustClass, ProvenanceGraph, ProvenanceNode, TransformationRegistry,
+    },
+    storage::SqliteStorage,
+};
 
 pub const MAX_TYPED_JSON_BYTES: usize = 256 * 1024;
 pub const MAX_TYPED_STRING_BYTES: usize = 64 * 1024;
@@ -352,9 +359,60 @@ fn validate_envelope_metadata(memory: &StoreMemory) -> Result<(), TypedMemoryErr
     exact_keys(
         provenance,
         &["source_type", "source_id", "captured_at"],
-        &[],
+        &[
+            "provenance_node",
+            "provenance_node_digest",
+            "provenance_nodes",
+        ],
         "provenance",
     )?;
+    if provenance.contains_key("provenance_node")
+        != provenance.contains_key("provenance_node_digest")
+    {
+        return Err(invalid(
+            "provenance_node and provenance_node_digest must be supplied together",
+        ));
+    }
+    if let Some(nodes) = provenance.get("provenance_nodes") {
+        let nodes = nodes
+            .as_array()
+            .ok_or_else(|| invalid("provenance_nodes must be an array"))?;
+        if nodes.len() > 256 {
+            return Err(invalid("provenance_nodes exceeds the 256-node limit"));
+        }
+        for entry in nodes {
+            let entry = object(entry, "provenance_nodes[]")?;
+            exact_keys(
+                entry,
+                &["provenance_node", "content"],
+                &[],
+                "provenance_nodes[]",
+            )?;
+            let node: ProvenanceNode = serde_json::from_value(entry["provenance_node"].clone())
+                .map_err(|error| invalid(format!("invalid provenance_nodes[] node: {error}")))?;
+            let content = encode(&entry["content"])?;
+            node.verify_content(content.as_bytes())
+                .map_err(|error| invalid(format!("invalid provenance_nodes[] content: {error}")))?;
+            node.canonical_digest()
+                .map_err(|error| invalid(format!("invalid provenance_nodes[] digest: {error}")))?;
+        }
+    }
+    if let Some(node) = provenance.get("provenance_node") {
+        let node: ProvenanceNode = serde_json::from_value(node.clone())
+            .map_err(|error| invalid(format!("invalid provenance_node: {error}")))?;
+        let digest = node
+            .canonical_digest()
+            .map_err(|error| invalid(format!("invalid provenance_node: {error}")))?;
+        if provenance
+            .get("provenance_node_digest")
+            .and_then(Value::as_str)
+            != Some(digest.as_str())
+        {
+            return Err(invalid(
+                "provenance_node_digest does not match canonical node",
+            ));
+        }
+    }
     string(&provenance["source_type"], "provenance.source_type")?;
     string(&provenance["source_id"], "provenance.source_id")?;
     timestamp(
@@ -1147,21 +1205,25 @@ impl SqliteStorage {
         }
     }
 
+    /// Unauthenticated compatibility read: public, verified, non-AttemptRecord
+    /// entries with a complete persisted C/P proof only.
     pub async fn get_typed_memory(
         &self,
         work_item_id: &str,
         memory_id: &str,
     ) -> Result<Option<TypedMemoryEnvelope>, TypedMemoryError> {
-        let row =
-            sqlx::query("SELECT * FROM typed_memories WHERE work_item_id = ? AND memory_id = ?")
-                .bind(work_item_id)
-                .bind(memory_id)
-                .fetch_optional(self.pool())
-                .await
-                .map_err(storage)?;
-        row.map(|r| decode_envelope(&r)).transpose()
+        let row = sqlx::query("SELECT * FROM typed_memories WHERE work_item_id = ? AND memory_id = ? AND kind != 'attempt_record' AND verification_status = 'verified' AND provenance_node_id IS NOT NULL")
+            .bind(work_item_id).bind(memory_id).fetch_optional(self.pool()).await.map_err(storage)?;
+        let Some(row) = row else { return Ok(None) };
+        let envelope = decode_envelope(&row)?;
+        if self.verify_typed_provenance(&envelope, None).await? {
+            Ok(Some(envelope))
+        } else {
+            Ok(None)
+        }
     }
 
+    /// Unauthenticated compatibility list: only public, verified, graph-proven records.
     pub async fn list_typed_memories(
         &self,
         work_item_id: &str,
@@ -1179,105 +1241,396 @@ impl SqliteStorage {
         if limit > 100 {
             return Err(invalid("limit must not exceed 100"));
         }
-        let rows = sqlx::query(
-            "SELECT * FROM typed_memories
-             WHERE work_item_id = ?
-               AND (? IS NULL OR kind = ?)
-               AND (? IS NULL OR verification_status = ?)
-             ORDER BY created_at DESC, memory_id ASC LIMIT ? OFFSET ?",
-        )
-        .bind(work_item_id)
-        .bind(filter.kind.as_deref())
-        .bind(filter.kind.as_deref())
-        .bind(filter.verification_status.as_deref())
-        .bind(filter.verification_status.as_deref())
-        .bind(limit as i64)
-        .bind(filter.offset as i64)
-        .fetch_all(self.pool())
-        .await
-        .map_err(storage)?;
-        rows.iter().map(decode_envelope).collect()
+        let rows = sqlx::query("SELECT * FROM typed_memories WHERE work_item_id = ? AND (? IS NULL OR kind = ?) AND (? IS NULL OR verification_status = ?) AND kind != 'attempt_record' AND verification_status = 'verified' AND provenance_node_id IS NOT NULL ORDER BY created_at DESC, memory_id ASC LIMIT ? OFFSET ?")
+            .bind(work_item_id).bind(filter.kind.as_deref()).bind(filter.kind.as_deref()).bind(filter.verification_status.as_deref()).bind(filter.verification_status.as_deref()).bind(limit as i64).bind(filter.offset as i64).fetch_all(self.pool()).await.map_err(storage)?;
+        let mut exposed = Vec::new();
+        for row in rows {
+            let envelope = decode_envelope(&row)?;
+            if self.verify_typed_provenance(&envelope, None).await? {
+                exposed.push(envelope);
+            }
+        }
+        Ok(exposed)
     }
 
-    pub async fn get_store_receipt(
+    /// Store through the unchanged v0.2 receipt/dedup path, then attach an
+    /// authenticated C/P root. Until the root is committed, the record is not exposable.
+    pub async fn store_typed_memory_authorized(
         &self,
-        request_id: &str,
-    ) -> Result<Option<StoreReceipt>, TypedMemoryError> {
-        let row = sqlx::query(
-            "SELECT request_id, request_digest, scope_key, memory_id, created_at
-             FROM store_receipts WHERE request_id = ?",
-        )
-        .bind(request_id)
-        .fetch_optional(self.pool())
-        .await
-        .map_err(storage)?;
-        row.map(|row| decode_receipt(&row)).transpose()
+        request: TypedStoreRequest,
+        principal: &VerifiedCapability,
+    ) -> Result<StoredTypedMemory, TypedMemoryError> {
+        if !principal.permits_work_item(&request.scope.work_item_id)
+            || !principal.permits_operation("memory.store")
+        {
+            return Err(invalid("CAPABILITY_SCOPE_DENIED"));
+        }
+        let session_id = request
+            .memory
+            .created_by
+            .get("session_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("CAPABILITY_SESSION_DENIED"))?;
+        if !principal.permits_session(session_id) {
+            return Err(invalid("CAPABILITY_SESSION_DENIED"));
+        }
+        let supplied_node = request.memory.provenance.get("provenance_node").cloned();
+        let supplied_nodes = request.memory.provenance.get("provenance_nodes").cloned();
+        let supplied_digest = request
+            .memory
+            .provenance
+            .get("provenance_node_digest")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let stored = self.store_typed_memory(request).await?;
+        let existing_root: Option<String> =
+            sqlx::query_scalar("SELECT provenance_node_id FROM typed_memories WHERE memory_id = ?")
+                .bind(&stored.memory.memory_id)
+                .fetch_one(self.pool())
+                .await
+                .map_err(storage)?;
+        if existing_root.is_some() {
+            if self
+                .verify_typed_provenance(&stored.memory, Some(principal))
+                .await?
+            {
+                return Ok(stored);
+            }
+            return Err(invalid("PROVENANCE_EXISTING_BINDING_INVALID"));
+        }
+        let content = encode(&stored.memory.payload)?.into_bytes();
+        let role = match principal.role() {
+            "Worker" => "implementer",
+            "Reviewer" => "reviewer",
+            "System" => "system",
+            _ => return Err(invalid("CAPABILITY_ROLE_DENIED")),
+        };
+        let node = if let Some(value) = supplied_node {
+            let node: ProvenanceNode = serde_json::from_value(value)
+                .map_err(|error| TypedMemoryError::Serialization(error.to_string()))?;
+            if node.producer_identity != principal.subject()
+                || node.producer_role != role
+                || matches!(
+                    node.evidence_trust_class,
+                    EvidenceTrustClass::IndependentlyVerified | EvidenceTrustClass::Frozen
+                )
+                || !node
+                    .signature_or_attestation_refs
+                    .iter()
+                    .any(|reference| reference == principal.capability_id())
+                || node.object_id != sha256(&content)
+                || supplied_digest.as_deref()
+                    != Some(
+                        node.canonical_digest()
+                            .map_err(|e| invalid(e.to_string()))?
+                            .as_str(),
+                    )
+            {
+                return Err(invalid("PROVENANCE_CAPABILITY_BINDING_MISMATCH"));
+            }
+            node.verify_content(&content)
+                .map_err(|error| invalid(format!("PROVENANCE_CONTENT_MISMATCH: {error}")))?;
+            node
+        } else {
+            ProvenanceNode {
+                provenance_node_id: Uuid::new_v4().to_string(),
+                object_id: sha256(&content),
+                content_digest: ContentDigest {
+                    algorithm: "SHA-256".into(),
+                    value: sha256(&content),
+                },
+                producer_identity: principal.subject().to_owned(),
+                producer_role: role.into(),
+                created_at: Utc::now().to_rfc3339(),
+                transformation_id: "source".into(),
+                transformation_version: "1".into(),
+                source_node_ids: Vec::new(),
+                source_node_digests: BTreeMap::new(),
+                authorship_events: vec![AuthorshipEvent {
+                    event_id: Uuid::new_v4().to_string(),
+                    principal: principal.subject().to_owned(),
+                    role: role.into(),
+                    occurred_at: Utc::now().to_rfc3339(),
+                }],
+                signature_or_attestation_refs: vec![principal.capability_id().to_owned()],
+                confidentiality_labels: vec![ConfidentialityLabel {
+                    level: ConfidentialityLevel::Restricted,
+                    permitted_principals: BTreeSet::from([principal.subject().to_owned()]),
+                    permitted_purposes: BTreeSet::from(["memory.context.retrieve".into()]),
+                    permitted_audiences: BTreeSet::from([role.into(), "reviewer".into()]),
+                }],
+                evidence_trust_class: EvidenceTrustClass::Authenticated,
+            }
+        };
+        let digest = node
+            .canonical_digest()
+            .map_err(|e| TypedMemoryError::Serialization(e.to_string()))?;
+        let mut tx = self.pool().begin().await.map_err(storage)?;
+        if let Some(nodes) = supplied_nodes.and_then(|value| value.as_array().cloned()) {
+            for entry in nodes {
+                let ancestor: ProvenanceNode =
+                    serde_json::from_value(entry["provenance_node"].clone())
+                        .map_err(|error| TypedMemoryError::Serialization(error.to_string()))?;
+                let ancestor_content = encode(&entry["content"])?.into_bytes();
+                ancestor
+                    .verify_content(&ancestor_content)
+                    .map_err(|error| {
+                        invalid(format!("PROVENANCE_ANCESTOR_CONTENT_MISMATCH: {error}"))
+                    })?;
+                if matches!(
+                    ancestor.evidence_trust_class,
+                    EvidenceTrustClass::IndependentlyVerified | EvidenceTrustClass::Frozen
+                ) || (ancestor.evidence_trust_class == EvidenceTrustClass::Authenticated
+                    && (ancestor.producer_identity != principal.subject()
+                        || !ancestor
+                            .signature_or_attestation_refs
+                            .iter()
+                            .any(|reference| reference == principal.capability_id())))
+                {
+                    return Err(invalid("PROVENANCE_ANCESTOR_TRUST_NOT_AUTHENTICATED"));
+                }
+                let ancestor_digest = ancestor
+                    .canonical_digest()
+                    .map_err(|error| invalid(error.to_string()))?;
+                let ancestor_json = encode(
+                    &serde_json::to_value(&ancestor)
+                        .map_err(|error| TypedMemoryError::Serialization(error.to_string()))?,
+                )?;
+                sqlx::query("INSERT INTO typed_provenance_nodes (provenance_node_id, canonical_digest, node_json, content) VALUES (?, ?, ?, ?) ON CONFLICT(provenance_node_id) DO NOTHING")
+                    .bind(&ancestor.provenance_node_id).bind(&ancestor_digest).bind(&ancestor_json).bind(&ancestor_content)
+                    .execute(&mut *tx).await.map_err(storage)?;
+                let persisted: (String, String, Vec<u8>) = sqlx::query_as("SELECT canonical_digest, node_json, content FROM typed_provenance_nodes WHERE provenance_node_id = ?")
+                    .bind(&ancestor.provenance_node_id).fetch_one(&mut *tx).await.map_err(storage)?;
+                if persisted.0 != ancestor_digest
+                    || persisted.1 != ancestor_json
+                    || persisted.2 != ancestor_content
+                {
+                    return Err(invalid("PROVENANCE_NODE_ID_REBINDING"));
+                }
+            }
+        }
+
+        sqlx::query("INSERT INTO typed_provenance_nodes (provenance_node_id, canonical_digest, node_json, content) VALUES (?, ?, ?, ?) ON CONFLICT(provenance_node_id) DO NOTHING")
+            .bind(&node.provenance_node_id).bind(&digest).bind(encode(&serde_json::to_value(&node).map_err(|e| TypedMemoryError::Serialization(e.to_string()))?)?).bind(&content).execute(&mut *tx).await.map_err(storage)?;
+        let persisted: (String, String) = sqlx::query_as("SELECT canonical_digest, node_json FROM typed_provenance_nodes WHERE provenance_node_id = ?")
+            .bind(&node.provenance_node_id).fetch_one(&mut *tx).await.map_err(storage)?;
+        if persisted.0 != digest
+            || persisted.1
+                != encode(
+                    &serde_json::to_value(&node)
+                        .map_err(|e| TypedMemoryError::Serialization(e.to_string()))?,
+                )?
+        {
+            return Err(invalid("PROVENANCE_NODE_ID_REBINDING"));
+        }
+        let updated = sqlx::query("UPDATE typed_memories SET provenance_node_id = ?, provenance_node_digest = ? WHERE memory_id = ? AND provenance_node_id IS NULL")
+            .bind(&node.provenance_node_id).bind(&digest).bind(&stored.memory.memory_id).execute(&mut *tx).await.map_err(storage)?;
+        if updated.rows_affected() != 1 {
+            return Err(invalid("PROVENANCE_LEAF_BINDING_CONFLICT"));
+        }
+        tx.commit().await.map_err(storage)?;
+        match self
+            .verify_typed_provenance(&stored.memory, Some(principal))
+            .await
+        {
+            Ok(true) => Ok(stored),
+            Ok(false) | Err(_) => {
+                sqlx::query("UPDATE typed_memories SET provenance_node_id = NULL, provenance_node_digest = NULL WHERE memory_id = ?")
+                    .bind(&stored.memory.memory_id).execute(self.pool()).await.map_err(storage)?;
+                Err(invalid("PROVENANCE_GRAPH_VERIFICATION_FAILED"))
+            }
+        }
     }
 
-    pub async fn get_typed_memory_in_scope(
+    fn authorize_typed_read(
+        capability: &VerifiedCapability,
+        work_item_id: &str,
+        session_id: &str,
+    ) -> Result<(), TypedMemoryError> {
+        if !capability.permits_work_item(work_item_id)
+            || !capability.permits_session(session_id)
+            || !capability.permits_operation("memory.retrieve")
+        {
+            return Err(TypedMemoryError::InvalidTypedMemory(
+                "CAPABILITY_SCOPE_DENIED".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn verify_typed_provenance(
+        &self,
+        envelope: &TypedMemoryEnvelope,
+        principal: Option<&VerifiedCapability>,
+    ) -> Result<bool, TypedMemoryError> {
+        let leaf_row = sqlx::query("SELECT provenance_node_id, provenance_node_digest FROM typed_memories WHERE memory_id = ?")
+            .bind(&envelope.memory_id).fetch_one(self.pool()).await.map_err(storage)?;
+        let leaf_id: Option<String> = leaf_row.try_get("provenance_node_id").map_err(storage)?;
+        let leaf_digest: Option<String> = leaf_row
+            .try_get("provenance_node_digest")
+            .map_err(storage)?;
+        let (Some(leaf_id), Some(leaf_digest)) = (leaf_id, leaf_digest) else {
+            return Ok(false);
+        };
+        let mut pending = vec![leaf_id.clone()];
+        let mut visited = BTreeSet::new();
+        let mut graph = ProvenanceGraph::default();
+        let mut contents = BTreeMap::new();
+        let mut found_leaf = false;
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            let row = sqlx::query("SELECT provenance_node_id, canonical_digest, node_json, content FROM typed_provenance_nodes WHERE provenance_node_id = ?")
+                .bind(&id).fetch_optional(self.pool()).await.map_err(storage)?;
+            let Some(row) = row else {
+                return Err(invalid("PROVENANCE_SOURCE_NODE_MISSING"));
+            };
+            let persisted_id: String = row.try_get("provenance_node_id").map_err(storage)?;
+            let digest: String = row.try_get("canonical_digest").map_err(storage)?;
+            let json: String = row.try_get("node_json").map_err(storage)?;
+            let content: Vec<u8> = row.try_get("content").map_err(storage)?;
+            let node: ProvenanceNode = serde_json::from_str(&json)
+                .map_err(|error| TypedMemoryError::Serialization(error.to_string()))?;
+            if node.provenance_node_id != persisted_id
+                || node.provenance_node_id != id
+                || node
+                    .canonical_digest()
+                    .map_err(|error| invalid(error.to_string()))?
+                    != digest
+            {
+                return Err(invalid("PROVENANCE_PERSISTED_BINDING_MISMATCH"));
+            }
+            node.verify_content(&content)
+                .map_err(|error| invalid(format!("PROVENANCE_CONTENT_MISMATCH: {error}")))?;
+            if id == leaf_id {
+                if digest != leaf_digest
+                    || node.object_id != sha256(&encode(&envelope.payload)?.into_bytes())
+                    || content != encode(&envelope.payload)?.into_bytes()
+                {
+                    return Err(invalid("PROVENANCE_PERSISTED_LEAF_MISMATCH"));
+                }
+                found_leaf = true;
+            }
+            pending.extend(node.source_node_ids.iter().cloned());
+            contents.insert(id, content);
+            graph
+                .insert(node)
+                .map_err(|error| invalid(format!("PROVENANCE_GRAPH_INVALID: {error}")))?;
+        }
+        if !found_leaf {
+            return Ok(false);
+        }
+        let registry =
+            TransformationRegistry::standard().map_err(|error| invalid(error.to_string()))?;
+        let (confidentiality, provenance) = graph
+            .verify_object_with_contents(&leaf_id, &contents, &registry)
+            .map_err(|error| invalid(format!("PROVENANCE_RELOAD_VERIFICATION_FAILED: {error}")))?;
+        if provenance.evidence_trust_class == EvidenceTrustClass::Untrusted {
+            return Ok(false);
+        }
+        if let Some(cap) = principal {
+            let audience = match cap.role() {
+                "Worker" => "implementer",
+                "Reviewer" => "reviewer",
+                "System" => "system",
+                _ => return Ok(false),
+            };
+            if !confidentiality.permits(cap.subject(), "memory.context.retrieve", audience) {
+                return Ok(false);
+            }
+            if audience == "reviewer"
+                && !provenance.evidence_trust_class.permits_reviewer_evidence()
+            {
+                return Ok(false);
+            }
+        } else if confidentiality.level != ConfidentialityLevel::Public {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    pub async fn get_typed_memory_in_scope_authorized(
         &self,
         work_item_id: &str,
         repository: Option<&str>,
         memory_id: &str,
+        capability: &VerifiedCapability,
+        session_id: &str,
     ) -> Result<Option<TypedMemoryEnvelope>, TypedMemoryError> {
-        let row = sqlx::query(
-            "SELECT * FROM typed_memories
-             WHERE work_item_id = ?
-               AND (? IS NULL OR repository = ?)
-               AND memory_id = ?",
-        )
-        .bind(work_item_id)
-        .bind(repository)
-        .bind(repository)
-        .bind(memory_id)
-        .fetch_optional(self.pool())
-        .await
-        .map_err(storage)?;
-        row.map(|r| decode_envelope(&r)).transpose()
+        Self::authorize_typed_read(capability, work_item_id, session_id)?;
+        let row = sqlx::query("SELECT * FROM typed_memories WHERE work_item_id = ? AND (? IS NULL OR repository = ?) AND memory_id = ? AND kind != 'attempt_record' AND verification_status = 'verified' AND provenance_node_id IS NOT NULL")
+            .bind(work_item_id).bind(repository).bind(repository).bind(memory_id).fetch_optional(self.pool()).await.map_err(storage)?;
+        let memory = row.map(|row| decode_envelope(&row)).transpose()?;
+        if let Some(envelope) = memory {
+            if self
+                .verify_typed_provenance(&envelope, Some(capability))
+                .await?
+            {
+                Ok(Some(envelope))
+            } else {
+                Ok(None)
+            }
+        } else {
+            Ok(None)
+        }
     }
 
-    pub async fn list_typed_memories_in_scope(
+    pub async fn list_typed_memories_in_scope_authorized(
         &self,
         work_item_id: &str,
         repository: Option<&str>,
         filter: TypedMemoryFilter,
+        capability: &VerifiedCapability,
+        session_id: &str,
     ) -> Result<Vec<TypedMemoryEnvelope>, TypedMemoryError> {
-        if let Some(kind) = &filter.kind {
-            TypedMemoryKind::parse(kind)?;
-        }
-        if let Some(status) = &filter.verification_status {
-            if !["unverified", "verified", "rejected"].contains(&status.as_str()) {
-                return Err(invalid("invalid verification_status filter"));
-            }
-        }
+        Self::authorize_typed_read(capability, work_item_id, session_id)?;
         let limit = if filter.limit == 0 { 50 } else { filter.limit };
         if limit > 100 {
             return Err(invalid("limit must not exceed 100"));
         }
-        let rows = sqlx::query(
-            "SELECT * FROM typed_memories
-             WHERE work_item_id = ?
-               AND (? IS NULL OR repository = ?)
-               AND (? IS NULL OR kind = ?)
-               AND (? IS NULL OR verification_status = ?)
-             ORDER BY created_at DESC, memory_id ASC LIMIT ? OFFSET ?",
-        )
-        .bind(work_item_id)
-        .bind(repository)
-        .bind(repository)
-        .bind(filter.kind.as_deref())
-        .bind(filter.kind.as_deref())
-        .bind(filter.verification_status.as_deref())
-        .bind(filter.verification_status.as_deref())
-        .bind(limit as i64)
-        .bind(filter.offset as i64)
-        .fetch_all(self.pool())
-        .await
-        .map_err(storage)?;
-        rows.iter().map(decode_envelope).collect()
+        let rows = sqlx::query("SELECT * FROM typed_memories WHERE work_item_id = ? AND (? IS NULL OR repository = ?) AND (? IS NULL OR kind = ?) AND (? IS NULL OR verification_status = ?) AND kind != 'attempt_record' AND verification_status = 'verified' AND provenance_node_id IS NOT NULL ORDER BY created_at DESC, memory_id ASC LIMIT ? OFFSET ?")
+            .bind(work_item_id).bind(repository).bind(repository).bind(filter.kind.as_deref()).bind(filter.kind.as_deref()).bind(filter.verification_status.as_deref()).bind(filter.verification_status.as_deref()).bind(limit as i64).bind(filter.offset as i64).fetch_all(self.pool()).await.map_err(storage)?;
+        let candidates = rows
+            .iter()
+            .map(decode_envelope)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut exposed = Vec::with_capacity(candidates.len());
+        for envelope in candidates {
+            if self
+                .verify_typed_provenance(&envelope, Some(capability))
+                .await?
+            {
+                exposed.push(envelope);
+            }
+        }
+        Ok(exposed)
     }
 
-    pub async fn get_store_receipt_in_scope(
+    /// Read-only idempotency receipt lookup; does not expose memory content.
+    pub async fn get_store_receipt(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<StoreReceipt>, TypedMemoryError> {
+        let row = sqlx::query("SELECT request_id, request_digest, scope_key, memory_id, created_at FROM store_receipts WHERE request_id = ?")
+            .bind(request_id).fetch_optional(self.pool()).await.map_err(storage)?;
+        row.map(|row| decode_receipt(&row)).transpose()
+    }
+
+    pub async fn get_store_receipt_in_scope_authorized(
+        &self,
+        work_item_id: &str,
+        repository: Option<&str>,
+        request_id: &str,
+        capability: &VerifiedCapability,
+        session_id: &str,
+    ) -> Result<Option<StoreReceipt>, TypedMemoryError> {
+        Self::authorize_typed_read(capability, work_item_id, session_id)?;
+        self.get_store_receipt_in_scope(work_item_id, repository, request_id)
+            .await
+    }
+
+    async fn get_store_receipt_in_scope(
         &self,
         work_item_id: &str,
         repository: Option<&str>,

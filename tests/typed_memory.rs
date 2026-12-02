@@ -477,8 +477,10 @@ async fn typed_listing_is_work_item_scoped_and_filtered() {
         )
         .await
         .unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].kind, "invariant");
+    assert!(
+        rows.is_empty(),
+        "records without a persisted C/P proof must not be exposed by unauthenticated listing"
+    );
     cleanup(storage, path).await;
 }
 
@@ -528,6 +530,30 @@ async fn duplicate_string_array_values_are_rejected() {
     value.memory.payload["affected_finding_ids"] = json!(["finding-1", "finding-1"]);
     let error = calculate_content_hash(&value.scope, &value.memory).unwrap_err();
     assert!(error.to_string().contains("INVALID_TYPED_MEMORY"));
+    cleanup(storage, path).await;
+}
+
+#[tokio::test]
+async fn typed_provenance_node_id_rebinding_fails_closed() {
+    let (storage, path) = open_db("typed-provenance-node-rebinding").await;
+    sqlx::query("INSERT INTO typed_provenance_nodes (provenance_node_id, canonical_digest, node_json, content) VALUES (?, ?, ?, ?)")
+        .bind("shared-v02-node-id").bind("a".repeat(64)).bind("{}").bind(b"first-content".as_slice())
+        .execute(storage.pool()).await.unwrap();
+    let conflict = sqlx::query("INSERT INTO typed_provenance_nodes (provenance_node_id, canonical_digest, node_json, content) VALUES (?, ?, ?, ?)")
+        .bind("shared-v02-node-id").bind("b".repeat(64)).bind("{\"rebound\":true}").bind(b"different-content".as_slice())
+        .execute(storage.pool()).await;
+    assert!(
+        conflict.is_err(),
+        "a provenance_node_id must never be rebound to another digest/content"
+    );
+    let persisted: String = sqlx::query_scalar(
+        "SELECT canonical_digest FROM typed_provenance_nodes WHERE provenance_node_id = ?",
+    )
+    .bind("shared-v02-node-id")
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+    assert_eq!(persisted, "a".repeat(64));
     cleanup(storage, path).await;
 }
 

@@ -12,6 +12,7 @@ use std::io::{BufRead, Cursor, Read, Write};
 
 use ai_memory_adapter::{
     adapter::{AdapterError, MemoryAdapter, MemoryEntry, Query},
+    capability::VerifiedCapability,
     context::CharBudget,
     storage::{
         compute_flat_v02_payload_digest, content_hash,
@@ -510,13 +511,21 @@ async fn handle(
                 .zip(object.get("payload").and_then(Value::as_object))
                 .is_some_and(|(operation, payload)| {
                     is_typed_v2_request(operation, payload)
+                        || operation == "get_store_status"
                         || payload.get("capability").and_then(Value::as_str)
                             == Some("compile_context")
                 });
         if typed_v2 {
-            verified_capability = match ai_memory_adapter::capability::verify_typed_and_authenticate(
-                &request, &key,
-            ) {
+            let operation = object
+                .get("operation")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let verified = if operation == "get_store_status" {
+                ai_memory_adapter::capability::verify_and_authenticate(&request, &key)
+            } else {
+                ai_memory_adapter::capability::verify_typed_and_authenticate(&request, &key)
+            };
+            verified_capability = match verified {
                 Ok(capability) => Some(capability),
                 Err(failure) => {
                     return error_response_with_envelope(
@@ -577,6 +586,19 @@ async fn handle(
         );
     };
 
+    let typed_v2_request =
+        version == CONTRACT_VERSION_V2 && is_typed_v2_request(operation, payload);
+    if typed_v2_request && verified_capability.is_none() {
+        return error_response_with_envelope(
+            version,
+            request_id_value,
+            &Failure::new(
+                "CAPABILITY_MISSING",
+                "a verified capability is required for v0.2 typed store/retrieve",
+            ),
+        );
+    }
+
     // The compile_context marker selects the typed, read-only compiler path.
     // It is not a new wire operation: the operation remains "retrieve".
     if payload.get("capability").and_then(Value::as_str) == Some("compile_context") {
@@ -627,11 +649,41 @@ async fn handle(
 
     if version == CONTRACT_VERSION_V2 {
         let result = if operation == "store" && is_typed_v2_request("store", payload) {
-            store_typed(payload, db_path, storage, request_id).await
+            let Some(capability) = verified_capability.as_ref() else {
+                return error_response_with_envelope(
+                    version,
+                    request_id_value,
+                    &Failure::new(
+                        "CAPABILITY_MISSING",
+                        "typed Store requires a verified capability",
+                    ),
+                );
+            };
+            store_typed(payload, db_path, storage, request_id, capability).await
         } else if operation == "retrieve" && is_typed_v2_request("retrieve", payload) {
-            retrieve_typed(payload, db_path, storage).await
+            let Some(capability) = verified_capability.as_ref() else {
+                return error_response_with_envelope(
+                    version,
+                    request_id_value,
+                    &Failure::new(
+                        "CAPABILITY_MISSING",
+                        "typed Retrieve requires a verified capability",
+                    ),
+                );
+            };
+            retrieve_typed(payload, db_path, storage, capability).await
         } else if operation == "get_store_status" {
-            get_store_status(payload, db_path, storage).await
+            let Some(capability) = verified_capability.as_ref() else {
+                return error_response_with_envelope(
+                    version,
+                    request_id_value,
+                    &Failure::new(
+                        "CAPABILITY_MISSING",
+                        "get_store_status requires a verified capability",
+                    ),
+                );
+            };
+            get_store_status(payload, db_path, storage, capability).await
         } else {
             if payload
                 .get("metadata")
@@ -796,9 +848,19 @@ async fn get_store_status(
     payload: &Map<String, Value>,
     db_path: &str,
     slot: &mut Option<SqliteStorage>,
+    capability: &VerifiedCapability,
 ) -> Result<Value, Failure> {
     let work_item_id = work_item_scope(payload)?;
     let session_id = required_str(payload, "session_id")?;
+    if !capability.permits_work_item(&work_item_id)
+        || !capability.permits_session(&session_id)
+        || !capability.permits_operation("memory.retrieve")
+    {
+        return Err(Failure::new(
+            "CAPABILITY_SCOPE_DENIED",
+            "capability does not authorize this store-status lookup",
+        ));
+    }
     let idempotency_key = required_str(payload, "idempotency_key")?;
     if idempotency_key.len() > MAX_REQUEST_ID_BYTES {
         return Err(Failure::new(
@@ -1108,6 +1170,7 @@ async fn store_typed(
     db_path: &str,
     slot: &mut Option<SqliteStorage>,
     request_id: &str,
+    capability: &VerifiedCapability,
 ) -> Result<Value, Failure> {
     let scope = typed_scope(payload)?;
     let memory = typed_store_memory(payload)?;
@@ -1120,20 +1183,11 @@ async fn store_typed(
 
     let storage = open_storage(db_path, slot).await?;
     let stored = storage
-        .store_typed_memory(request)
+        .store_typed_memory_authorized(request, capability)
         .await
         .map_err(typed_memory_failure)?;
 
-    let receipt = storage
-        .get_store_receipt(request_id)
-        .await
-        .map_err(typed_memory_failure)?
-        .ok_or_else(|| {
-            Failure::new(
-                "STORAGE_ERROR",
-                "typed Store completed without a retrievable store receipt",
-            )
-        })?;
+    let receipt = stored.receipt.clone();
 
     // The receipt is authoritative for idempotent replays. The returned
     // envelope is also checked against it before constructing the wire result.
@@ -1157,21 +1211,29 @@ async fn retrieve_typed(
     payload: &Map<String, Value>,
     db_path: &str,
     slot: &mut Option<SqliteStorage>,
+    capability: &VerifiedCapability,
 ) -> Result<Value, Failure> {
     let scope = typed_scope(payload)?;
-    let storage = open_storage(db_path, slot).await?;
-
-    if let Some(session_id) = payload.get("session_id") {
-        if !session_id
-            .as_str()
-            .is_some_and(|value| !value.trim().is_empty())
-        {
-            return Err(Failure::new(
-                "INVALID_TYPED_MEMORY",
-                "session_id must be a non-empty string when provided",
-            ));
-        }
+    let session_id = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            Failure::new(
+                "CAPABILITY_SESSION_DENIED",
+                "typed Retrieve requires session_id",
+            )
+        })?;
+    if !capability.permits_work_item(&scope.work_item_id)
+        || !capability.permits_session(session_id)
+        || !capability.permits_operation("memory.retrieve")
+    {
+        return Err(Failure::new(
+            "CAPABILITY_SCOPE_DENIED",
+            "capability does not authorize this typed retrieval",
+        ));
     }
+    let storage = open_storage(db_path, slot).await?;
 
     if let Some(receipt_request_id) = payload.get("receipt_request_id") {
         let receipt_request_id = receipt_request_id
@@ -1190,10 +1252,12 @@ async fn retrieve_typed(
             ));
         }
         let receipt = storage
-            .get_store_receipt_in_scope(
+            .get_store_receipt_in_scope_authorized(
                 &scope.work_item_id,
                 Some(&scope.repository),
                 receipt_request_id,
+                capability,
+                session_id,
             )
             .await
             .map_err(typed_memory_failure)?;
@@ -1212,7 +1276,13 @@ async fn retrieve_typed(
             })?;
 
         let memory = storage
-            .get_typed_memory_in_scope(&scope.work_item_id, Some(&scope.repository), memory_id)
+            .get_typed_memory_in_scope_authorized(
+                &scope.work_item_id,
+                Some(&scope.repository),
+                memory_id,
+                capability,
+                session_id,
+            )
             .await
             .map_err(typed_memory_failure)?;
 
@@ -1324,7 +1394,13 @@ async fn retrieve_typed(
     };
 
     let memories = storage
-        .list_typed_memories_in_scope(&scope.work_item_id, Some(&scope.repository), filter)
+        .list_typed_memories_in_scope_authorized(
+            &scope.work_item_id,
+            Some(&scope.repository),
+            filter,
+            capability,
+            session_id,
+        )
         .await
         .map_err(typed_memory_failure)?;
 

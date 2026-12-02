@@ -9,14 +9,15 @@ use std::{
     process::{Command, Stdio},
 };
 
-use serde_json::Value;
-use uuid::Uuid;
-
+use ai_memory_adapter::capability::{canonical_signing_bytes, Capability};
 use hmac::{Hmac, Mac};
+use serde_json::Value;
 use sha2::Sha256;
 
-use ai_memory_adapter::capability::{canonical_signing_bytes, Capability};
+type HmacSha256 = Hmac<Sha256>;
+const TEST_CAPABILITY_KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
 use ai_memory_adapter::{adapter::MemoryAdapter, storage::SqliteStorage};
+use uuid::Uuid;
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_memory-stdio")
@@ -43,10 +44,75 @@ struct Outcome {
 }
 
 fn invoke(db: &Path, input: &str) -> Outcome {
+    let mut request: Option<Value> = serde_json::from_str(input).ok();
+    let mut key_path = None;
+    if request
+        .as_ref()
+        .and_then(|value| value.get("contract_version"))
+        .and_then(Value::as_str)
+        == Some("0.2")
+    {
+        let request = request.as_mut().expect("parsed v0.2 request");
+        let payload = &request["payload"];
+        let item = payload["scope"]["work_item_id"].as_str().unwrap_or("");
+        if !item.is_empty() {
+            let operation = request["operation"].as_str().unwrap_or("retrieve");
+            let session = if operation == "store" {
+                payload["memory"]["created_by"]["session_id"].as_str()
+            } else {
+                payload
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .or_else(|| payload["scope"].get("session_id").and_then(Value::as_str))
+            };
+            let session = session.unwrap_or("session-001");
+            let mut capability = Capability {
+                capability_id: format!("stdio-test-{}", Uuid::new_v4()),
+                issuer: "SO".into(),
+                audience: "ma.memory-adapter".into(),
+                subject: "stdio-protocol-test".into(),
+                role: "Worker".into(),
+                work_item_ids: vec![item.to_owned()],
+                session_ids: vec![session.to_owned()],
+                operations: vec![if operation == "store" {
+                    "memory.store"
+                } else {
+                    "memory.retrieve"
+                }
+                .into()],
+                expires_at: 4_102_444_800,
+                max_spawn_depth: 0,
+                current_spawn_depth: 0,
+                signature: String::new(),
+            };
+            let mut mac = HmacSha256::new_from_slice(TEST_CAPABILITY_KEY).expect("test HMAC key");
+            mac.update(&canonical_signing_bytes(&capability));
+            capability.signature = hex::encode(mac.finalize().into_bytes());
+            request["capability"] = serde_json::to_value(capability).expect("serialize capability");
+            let path =
+                std::env::temp_dir().join(format!("ma-stdio-capability-{}.key", Uuid::new_v4()));
+            std::fs::write(&path, TEST_CAPABILITY_KEY).expect("write test capability key");
+            key_path = Some(path);
+        }
+    }
+    let input = if request
+        .as_ref()
+        .and_then(|value| value.get("contract_version"))
+        .and_then(Value::as_str)
+        == Some("0.2")
+    {
+        format!("{}\n", request.as_ref().expect("parsed v0.2 request"))
+    } else {
+        input.to_owned()
+    };
     let mut command = Command::new(binary());
+    command.arg("--db").arg(db);
+    if let Some(path) = &key_path {
+        command.arg("--capability-key-file").arg(path);
+    }
     command
-        .arg("--db")
-        .arg(db)
+        .env_remove("MA_REQUIRE_CAPABILITY")
+        .env_remove("MA_CAPABILITY_KEY_FILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -59,6 +125,9 @@ fn invoke(db: &Path, input: &str) -> Outcome {
         .write_all(input.as_bytes())
         .expect("request must be writable");
     let output = child.wait_with_output().expect("binary must exit");
+    if let Some(path) = key_path {
+        let _ = std::fs::remove_file(path);
+    }
 
     Outcome {
         stdout: String::from_utf8(output.stdout).expect("stdout is UTF-8"),
@@ -118,7 +187,7 @@ fn store_request(request_id: &str, work_item: &str, session: &str, content: &str
                 "source_id": session,
                 "captured_at": "2026-11-21T10:00:00Z"
             },
-            "metadata": {"owner": "so"}
+            "metadata": {"owner": "so", "confidentiality_level": "public"}
         }
     })
     .to_string()
@@ -211,7 +280,8 @@ fn typed_retrieve_request(request_id: &str, work_item: &str) -> Value {
             "scope": {
                 "work_item_id": work_item,
                 "repository": "oahcom/ai-memory-adapter"
-            }
+            },
+            "session_id": "session-001"
         }
     })
 }
@@ -1006,7 +1076,9 @@ fn provenance_is_always_an_object_and_preserves_valid_objects() {
 
         for (label, provenance) in &cases {
             let mut metadata = serde_json::json!({
-                "owner": "so"
+                "owner": "so",
+                "confidentiality_level": "public",
+                "tainted": false
             });
 
             if let Some(provenance) = provenance {
@@ -1499,14 +1571,18 @@ fn metadata_property_count_128_is_accepted_and_129_is_rejected() {
     ))
     .expect("store request is JSON");
     let mut metadata = serde_json::Map::new();
-    for index in 0..128 {
+    for index in 0..127 {
         metadata.insert(format!("k{index}"), Value::String("v".into()));
     }
+    metadata.insert(
+        "confidentiality_level".into(),
+        Value::String("public".into()),
+    );
     request["payload"]["metadata"] = Value::Object(metadata.clone());
     let accepted = response(&invoke(&db, &request.to_string()));
     assert_eq!(accepted["ok"], Value::Bool(true));
 
-    metadata.insert("k128".into(), Value::String("v".into()));
+    metadata.insert("k127".into(), Value::String("v".into()));
     request["request_id"] = Value::String("req_metadata_129".into());
     request["payload"]["metadata"] = Value::Object(metadata);
     let rejected = response(&invoke(&db, &request.to_string()));
@@ -1901,21 +1977,16 @@ fn v02_typed_store_persists_record() {
             );
         }
 
-        let stored = storage
-            .get_typed_memory(&item, memory_id)
-            .await
-            .expect("typed memory lookup")
-            .expect("typed memory must exist");
+        assert!(storage.get_typed_memory(&item, memory_id).await
+            .expect("unauthenticated compatibility lookup must be safe").is_none(),
+            "restricted typed records must not pass the unauthenticated compatibility read");
+        let root_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM typed_memories WHERE memory_id = ? AND provenance_node_id IS NOT NULL")
+            .bind(memory_id).fetch_one(storage.pool()).await.expect("C/P root must be persisted");
+        assert_eq!(root_count, 1);
 
-        assert_eq!(stored.memory_id, memory_id);
-        assert_eq!(stored.kind, "invariant");
-        assert_eq!(stored.content_hash, expected_hash);
-
-        assert_eq!(stored.content_hash.len(), 64);
-        assert!(stored
-            .content_hash
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        let persisted_hash: String = sqlx::query_scalar("SELECT content_hash FROM typed_memories WHERE memory_id = ?")
+            .bind(memory_id).fetch_one(storage.pool()).await.expect("persisted content hash");
+        assert_eq!(persisted_hash, expected_hash);
     });
 }
 
@@ -1999,7 +2070,7 @@ fn v02_typed_retrieve_returns_stored_record() {
         .as_array()
         .expect("memories array");
 
-    assert_eq!(memories.len(), 1);
+    assert_eq!(memories.len(), 1, "{retrieved}");
     assert_eq!(memories[0]["memory_id"], memory_id);
     assert_eq!(memories[0]["kind"], "invariant");
     assert_eq!(memories[0]["content_hash"], expected_hash);
@@ -2030,10 +2101,10 @@ fn v02_typed_retrieve_returns_stored_record() {
             .await
             .expect("list typed memories");
 
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].memory_id, memory_id);
-        assert_eq!(records[0].kind, "invariant");
-        assert_eq!(records[0].content_hash, expected_hash);
+        assert!(
+            records.is_empty(),
+            "unauthenticated typed list must not expose restricted records"
+        );
     });
 }
 
@@ -2055,8 +2126,8 @@ fn v02_retrieve_requires_scope() {
 
     assert_error_message(
         &parsed,
-        "INVALID_TYPED_MEMORY",
-        "payload.scope is required and must be a JSON object",
+        "CAPABILITY_MISSING",
+        "a verified capability is required for v0.2 typed store/retrieve",
     );
 }
 
@@ -2385,13 +2456,11 @@ fn v02_typed_store_is_idempotent_per_request_id() {
             );
         }
 
-        let stored = storage
+        assert!(storage
             .get_typed_memory(&item, &first_memory_id)
             .await
-            .expect("lookup")
-            .expect("original memory must remain");
-
-        assert_eq!(stored.memory_id, first_memory_id);
+            .expect("unauthenticated compatibility lookup must be safe")
+            .is_none());
     });
 }
 

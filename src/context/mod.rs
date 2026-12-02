@@ -1,6 +1,7 @@
 //! Context construction and injection.
 
 pub mod compile;
+pub(crate) mod exposure;
 pub mod injector;
 pub mod policy;
 pub mod wire;

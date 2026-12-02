@@ -1,7 +1,13 @@
-use serde_json::{json, Map, Value};
+use ai_memory_adapter::capability::{canonical_signing_bytes, Capability};
+use hmac::{Hmac, Mac};
+use serde_json::{json, Value};
+use sha2::Sha256;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use uuid::Uuid;
+
+type HmacSha256 = Hmac<Sha256>;
+const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
 
 struct TempDb(String);
 
@@ -24,14 +30,43 @@ impl Drop for TempDb {
 }
 
 fn request(db: &str, operation: &str, payload: Value) -> Value {
-    let req = json!({
+    let work_item_id = payload["work_item_id"]
+        .as_str()
+        .expect("flat v0.2 work item");
+    let session_id = payload["session_id"].as_str().expect("flat v0.2 session");
+    let mut capability = Capability {
+        capability_id: format!("cap-flat-{}", Uuid::new_v4()),
+        issuer: "SO".into(),
+        audience: "ma.memory-adapter".into(),
+        subject: "flat-v02-test".into(),
+        role: "Worker".into(),
+        work_item_ids: vec![work_item_id.to_owned()],
+        session_ids: vec![session_id.to_owned()],
+        operations: vec!["memory.store".into(), "memory.retrieve".into()],
+        expires_at: 4_102_444_800,
+        max_spawn_depth: 0,
+        current_spawn_depth: 0,
+        signature: String::new(),
+    };
+    let mut mac = HmacSha256::new_from_slice(KEY).expect("test key must be valid");
+    mac.update(&canonical_signing_bytes(&capability));
+    capability.signature = hex::encode(mac.finalize().into_bytes());
+    let mut req = json!({
         "contract_version": "0.2",
         "request_id": Uuid::new_v4().to_string(),
         "operation": operation,
         "payload": payload
     });
+    req["capability"] = serde_json::to_value(capability).unwrap();
+    let key_path = std::env::temp_dir().join(format!("ma-flat-v02-key-{}", Uuid::new_v4()));
+    std::fs::write(&key_path, KEY).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_memory-stdio"))
-        .args(["--db", db])
+        .args([
+            "--db",
+            db,
+            "--capability-key-file",
+            key_path.to_str().unwrap(),
+        ])
         .env_remove("MA_REQUIRE_CAPABILITY")
         .env_remove("MA_CAPABILITY_KEY_FILE")
         .stdin(Stdio::piped())
@@ -40,6 +75,7 @@ fn request(db: &str, operation: &str, payload: Value) -> Value {
         .unwrap();
     writeln!(child.stdin.take().unwrap(), "{req}").unwrap();
     let output = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_file(&key_path);
     assert!(
         output.status.success(),
         "{}",
@@ -66,7 +102,10 @@ fn digest(wid: &str, sid: &str, content: &str, prov: &Value) -> String {
         sid,
         content,
         prov,
-        &Map::new(),
+        &json!({"confidentiality":"public", "tainted":false})
+            .as_object()
+            .unwrap()
+            .clone(),
     )
     .unwrap()
 }
@@ -84,7 +123,8 @@ fn store(
         "work_item_id": wid,
         "session_id": sid,
         "content": content,
-        "provenance": prov
+        "provenance": prov,
+        "metadata": {"confidentiality":"public", "tainted":false}
     });
     if let Some(key) = key {
         payload["idempotency_key"] = json!(key);

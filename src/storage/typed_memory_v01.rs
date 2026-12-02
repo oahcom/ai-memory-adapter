@@ -1,6 +1,6 @@
 //! Typed engineering memory models, validation, hashing and SQLite operations.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, FixedOffset, Utc};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,10 @@ use sqlx::{Row, SqlitePool};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::storage::SqliteStorage;
+use crate::{
+    provenance::{ProvenanceGraph, ProvenanceNode, TransformationRegistry},
+    storage::SqliteStorage,
+};
 
 pub const MAX_MEMORY_ID_BYTES: usize = 128;
 pub const MAX_WORK_ITEM_ID_BYTES: usize = 128;
@@ -822,6 +825,110 @@ fn decode_memory(
 }
 
 impl SqliteStorage {
+    /// Reload and cryptographically re-verify the persisted provenance graph for
+    /// a v0.1 engineering memory. Every ancestor's canonical metadata digest and
+    /// content bytes are checked; missing/tampered rows fail closed.
+    pub(crate) async fn verify_engineering_memory_provenance(
+        &self,
+        memory: &EngineeringMemory,
+    ) -> Result<
+        (
+            crate::provenance::EffectiveConfidentiality,
+            crate::provenance::EffectiveProvenance,
+        ),
+        EngineeringMemoryError,
+    > {
+        let leaf_value = memory
+            .metadata
+            .get("provenance_node")
+            .ok_or_else(|| EngineeringMemoryError::InvalidMemory("PROVENANCE_MISSING".into()))?;
+        let leaf: ProvenanceNode = serde_json::from_value(leaf_value.clone())
+            .map_err(|error| EngineeringMemoryError::Serialization(error.to_string()))?;
+        if leaf.object_id != memory.memory_id {
+            return Err(EngineeringMemoryError::InvalidMemory(
+                "PROVENANCE_OBJECT_BINDING_MISMATCH".into(),
+            ));
+        }
+        let leaf_digest = leaf
+            .canonical_digest()
+            .map_err(|error| EngineeringMemoryError::Serialization(error.to_string()))?;
+        if memory
+            .metadata
+            .get("provenance_node_digest")
+            .and_then(Value::as_str)
+            != Some(leaf_digest.as_str())
+        {
+            return Err(EngineeringMemoryError::InvalidMemory(
+                "PROVENANCE_CANONICAL_DIGEST_MISMATCH".into(),
+            ));
+        }
+
+        let rows = sqlx::query(
+            "SELECT provenance_node_id, object_id, content_digest,
+                    canonical_digest, node_json, content
+             FROM engineering_provenance_nodes",
+        )
+        .fetch_all(self.pool())
+        .await
+        .map_err(storage_error)?;
+        let mut graph = ProvenanceGraph::default();
+        let mut contents = BTreeMap::new();
+        let mut leaf_found = false;
+        for row in rows {
+            let node_id: String = row.try_get("provenance_node_id").map_err(storage_error)?;
+            let object_id: String = row.try_get("object_id").map_err(storage_error)?;
+            let content_digest: String = row.try_get("content_digest").map_err(storage_error)?;
+            let stored_canonical_digest: String =
+                row.try_get("canonical_digest").map_err(storage_error)?;
+            let node_json: String = row.try_get("node_json").map_err(storage_error)?;
+            let content: Vec<u8> = row.try_get("content").map_err(storage_error)?;
+            let node: ProvenanceNode = serde_json::from_str(&node_json)
+                .map_err(|error| EngineeringMemoryError::Serialization(error.to_string()))?;
+            let computed_canonical_digest = node
+                .canonical_digest()
+                .map_err(|error| EngineeringMemoryError::Serialization(error.to_string()))?;
+            if node.provenance_node_id != node_id
+                || node.object_id != object_id
+                || node.content_digest.value != content_digest
+                || computed_canonical_digest != stored_canonical_digest
+            {
+                return Err(EngineeringMemoryError::InvalidMemory(
+                    "PROVENANCE_PERSISTED_BINDING_MISMATCH".into(),
+                ));
+            }
+            node.verify_content(&content).map_err(|_| {
+                EngineeringMemoryError::InvalidMemory("PROVENANCE_DIGEST_MISMATCH".into())
+            })?;
+            if node_id == leaf.provenance_node_id {
+                leaf_found = node == leaf && content == memory.content.as_bytes();
+                if !leaf_found {
+                    return Err(EngineeringMemoryError::InvalidMemory(
+                        "PROVENANCE_PERSISTED_LEAF_MISMATCH".into(),
+                    ));
+                }
+            }
+            contents.insert(node_id, content);
+            graph.insert(node).map_err(|error| {
+                EngineeringMemoryError::InvalidMemory(format!("PROVENANCE_GRAPH_INVALID: {error}"))
+            })?;
+        }
+        if !leaf_found {
+            return Err(EngineeringMemoryError::InvalidMemory(
+                "PROVENANCE_PERSISTED_LEAF_MISSING".into(),
+            ));
+        }
+        let registry = TransformationRegistry::standard().map_err(|error| {
+            EngineeringMemoryError::InvalidMemory(format!("PROVENANCE_REGISTRY_INVALID: {error}"))
+        })?;
+        graph
+            .verify_object_with_contents(&leaf.provenance_node_id, &contents, &registry)
+            .map_err(|error| {
+                EngineeringMemoryError::InvalidMemory(format!(
+                    "PROVENANCE_RELOAD_VERIFICATION_FAILED: {error}"
+                ))
+            })
+    }
+
     /// Store a typed record and its durable receipt in one SQLite transaction.
     pub async fn store_engineering_memory(
         &self,
@@ -831,7 +938,10 @@ impl SqliteStorage {
         let hash = memory.content_hash()?;
         let pool: &SqlitePool = self.pool();
 
-        let mut tx = pool.begin().await.map_err(storage_error)?;
+        let mut tx = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage_error)?;
 
         if let Some(row) = sqlx::query("SELECT * FROM engineering_memories WHERE memory_id = ?")
             .bind(&memory.memory_id)
@@ -857,6 +967,101 @@ impl SqliteStorage {
                 receipt,
                 duplicate: true,
             });
+        }
+
+        // B07 is independent of request receipts and content-hash identity.
+        // Legacy direct v0.1 writes without a provenance node remain readable;
+        // authenticated StructuredMemoryStore writes always provide one.
+        let provenance_node = if let Some(provenance) = memory.metadata.get("provenance_node") {
+            let provenance_node: crate::provenance::ProvenanceNode =
+                serde_json::from_value(provenance.clone())
+                    .map_err(|error| EngineeringMemoryError::Serialization(error.to_string()))?;
+            provenance_node
+                .verify_content(memory.content.as_bytes())
+                .map_err(|_| {
+                    EngineeringMemoryError::InvalidMemory("PROVENANCE_DIGEST_MISMATCH".into())
+                })?;
+            let canonical_provenance_digest = provenance_node
+                .canonical_digest()
+                .map_err(|error| EngineeringMemoryError::Serialization(error.to_string()))?;
+            if memory
+                .metadata
+                .get("provenance_node_digest")
+                .and_then(Value::as_str)
+                != Some(canonical_provenance_digest.as_str())
+            {
+                return Err(EngineeringMemoryError::InvalidMemory(
+                    "PROVENANCE_CANONICAL_DIGEST_MISMATCH".into(),
+                ));
+            }
+            Some((provenance_node, canonical_provenance_digest))
+        } else {
+            None
+        };
+
+        if let Some((provenance_node, canonical_provenance_digest)) = &provenance_node {
+            if let Some(existing) = sqlx::query(
+                "SELECT pn.object_id, pn.canonical_digest, em.*
+             FROM engineering_provenance_nodes pn
+             JOIN engineering_memories em ON em.memory_id = pn.object_id
+             WHERE pn.provenance_node_id = ? AND pn.content_digest = ?",
+            )
+            .bind(&provenance_node.provenance_node_id)
+            .bind(&provenance_node.content_digest.value)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage_error)?
+            {
+                let existing_object_id: String =
+                    existing.try_get("object_id").map_err(storage_error)?;
+                let existing_node_digest: String = existing
+                    .try_get("canonical_digest")
+                    .map_err(storage_error)?;
+                if existing_object_id != provenance_node.object_id
+                    || existing_node_digest != *canonical_provenance_digest
+                {
+                    return Err(EngineeringMemoryError::MemoryConflict(
+                        "provenance node identity is already bound to different canonical content"
+                            .into(),
+                    ));
+                }
+                let existing_memory = decode_memory(&existing)?;
+                let existing_hash: String =
+                    existing.try_get("content_hash").map_err(storage_error)?;
+                let receipt =
+                    get_receipt_by_memory_id_in_tx(&mut tx, &existing_memory.memory_id).await?;
+                tx.commit().await.map_err(storage_error)?;
+                return Ok(StoredEngineeringMemory {
+                    memory: existing_memory,
+                    content_hash: existing_hash,
+                    superseded_by: None,
+                    receipt,
+                    duplicate: true,
+                });
+            }
+
+            // Every ancestor must already be durable and match its pinned canonical
+            // digest. This prevents a leaf from persisting with dangling/tampered ancestry.
+            for parent_id in &provenance_node.source_node_ids {
+                let parent = sqlx::query(
+                    "SELECT canonical_digest FROM engineering_provenance_nodes
+                 WHERE provenance_node_id = ?",
+                )
+                .bind(parent_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(storage_error)?
+                .ok_or_else(|| {
+                    EngineeringMemoryError::InvalidMemory("PROVENANCE_ANCESTRY_MISSING".into())
+                })?;
+                let parent_digest: String =
+                    parent.try_get("canonical_digest").map_err(storage_error)?;
+                if provenance_node.source_node_digests.get(parent_id) != Some(&parent_digest) {
+                    return Err(EngineeringMemoryError::InvalidMemory(
+                        "PROVENANCE_ANCESTRY_DIGEST_MISMATCH".into(),
+                    ));
+                }
+            }
         }
 
         if let Some(previous_id) = &memory.supersedes {
@@ -969,6 +1174,27 @@ impl SqliteStorage {
         .await
         .map_err(storage_error)?;
 
+        if let Some((provenance_node, canonical_provenance_digest)) = &provenance_node {
+            sqlx::query(
+                "INSERT INTO engineering_provenance_nodes (
+                provenance_node_id, object_id, content_digest, canonical_digest,
+                node_json, content
+            ) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&provenance_node.provenance_node_id)
+            .bind(&memory.memory_id)
+            .bind(&provenance_node.content_digest.value)
+            .bind(canonical_provenance_digest)
+            .bind(
+                serde_json::to_string(&provenance_node)
+                    .map_err(|error| EngineeringMemoryError::Serialization(error.to_string()))?,
+            )
+            .bind(memory.content.as_bytes())
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        }
+
         if let Some(previous_id) = &memory.supersedes {
             sqlx::query(
                 "UPDATE engineering_memories SET status = 'superseded' WHERE memory_id = ?",
@@ -1027,6 +1253,7 @@ impl SqliteStorage {
         };
 
         let memory = decode_memory(&row)?;
+        let _ = self.verify_engineering_memory_provenance(&memory).await?;
         let content_hash: String = row.try_get("content_hash").map_err(storage_error)?;
         let receipt = get_receipt_by_memory_id(self.pool(), memory_id).await?;
 
@@ -1099,6 +1326,7 @@ impl SqliteStorage {
 
         for row in rows {
             let memory = decode_memory(&row)?;
+            let _ = self.verify_engineering_memory_provenance(&memory).await?;
             let content_hash: String = row.try_get("content_hash").map_err(storage_error)?;
             let receipt = get_receipt_by_memory_id(self.pool(), &memory.memory_id).await?;
 

@@ -27,7 +27,7 @@ fn entry(session_id: &str, content: &str) -> MemoryEntry {
         work_item_id: Some("wi-chinese-retrieval".into()),
         content: content.into(),
         embedding: None,
-        metadata: json!({"source": "chinese-retrieval-test"}),
+        metadata: json!({"source": "chinese-retrieval-test", "confidentiality": "public", "tainted": false}),
         created_at: now,
         access_count: 0,
         last_accessed: now,
