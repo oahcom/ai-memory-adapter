@@ -234,8 +234,8 @@ fn typed_store_request(request_id: &str, work_item: &str) -> Value {
                 "schema_version": 1,
                 "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
                 "created_by": {
-                    "actor_id": "actor-001",
-                    "role": "coordinator",
+                    "actor_id": "stdio-protocol-test",
+                    "role": "implementer",
                     "session_id": "session-001"
                 },
                 "provenance": {

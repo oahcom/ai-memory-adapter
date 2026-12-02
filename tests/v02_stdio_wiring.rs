@@ -9,13 +9,15 @@ use std::{
 };
 
 use ai_memory_adapter::{
-    capability::{canonical_signing_bytes, Capability},
+    capability::{canonical_signing_bytes, verify_and_authenticate, Capability},
     provenance::{
         AuthorshipEvent, ConfidentialityLabel, ConfidentialityLevel, ContentDigest,
         EvidenceTrustClass, ProvenanceNode,
     },
     storage::{
-        typed_memory::{calculate_content_hash, StoreMemory, TypedScope, TypedStoreRequest},
+        typed_memory::{
+            calculate_content_hash, StoreMemory, TypedMemoryFilter, TypedScope, TypedStoreRequest,
+        },
         SqliteStorage,
     },
 };
@@ -144,8 +146,8 @@ fn typed_store_request(
         schema_version: 1,
         content_hash: "0".repeat(64),
         created_by: json!({
-            "actor_id": "actor-integration-test",
-            "role": "coordinator",
+            "actor_id": "v02-integration-test",
+            "role": "implementer",
             "session_id": session_id
         }),
         provenance: json!({
@@ -211,6 +213,20 @@ fn typed_retrieve_request(
         request["payload"]["session_id"] = Value::String(session_id.to_owned());
     }
     request
+}
+
+fn store_status_request(item: &str, session: &str) -> Value {
+    json!({
+        "contract_version": "0.2",
+        "request_id": "status-request",
+        "operation": "get_store_status",
+        "payload": {
+            "work_item_id": item,
+            "session_id": session,
+            "idempotency_key": "status-key",
+            "payload_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+    })
 }
 
 fn signed_capability(role: &str, item: &str, sessions: &[&str], operations: &[&str]) -> Value {
@@ -491,7 +507,7 @@ fn v02_attempt_records_are_never_returned_by_authorized_retrieval() {
         kind: "attempt_record".into(),
         schema_version: 1,
         content_hash: "0".repeat(64),
-        created_by: json!({"actor_id":"attempt-test","role":"implementer","session_id":session}),
+        created_by: json!({"actor_id":"v02-integration-test","role":"implementer","session_id":session}),
         provenance: json!({"source_type":"work_item","source_id":item,"captured_at":"2026-11-21T10:00:00Z"}),
         verification_status: "verified".into(),
         payload: json!({
@@ -899,4 +915,224 @@ fn v02_capability_worker_and_reviewer_enforcement() {
         .expect("runtime must build")
         .block_on(database_counts(&db));
     assert_eq!(final_counts, counts);
+}
+
+#[tokio::test]
+async fn typed_authorized_reads_and_receipts_are_bound_to_the_requested_session() {
+    let db = database_path("typed-session-binding");
+    let _cleanup = Removal(db.clone());
+    let item = work_item();
+    let session_a = "typed-session-a";
+    let session_b = "typed-session-b";
+    let sessions = [session_a, session_b];
+    let operations = ["memory.store", "memory.retrieve"];
+    let request_a = typed_store_request(
+        "typed-session-request-a",
+        &item,
+        REPO_ALPHA,
+        "typed-session-invariant-a",
+        session_a,
+    );
+    let request_b = typed_store_request(
+        "typed-session-request-b",
+        &item,
+        REPO_ALPHA,
+        "typed-session-invariant-b",
+        session_b,
+    );
+    let capability = signed_capability("Worker", &item, &sessions, &operations);
+    let verified = verify_and_authenticate(&attach_capability(request_a.clone(), capability), KEY)
+        .expect("capability authorizing both sessions must verify");
+    let parse_store = |wire: &Value| -> TypedStoreRequest {
+        serde_json::from_value(json!({
+            "request_id": wire["request_id"],
+            "scope": wire["payload"]["scope"],
+            "memory": wire["payload"]["memory"]
+        }))
+        .expect("typed store request must decode")
+    };
+
+    let storage = SqliteStorage::open(&db).await.unwrap();
+
+    let mut wrong_actor = request_a.clone();
+    wrong_actor["payload"]["memory"]["created_by"]["actor_id"] =
+        Value::String("spoofed-actor".into());
+    let actor_error = storage
+        .store_typed_memory_authorized(parse_store(&wrong_actor), &verified)
+        .await
+        .expect_err("actor identity mismatch must be rejected");
+    assert!(actor_error
+        .to_string()
+        .contains("CAPABILITY_ACTOR_BINDING_MISMATCH"));
+
+    let mut wrong_role = request_a.clone();
+    wrong_role["payload"]["memory"]["created_by"]["role"] = Value::String("reviewer".into());
+    let role_error = storage
+        .store_typed_memory_authorized(parse_store(&wrong_role), &verified)
+        .await
+        .expect_err("actor role mismatch must be rejected");
+    assert!(role_error
+        .to_string()
+        .contains("CAPABILITY_ACTOR_BINDING_MISMATCH"));
+
+    let mut invalid_graph = request_a.clone();
+    invalid_graph["request_id"] = Value::String("typed-invalid-graph-request".into());
+    invalid_graph["payload"]["memory"]["payload"]["invariant_id"] =
+        Value::String("typed-invalid-graph-invariant".into());
+    let mut invalid_memory: StoreMemory =
+        serde_json::from_value(invalid_graph["payload"]["memory"].clone()).unwrap();
+    let invalid_scope: TypedScope =
+        serde_json::from_value(invalid_graph["payload"]["scope"].clone()).unwrap();
+    invalid_memory.content_hash = calculate_content_hash(&invalid_scope, &invalid_memory).unwrap();
+    invalid_graph["payload"]["memory"] = serde_json::to_value(invalid_memory).unwrap();
+    invalid_graph["payload"]["memory"]["provenance"]["provenance_node"] =
+        json!({"malformed": true});
+    invalid_graph["payload"]["memory"]["provenance"]["provenance_node_digest"] =
+        Value::String("invalid-digest".into());
+    let graph_error = storage
+        .store_typed_memory_authorized(parse_store(&invalid_graph), &verified)
+        .await
+        .expect_err("invalid provenance graph must abort the complete store transaction");
+    assert!(
+        graph_error.to_string().contains("invalid provenance_node"),
+        "unexpected graph failure: {graph_error}"
+    );
+    let memory_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM typed_memories WHERE work_item_id = ? AND kind = 'invariant'",
+    )
+    .bind(&item)
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+    let receipt_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM store_receipts WHERE request_id = 'typed-invalid-graph-request'",
+    )
+    .fetch_one(storage.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        memory_count, 0,
+        "failed graph validation must roll back memory rows"
+    );
+    assert_eq!(
+        receipt_count, 0,
+        "failed graph validation must roll back receipt rows"
+    );
+
+    let stored_a = storage
+        .store_typed_memory_authorized(parse_store(&request_a), &verified)
+        .await
+        .unwrap();
+    let stored_b = storage
+        .store_typed_memory_authorized(parse_store(&request_b), &verified)
+        .await
+        .unwrap();
+
+    assert!(storage
+        .get_typed_memory_in_scope_authorized(
+            &item,
+            Some(REPO_ALPHA),
+            &stored_b.memory.memory_id,
+            &verified,
+            session_a,
+        )
+        .await
+        .unwrap()
+        .is_none());
+    let listed = storage
+        .list_typed_memories_in_scope_authorized(
+            &item,
+            Some(REPO_ALPHA),
+            TypedMemoryFilter::default(),
+            &verified,
+            session_a,
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].memory_id, stored_a.memory.memory_id);
+    assert!(storage
+        .get_store_receipt_in_scope_authorized(
+            &item,
+            Some(REPO_ALPHA),
+            &stored_b.receipt.request_id,
+            &verified,
+            session_a,
+        )
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn get_store_status_enforces_signed_capability_work_item_and_session_scope() {
+    let db = database_path("store-status-capability");
+    let _cleanup = Removal(db.clone());
+    let (key_path, _key_cleanup) = key_file("store-status-capability");
+    let item = work_item();
+    let other_item = work_item();
+    let session = "status-authorized-session";
+    let operations = ["memory.retrieve"];
+    let capability = signed_capability("Worker", &item, &[session], &operations);
+
+    let authorized = attach_capability(store_status_request(&item, session), capability.clone());
+    let authorized_response = response(&invoke_configured(&db, &authorized, Some(&key_path), true));
+    assert_eq!(
+        authorized_response["ok"],
+        Value::Bool(true),
+        "{authorized_response}"
+    );
+    assert_eq!(authorized_response["result"]["status"], "NOT_FOUND");
+
+    let unauthorized_work_item = attach_capability(
+        store_status_request(&other_item, session),
+        capability.clone(),
+    );
+    let denied_work_item = response(&invoke_configured(
+        &db,
+        &unauthorized_work_item,
+        Some(&key_path),
+        true,
+    ));
+    assert_eq!(error_code(&denied_work_item), "CAPABILITY_SCOPE_DENIED");
+    let denied_work_item_without_enforcement = response(&invoke_configured(
+        &db,
+        &unauthorized_work_item,
+        Some(&key_path),
+        false,
+    ));
+    assert_eq!(
+        error_code(&denied_work_item_without_enforcement),
+        "CAPABILITY_SCOPE_DENIED"
+    );
+
+    let unauthorized_session = attach_capability(
+        store_status_request(&item, "status-unauthorized-session"),
+        capability.clone(),
+    );
+    let denied_session = response(&invoke_configured(
+        &db,
+        &unauthorized_session,
+        Some(&key_path),
+        true,
+    ));
+    assert_eq!(error_code(&denied_session), "CAPABILITY_SESSION_DENIED");
+    let denied_session_without_enforcement = response(&invoke_configured(
+        &db,
+        &unauthorized_session,
+        Some(&key_path),
+        false,
+    ));
+    assert_eq!(
+        error_code(&denied_session_without_enforcement),
+        "CAPABILITY_SESSION_DENIED"
+    );
+
+    let missing = response(&invoke_configured(
+        &db,
+        &store_status_request(&item, session),
+        Some(&key_path),
+        true,
+    ));
+    assert_eq!(error_code(&missing), "CAPABILITY_MISSING");
 }

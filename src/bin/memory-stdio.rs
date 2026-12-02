@@ -673,17 +673,7 @@ async fn handle(
             };
             retrieve_typed(payload, db_path, storage, capability).await
         } else if operation == "get_store_status" {
-            let Some(capability) = verified_capability.as_ref() else {
-                return error_response_with_envelope(
-                    version,
-                    request_id_value,
-                    &Failure::new(
-                        "CAPABILITY_MISSING",
-                        "get_store_status requires a verified capability",
-                    ),
-                );
-            };
-            get_store_status(payload, db_path, storage, capability).await
+            get_store_status(payload, db_path, storage, verified_capability.as_ref()).await
         } else {
             if payload
                 .get("metadata")
@@ -848,18 +838,20 @@ async fn get_store_status(
     payload: &Map<String, Value>,
     db_path: &str,
     slot: &mut Option<SqliteStorage>,
-    capability: &VerifiedCapability,
+    capability: Option<&VerifiedCapability>,
 ) -> Result<Value, Failure> {
     let work_item_id = work_item_scope(payload)?;
     let session_id = required_str(payload, "session_id")?;
-    if !capability.permits_work_item(&work_item_id)
-        || !capability.permits_session(&session_id)
-        || !capability.permits_operation("memory.retrieve")
-    {
-        return Err(Failure::new(
-            "CAPABILITY_SCOPE_DENIED",
-            "capability does not authorize this store-status lookup",
-        ));
+    if let Some(capability) = capability {
+        if !capability.permits_work_item(&work_item_id)
+            || !capability.permits_session(&session_id)
+            || !capability.permits_operation("memory.retrieve")
+        {
+            return Err(Failure::new(
+                "CAPABILITY_SCOPE_DENIED",
+                "capability does not authorize this store-status lookup",
+            ));
+        }
     }
     let idempotency_key = required_str(payload, "idempotency_key")?;
     if idempotency_key.len() > MAX_REQUEST_ID_BYTES {

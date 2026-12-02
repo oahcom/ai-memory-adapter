@@ -1073,22 +1073,15 @@ async fn receipt_by_request(
 
 impl SqliteStorage {
     /// Store one v0.2 request atomically with its globally unique receipt.
-    pub async fn store_typed_memory(
+    async fn store_typed_memory_in_transaction(
         &self,
-        request: TypedStoreRequest,
+        request: &TypedStoreRequest,
+        transaction: &mut Transaction<'_, Sqlite>,
     ) -> Result<StoredTypedMemory, TypedMemoryError> {
-        let (digest, scope_hash, identity) = validate_request(&request)?;
+        let (digest, scope_hash, identity) = validate_request(request)?;
         let kind = TypedMemoryKind::parse(&request.memory.kind)?;
-        let mut transaction = self
-            .pool()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(storage)?;
-
         let result = async {
-            if let Some(existing) =
-                receipt_by_request(&mut transaction, &request.request_id).await?
-            {
+            if let Some(existing) = receipt_by_request(transaction, &request.request_id).await? {
                 if existing.request_digest != digest || existing.scope_key != scope_hash {
                     return Err(TypedMemoryError::IdempotencyConflict(
                         "request_id is already bound to a different digest or scope".into(),
@@ -1096,7 +1089,7 @@ impl SqliteStorage {
                 }
                 let row = sqlx::query("SELECT * FROM typed_memories WHERE memory_id = ?")
                     .bind(&existing.memory_id)
-                    .fetch_one(&mut *transaction)
+                    .fetch_one(&mut **transaction)
                     .await
                     .map_err(storage)?;
                 let memory = decode_envelope(&row)?;
@@ -1115,7 +1108,7 @@ impl SqliteStorage {
             .bind(&request.scope.repository)
             .bind(kind.as_str())
             .bind(&identity)
-            .fetch_optional(&mut *transaction)
+            .fetch_optional(&mut **transaction)
             .await
             .map_err(storage)?;
 
@@ -1158,7 +1151,7 @@ impl SqliteStorage {
                 .bind(encode(&envelope.provenance)?)
                 .bind(&envelope.verification_status)
                 .bind(encode(&envelope.payload)?)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
                 .map_err(storage)?;
                 (memory_id, envelope, false)
@@ -1181,7 +1174,7 @@ impl SqliteStorage {
             .bind(&receipt.scope_key)
             .bind(&receipt.memory_id)
             .bind(&receipt.created_at)
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await
             .map_err(storage)?;
 
@@ -1192,8 +1185,23 @@ impl SqliteStorage {
             })
         }
         .await;
+        result
+    }
 
-        match result {
+    /// Store one v0.2 request atomically with its globally unique receipt.
+    pub async fn store_typed_memory(
+        &self,
+        request: TypedStoreRequest,
+    ) -> Result<StoredTypedMemory, TypedMemoryError> {
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        match self
+            .store_typed_memory_in_transaction(&request, &mut transaction)
+            .await
+        {
             Ok(value) => {
                 transaction.commit().await.map_err(storage)?;
                 Ok(value)
@@ -1253,8 +1261,8 @@ impl SqliteStorage {
         Ok(exposed)
     }
 
-    /// Store through the unchanged v0.2 receipt/dedup path, then attach an
-    /// authenticated C/P root. Until the root is committed, the record is not exposable.
+    /// Atomically store the v0.2 record, receipt, and authenticated C/P graph.
+    /// No typed-memory row becomes visible before the complete graph verifies.
     pub async fn store_typed_memory_authorized(
         &self,
         request: TypedStoreRequest,
@@ -1274,6 +1282,12 @@ impl SqliteStorage {
         if !principal.permits_session(session_id) {
             return Err(invalid("CAPABILITY_SESSION_DENIED"));
         }
+        let capability_role = match principal.role() {
+            "Worker" => "implementer",
+            "Reviewer" => "reviewer",
+            "System" => "system",
+            _ => return Err(invalid("CAPABILITY_ROLE_DENIED")),
+        };
         let supplied_node = request.memory.provenance.get("provenance_node").cloned();
         let supplied_nodes = request.memory.provenance.get("provenance_nodes").cloned();
         let supplied_digest = request
@@ -1282,29 +1296,47 @@ impl SqliteStorage {
             .get("provenance_node_digest")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let stored = self.store_typed_memory(request).await?;
+        let mut tx = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let stored = self
+            .store_typed_memory_in_transaction(&request, &mut tx)
+            .await?;
+        if request
+            .memory
+            .created_by
+            .get("actor_id")
+            .and_then(Value::as_str)
+            != Some(principal.subject())
+            || request
+                .memory
+                .created_by
+                .get("role")
+                .and_then(Value::as_str)
+                != Some(capability_role)
+        {
+            return Err(invalid("CAPABILITY_ACTOR_BINDING_MISMATCH"));
+        }
         let existing_root: Option<String> =
             sqlx::query_scalar("SELECT provenance_node_id FROM typed_memories WHERE memory_id = ?")
                 .bind(&stored.memory.memory_id)
-                .fetch_one(self.pool())
+                .fetch_one(&mut *tx)
                 .await
                 .map_err(storage)?;
         if existing_root.is_some() {
             if self
-                .verify_typed_provenance(&stored.memory, Some(principal))
+                .verify_typed_provenance_in_transaction(&stored.memory, Some(principal), &mut tx)
                 .await?
             {
+                tx.commit().await.map_err(storage)?;
                 return Ok(stored);
             }
             return Err(invalid("PROVENANCE_EXISTING_BINDING_INVALID"));
         }
         let content = encode(&stored.memory.payload)?.into_bytes();
-        let role = match principal.role() {
-            "Worker" => "implementer",
-            "Reviewer" => "reviewer",
-            "System" => "system",
-            _ => return Err(invalid("CAPABILITY_ROLE_DENIED")),
-        };
+        let role = capability_role;
         let node = if let Some(value) = supplied_node {
             let node: ProvenanceNode = serde_json::from_value(value)
                 .map_err(|error| TypedMemoryError::Serialization(error.to_string()))?;
@@ -1365,7 +1397,6 @@ impl SqliteStorage {
         let digest = node
             .canonical_digest()
             .map_err(|e| TypedMemoryError::Serialization(e.to_string()))?;
-        let mut tx = self.pool().begin().await.map_err(storage)?;
         if let Some(nodes) = supplied_nodes.and_then(|value| value.as_array().cloned()) {
             for entry in nodes {
                 let ancestor: ProvenanceNode =
@@ -1428,18 +1459,14 @@ impl SqliteStorage {
         if updated.rows_affected() != 1 {
             return Err(invalid("PROVENANCE_LEAF_BINDING_CONFLICT"));
         }
-        tx.commit().await.map_err(storage)?;
-        match self
-            .verify_typed_provenance(&stored.memory, Some(principal))
-            .await
+        if !self
+            .verify_typed_provenance_in_transaction(&stored.memory, Some(principal), &mut tx)
+            .await?
         {
-            Ok(true) => Ok(stored),
-            Ok(false) | Err(_) => {
-                sqlx::query("UPDATE typed_memories SET provenance_node_id = NULL, provenance_node_digest = NULL WHERE memory_id = ?")
-                    .bind(&stored.memory.memory_id).execute(self.pool()).await.map_err(storage)?;
-                Err(invalid("PROVENANCE_GRAPH_VERIFICATION_FAILED"))
-            }
+            return Err(invalid("PROVENANCE_GRAPH_VERIFICATION_FAILED"));
         }
+        tx.commit().await.map_err(storage)?;
+        Ok(stored)
     }
 
     fn authorize_typed_read(
@@ -1550,6 +1577,99 @@ impl SqliteStorage {
         Ok(true)
     }
 
+    async fn verify_typed_provenance_in_transaction(
+        &self,
+        envelope: &TypedMemoryEnvelope,
+        principal: Option<&VerifiedCapability>,
+        transaction: &mut Transaction<'_, Sqlite>,
+    ) -> Result<bool, TypedMemoryError> {
+        let leaf_row = sqlx::query("SELECT provenance_node_id, provenance_node_digest FROM typed_memories WHERE memory_id = ?")
+            .bind(&envelope.memory_id).fetch_one(&mut **transaction).await.map_err(storage)?;
+        let leaf_id: Option<String> = leaf_row.try_get("provenance_node_id").map_err(storage)?;
+        let leaf_digest: Option<String> = leaf_row
+            .try_get("provenance_node_digest")
+            .map_err(storage)?;
+        let (Some(leaf_id), Some(leaf_digest)) = (leaf_id, leaf_digest) else {
+            return Ok(false);
+        };
+        let mut pending = vec![leaf_id.clone()];
+        let mut visited = BTreeSet::new();
+        let mut graph = ProvenanceGraph::default();
+        let mut contents = BTreeMap::new();
+        let mut found_leaf = false;
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            let row = sqlx::query("SELECT provenance_node_id, canonical_digest, node_json, content FROM typed_provenance_nodes WHERE provenance_node_id = ?")
+                .bind(&id).fetch_optional(&mut **transaction).await.map_err(storage)?;
+            let Some(row) = row else {
+                return Err(invalid("PROVENANCE_SOURCE_NODE_MISSING"));
+            };
+            let persisted_id: String = row.try_get("provenance_node_id").map_err(storage)?;
+            let digest: String = row.try_get("canonical_digest").map_err(storage)?;
+            let json: String = row.try_get("node_json").map_err(storage)?;
+            let content: Vec<u8> = row.try_get("content").map_err(storage)?;
+            let node: ProvenanceNode = serde_json::from_str(&json)
+                .map_err(|error| TypedMemoryError::Serialization(error.to_string()))?;
+            if node.provenance_node_id != persisted_id
+                || node.provenance_node_id != id
+                || node
+                    .canonical_digest()
+                    .map_err(|error| invalid(error.to_string()))?
+                    != digest
+            {
+                return Err(invalid("PROVENANCE_PERSISTED_BINDING_MISMATCH"));
+            }
+            node.verify_content(&content)
+                .map_err(|error| invalid(format!("PROVENANCE_CONTENT_MISMATCH: {error}")))?;
+            if id == leaf_id {
+                if digest != leaf_digest
+                    || node.object_id != sha256(&encode(&envelope.payload)?.into_bytes())
+                    || content != encode(&envelope.payload)?.into_bytes()
+                {
+                    return Err(invalid("PROVENANCE_PERSISTED_LEAF_MISMATCH"));
+                }
+                found_leaf = true;
+            }
+            pending.extend(node.source_node_ids.iter().cloned());
+            contents.insert(id, content);
+            graph
+                .insert(node)
+                .map_err(|error| invalid(format!("PROVENANCE_GRAPH_INVALID: {error}")))?;
+        }
+        if !found_leaf {
+            return Ok(false);
+        }
+        let registry =
+            TransformationRegistry::standard().map_err(|error| invalid(error.to_string()))?;
+        let (confidentiality, provenance) = graph
+            .verify_object_with_contents(&leaf_id, &contents, &registry)
+            .map_err(|error| invalid(format!("PROVENANCE_RELOAD_VERIFICATION_FAILED: {error}")))?;
+        if provenance.evidence_trust_class == EvidenceTrustClass::Untrusted {
+            return Ok(false);
+        }
+        if let Some(cap) = principal {
+            let audience = match cap.role() {
+                "Worker" => "implementer",
+                "Reviewer" => "reviewer",
+                "System" => "system",
+                _ => return Ok(false),
+            };
+            if !confidentiality.permits(cap.subject(), "memory.context.retrieve", audience) {
+                return Ok(false);
+            }
+            if audience == "reviewer"
+                && !provenance.evidence_trust_class.permits_reviewer_evidence()
+            {
+                return Ok(false);
+            }
+        } else if confidentiality.level != ConfidentialityLevel::Public {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     pub async fn get_typed_memory_in_scope_authorized(
         &self,
         work_item_id: &str,
@@ -1563,6 +1683,14 @@ impl SqliteStorage {
             .bind(work_item_id).bind(repository).bind(repository).bind(memory_id).bind(session_id).fetch_optional(self.pool()).await.map_err(storage)?;
         let memory = row.map(|row| decode_envelope(&row)).transpose()?;
         if let Some(envelope) = memory {
+            if envelope
+                .created_by
+                .get("session_id")
+                .and_then(Value::as_str)
+                != Some(session_id)
+            {
+                return Ok(None);
+            }
             if self
                 .verify_typed_provenance(&envelope, Some(capability))
                 .await?
@@ -1597,6 +1725,14 @@ impl SqliteStorage {
             .collect::<Result<Vec<_>, _>>()?;
         let mut exposed = Vec::with_capacity(candidates.len());
         for envelope in candidates {
+            if envelope
+                .created_by
+                .get("session_id")
+                .and_then(Value::as_str)
+                != Some(session_id)
+            {
+                continue;
+            }
             if self
                 .verify_typed_provenance(&envelope, Some(capability))
                 .await?
@@ -1639,7 +1775,7 @@ impl SqliteStorage {
     ) -> Result<Option<StoreReceipt>, TypedMemoryError> {
         let row = sqlx::query(
             "SELECT sr.request_id, sr.request_digest, sr.scope_key,
-                    sr.memory_id, sr.created_at
+                    sr.memory_id, sr.created_at, tm.created_by_json
              FROM store_receipts AS sr
              INNER JOIN typed_memories AS tm ON tm.memory_id = sr.memory_id
              WHERE tm.work_item_id = ?
@@ -1655,7 +1791,17 @@ impl SqliteStorage {
         .fetch_optional(self.pool())
         .await
         .map_err(storage)?;
-        row.map(|row| decode_receipt(&row)).transpose()
+        if let Some(row) = row {
+            let created_by_json: String = row.try_get("created_by_json").map_err(storage)?;
+            let created_by: Value = serde_json::from_str(&created_by_json)
+                .map_err(|error| TypedMemoryError::Serialization(error.to_string()))?;
+            if created_by.get("session_id").and_then(Value::as_str) != Some(session_id) {
+                return Ok(None);
+            }
+            Ok(Some(decode_receipt(&row)?))
+        } else {
+            Ok(None)
+        }
     }
 }
 

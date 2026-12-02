@@ -507,15 +507,15 @@ impl StructuredMemoryStore {
 
         for row in rows {
             let entry = decode_structured_row(&row)?;
-            if let Some(session_id) = entry
+            let session_id = entry
                 .memory()
                 .metadata
                 .get("session_id")
                 .and_then(Value::as_str)
-            {
-                if !principal.permits_session(session_id) {
-                    continue;
-                }
+                .filter(|session_id| !session_id.trim().is_empty())
+                .ok_or_else(|| AdapterError::Storage("CAPABILITY_SESSION_DENIED".to_owned()))?;
+            if !principal.permits_session(session_id) {
+                continue;
             }
             let (confidentiality, provenance) = self
                 .storage
@@ -811,7 +811,11 @@ mod tests {
         let (store, path) = store().await;
         let principal = StructuredPrincipal::test_verified(AuthorRole::Implementer);
 
-        let first = execution("same-business-record", json!({}), finding());
+        let first = execution(
+            "same-business-record",
+            json!({"session_id": "test-session"}),
+            finding(),
+        );
         let mut second = first.clone();
 
         // memory_id and captured_at are excluded from content_hash.
@@ -1094,7 +1098,11 @@ mod tests {
     #[tokio::test]
     async fn reviewer_excludes_unverified_execution_but_other_roles_see_it() {
         let (store, path) = store().await;
-        let memory = execution("unverified", json!({}), finding());
+        let memory = execution(
+            "unverified",
+            json!({"session_id": "test-session"}),
+            finding(),
+        );
 
         assert!(store
             .insert(
@@ -1137,6 +1145,7 @@ mod tests {
             EvidenceTrustClass::Observed,
             AuthorRole::Reviewer,
         );
+        public_memory.metadata["session_id"] = json!("test-session");
         public_memory.metadata["verification_state"] = json!("unverified");
         assert!(store
             .insert(
@@ -1178,7 +1187,7 @@ mod tests {
             .insert(
                 execution(
                     "reviewer-verified",
-                    json!({"verification_state": "verified"}),
+                    json!({"session_id": "test-session", "verification_state": "verified"}),
                     finding(),
                 ),
                 &StructuredPrincipal::test_verified(AuthorRole::Reviewer),
@@ -1212,6 +1221,7 @@ mod tests {
                 execution(
                     "composite",
                     json!({
+                        "session_id": "test-session",
                         "composite_summary": true,
                         "verification_state": "verified"
                     }),
@@ -1270,7 +1280,11 @@ mod tests {
         for (id, data) in [("attempt", attempt), ("anti-pattern", anti_pattern)] {
             assert!(store
                 .insert(
-                    execution(id, json!({"verification_state": "verified"}), data,),
+                    execution(
+                        id,
+                        json!({"session_id": "test-session", "verification_state": "verified"}),
+                        data,
+                    ),
                     &StructuredPrincipal::test_verified(AuthorRole::Implementer),
                 )
                 .await
@@ -1308,7 +1322,11 @@ mod tests {
         let principal = StructuredPrincipal::test_verified(AuthorRole::Implementer);
         assert!(store
             .insert(
-                execution("tampered-provenance", json!({}), finding()),
+                execution(
+                    "tampered-provenance",
+                    json!({"session_id": "test-session"}),
+                    finding(),
+                ),
                 &principal
             )
             .await
@@ -1468,6 +1486,35 @@ mod tests {
         );
         drop(store);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn load_for_role_rejects_missing_null_empty_and_non_string_sessions() {
+        for (index, metadata) in [
+            json!({}),
+            json!({"session_id": null}),
+            json!({"session_id": ""}),
+            json!({"session_id": 42}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (store, path) = store().await;
+            let principal = StructuredPrincipal::test_verified(AuthorRole::Implementer);
+            let memory = execution(&format!("malformed-session-{index}"), metadata, finding());
+            store.insert(memory, &principal).await.unwrap();
+
+            let error = store
+                .load_for_role("WI-TEST", AuthorRole::Implementer, &principal)
+                .await
+                .expect_err("malformed session metadata must fail closed");
+            assert!(matches!(
+                error,
+                AdapterError::Storage(message) if message == "CAPABILITY_SESSION_DENIED"
+            ));
+            drop(store);
+            let _ = fs::remove_file(path);
+        }
     }
 
     #[tokio::test]

@@ -37,9 +37,11 @@ def context():
              "captured_at": "2026-11-30T12:00:00Z"})
 
 
-def payload(w, s, c, p, key=None, d=None):
+def payload(w, s, c, p, key=None, d=None, metadata=None):
     result = {"work_item_id": w, "session_id": s, "content": c,
               "provenance": p}
+    if metadata is not None:
+        result["metadata"] = metadata
     if key is not None:
         result["idempotency_key"] = key
     if d is not None:
@@ -81,11 +83,15 @@ def run(binary, db, so_repo):
 
     w, s, p = context()
     c, key = "E2E persisted content", str(uuid.uuid4())
-    d = digest(w, s, c, p, {})
+    # Legacy flat retrieval intentionally exposes only explicitly public
+    # metadata. Keep the E2E fixture eligible without weakening that guard.
+    public_metadata = {"confidentiality_level": "public"}
+    d = digest(w, s, c, p, public_metadata)
     assert status(binary, db, w, s, "unknown", d)["result"]["status"] == "NOT_FOUND"
     print("PASS T02")
 
-    first = call_ma(binary, db, "store", payload(w, s, c, p, key, d))
+    first = call_ma(binary, db, "store", payload(w, s, c, p, key, d,
+                                                    public_metadata))
     assert first["ok"] and first["result"]["memory_id"]
     mid = first["result"]["memory_id"]
     st = status(binary, db, w, s, key, d)
@@ -93,23 +99,34 @@ def run(binary, db, so_repo):
     assert st["result"]["memory_id"] == mid and st["result"]["payload_digest"] == d
     print("PASS T03")
 
-    replay = call_ma(binary, db, "store", payload(w, s, c, p, key, d))
+    replay = call_ma(binary, db, "store", payload(w, s, c, p, key, d,
+                                                     public_metadata))
     assert replay["result"]["memory_id"] == mid
     assert status(binary, db, w, s, key, d)["result"]["status"] == "PERSISTED"
     print("PASS T04")
 
     other = "different content"
-    od = digest(w, s, other, p, {})
-    conflict = call_ma(binary, db, "store", payload(w, s, other, p, key, od))
+    od = digest(w, s, other, p, public_metadata)
+    conflict = call_ma(binary, db, "store", payload(w, s, other, p, key, od,
+                                                       public_metadata))
     assert not conflict["ok"] and conflict["error"]["code"] == "IDEMPOTENCY_CONFLICT"
     st = status(binary, db, w, s, key, od)
     assert st["ok"] and st["result"]["status"] == "IDEMPOTENCY_CONFLICT"
     print("PASS T05")
 
     w2 = "wi_" + str(uuid.uuid4())
-    d2 = digest(w2, s, c, p, {})
-    second = call_ma(binary, db, "store", payload(w2, s, c, p, key, d2))
+    d2 = digest(w2, s, c, p, public_metadata)
+    second = call_ma(binary, db, "store", payload(w2, s, c, p, key, d2,
+                                                     public_metadata))
     assert second["ok"] and second["result"]["memory_id"] != mid
+    scoped_status = status(binary, db, w2, s, key, d2)
+    assert scoped_status["result"]["status"] == "PERSISTED"
+    assert scoped_status["result"]["memory_id"] == second["result"]["memory_id"]
+    assert "content" not in scoped_status["result"]
+    cross_work_item_status = status(binary, db, "wi_" + str(uuid.uuid4()), s, key, d2)
+    assert cross_work_item_status["result"]["status"] == "NOT_FOUND"
+    cross_session_status = status(binary, db, w2, "other-session", key, d2)
+    assert cross_session_status["result"]["status"] == "NOT_FOUND"
     print("PASS T06")
 
     found = call_ma(binary, db, "retrieve", {
@@ -154,9 +171,10 @@ def run(binary, db, so_repo):
     else:
         cw, cs, cp = context()
         cc = "UTF-8 集成验证"
-        cd = digest(cw, cs, cc, cp, {})
+        cd = digest(cw, cs, cc, cp, public_metadata)
         saved = call_ma(binary, db, "store", payload(cw, cs, cc, cp,
-                                                       "utf8-e2e", cd))
+                                                       "utf8-e2e", cd,
+                                                       public_metadata))
         assert saved["ok"]
         entries = call_ma(binary, db, "retrieve", {
             "work_item_id": cw, "session_id": cs, "query": cc, "limit": 5})
