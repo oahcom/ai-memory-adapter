@@ -452,7 +452,9 @@ async fn handle(
 
     let has_capability = object.contains_key("capability");
 
-    if require_capability && !has_capability {
+    let is_store_status = version == CONTRACT_VERSION_V2
+        && object.get("operation").and_then(Value::as_str) == Some("get_store_status");
+    if require_capability && !has_capability && !is_store_status {
         return error_response_with_envelope(
             version,
             request_id_value,
@@ -840,18 +842,22 @@ async fn get_store_status(
     slot: &mut Option<SqliteStorage>,
     capability: Option<&VerifiedCapability>,
 ) -> Result<Value, Failure> {
+    let capability = capability.ok_or_else(|| {
+        Failure::new(
+            "CAPABILITY_MISSING",
+            "get_store_status requires a verified capability",
+        )
+    })?;
     let work_item_id = work_item_scope(payload)?;
     let session_id = required_str(payload, "session_id")?;
-    if let Some(capability) = capability {
-        if !capability.permits_work_item(&work_item_id)
-            || !capability.permits_session(&session_id)
-            || !capability.permits_operation("memory.retrieve")
-        {
-            return Err(Failure::new(
-                "CAPABILITY_SCOPE_DENIED",
-                "capability does not authorize this store-status lookup",
-            ));
-        }
+    if !capability.permits_work_item(&work_item_id)
+        || !capability.permits_session(&session_id)
+        || !capability.permits_operation("memory.retrieve")
+    {
+        return Err(Failure::new(
+            "CAPABILITY_SCOPE_DENIED",
+            "capability does not authorize this store-status lookup",
+        ));
     }
     let idempotency_key = required_str(payload, "idempotency_key")?;
     if idempotency_key.len() > MAX_REQUEST_ID_BYTES {

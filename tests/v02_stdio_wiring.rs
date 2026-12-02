@@ -1135,4 +1135,22 @@ fn get_store_status_enforces_signed_capability_work_item_and_session_scope() {
         true,
     ));
     assert_eq!(error_code(&missing), "CAPABILITY_MISSING");
+    assert_eq!(
+        missing["error"]["message"],
+        "get_store_status requires a verified capability"
+    );
+    let missing_without_enforcement = response(&invoke_configured(
+        &db,
+        &store_status_request(&item, session),
+        Some(&key_path),
+        false,
+    ));
+    assert_eq!(
+        error_code(&missing_without_enforcement),
+        "CAPABILITY_MISSING"
+    );
+    assert_eq!(
+        missing_without_enforcement["error"]["message"],
+        "get_store_status requires a verified capability"
+    );
 }

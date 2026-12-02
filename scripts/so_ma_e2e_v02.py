@@ -2,8 +2,10 @@
 """End-to-end flat v0.2 memory-stdio contract tests."""
 import argparse
 import hashlib
+import hmac
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,14 +20,58 @@ def digest(w, s, c, p, m):
     return hashlib.sha256(raw).hexdigest()
 
 
-def call_ma(binary, db, op, payload):
+CAPABILITY_KEY = b"0123456789abcdef0123456789abcdef"
+
+
+def _put_string(value):
+    encoded = value.encode("utf-8")
+    return struct.pack(">Q", len(encoded)) + encoded
+
+
+def _put_strings(values):
+    return struct.pack(">Q", len(values)) + b"".join(
+        _put_string(value) for value in values)
+
+
+def signed_capability(work_item_id, session_id):
+    capability = {
+        "capability_id": "cap-e2e-" + str(uuid.uuid4()),
+        "issuer": "SO",
+        "audience": "ma.memory-adapter",
+        "subject": "so-ma-e2e",
+        "role": "Worker",
+        "work_item_ids": [work_item_id],
+        "session_ids": [session_id],
+        "operations": ["memory.retrieve"],
+        "expires_at": 4102444800,
+        "max_spawn_depth": 0,
+        "current_spawn_depth": 0,
+    }
+    message = (b"MA-CAPABILITY-V1\0" +
+               b"".join(_put_string(capability[field]) for field in
+                       ("capability_id", "issuer", "audience", "subject", "role")) +
+               _put_strings(capability["work_item_ids"]) +
+               _put_strings(capability["session_ids"]) +
+               _put_strings(capability["operations"]) +
+               struct.pack(">QBB", capability["expires_at"], 0, 0))
+    capability["signature"] = hmac.new(
+        CAPABILITY_KEY, message, hashlib.sha256).hexdigest()
+    return capability
+
+
+def call_ma(binary, db, op, payload, capability=None, key_file=None):
     req = {"contract_version": "0.2", "request_id": str(uuid.uuid4()),
            "operation": op, "payload": payload}
     env = os.environ.copy()
     env.pop("MA_REQUIRE_CAPABILITY", None)
     env.pop("MA_CAPABILITY_KEY_FILE", None)
+    command = [binary, "--db", db]
+    if key_file is not None:
+        command.extend(["--capability-key-file", key_file])
+    if capability is not None:
+        req["capability"] = capability
     result = subprocess.run(
-        [binary, "--db", db], input=json.dumps(req, ensure_ascii=False) + "\n",
+        command, input=json.dumps(req, ensure_ascii=False) + "\n",
         text=True, capture_output=True, env=env, check=False)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout.splitlines()[0])
@@ -49,13 +95,17 @@ def payload(w, s, c, p, key=None, d=None, metadata=None):
     return result
 
 
-def status(binary, db, w, s, key, d):
+def status(binary, db, w, s, key, d, capability_key_file):
     return call_ma(binary, db, "get_store_status", {
         "work_item_id": w, "session_id": s,
-        "idempotency_key": key, "payload_digest": d})
+        "idempotency_key": key, "payload_digest": d},
+        capability=signed_capability(w, s), key_file=capability_key_file)
 
 
 def run(binary, db, so_repo):
+    capability_key_file = db + ".capability-key"
+    with open(capability_key_file, "wb") as key_file:
+        key_file.write(CAPABILITY_KEY)
     vectors = [
         ("wi-001", "session-ascii-001", "Deploy completed successfully.",
          {"source_type": "execution_result", "source_id": "run-001",
@@ -87,14 +137,14 @@ def run(binary, db, so_repo):
     # metadata. Keep the E2E fixture eligible without weakening that guard.
     public_metadata = {"confidentiality_level": "public"}
     d = digest(w, s, c, p, public_metadata)
-    assert status(binary, db, w, s, "unknown", d)["result"]["status"] == "NOT_FOUND"
+    assert status(binary, db, w, s, "unknown", d, capability_key_file)["result"]["status"] == "NOT_FOUND"
     print("PASS T02")
 
     first = call_ma(binary, db, "store", payload(w, s, c, p, key, d,
                                                     public_metadata))
     assert first["ok"] and first["result"]["memory_id"]
     mid = first["result"]["memory_id"]
-    st = status(binary, db, w, s, key, d)
+    st = status(binary, db, w, s, key, d, capability_key_file)
     assert st["result"]["status"] == "PERSISTED"
     assert st["result"]["memory_id"] == mid and st["result"]["payload_digest"] == d
     print("PASS T03")
@@ -102,7 +152,7 @@ def run(binary, db, so_repo):
     replay = call_ma(binary, db, "store", payload(w, s, c, p, key, d,
                                                      public_metadata))
     assert replay["result"]["memory_id"] == mid
-    assert status(binary, db, w, s, key, d)["result"]["status"] == "PERSISTED"
+    assert status(binary, db, w, s, key, d, capability_key_file)["result"]["status"] == "PERSISTED"
     print("PASS T04")
 
     other = "different content"
@@ -110,7 +160,7 @@ def run(binary, db, so_repo):
     conflict = call_ma(binary, db, "store", payload(w, s, other, p, key, od,
                                                        public_metadata))
     assert not conflict["ok"] and conflict["error"]["code"] == "IDEMPOTENCY_CONFLICT"
-    st = status(binary, db, w, s, key, od)
+    st = status(binary, db, w, s, key, od, capability_key_file)
     assert st["ok"] and st["result"]["status"] == "IDEMPOTENCY_CONFLICT"
     print("PASS T05")
 
@@ -119,13 +169,13 @@ def run(binary, db, so_repo):
     second = call_ma(binary, db, "store", payload(w2, s, c, p, key, d2,
                                                      public_metadata))
     assert second["ok"] and second["result"]["memory_id"] != mid
-    scoped_status = status(binary, db, w2, s, key, d2)
+    scoped_status = status(binary, db, w2, s, key, d2, capability_key_file)
     assert scoped_status["result"]["status"] == "PERSISTED"
     assert scoped_status["result"]["memory_id"] == second["result"]["memory_id"]
     assert "content" not in scoped_status["result"]
-    cross_work_item_status = status(binary, db, "wi_" + str(uuid.uuid4()), s, key, d2)
+    cross_work_item_status = status(binary, db, "wi_" + str(uuid.uuid4()), s, key, d2, capability_key_file)
     assert cross_work_item_status["result"]["status"] == "NOT_FOUND"
-    cross_session_status = status(binary, db, w2, "other-session", key, d2)
+    cross_session_status = status(binary, db, w2, "other-session", key, d2, capability_key_file)
     assert cross_session_status["result"]["status"] == "NOT_FOUND"
     print("PASS T06")
 
@@ -163,7 +213,7 @@ def run(binary, db, so_repo):
             assert missing_status.status == "NOT_FOUND"
         client.store(
             work_item_id=w, session_id=s, content="client integration",
-            provenance=prov)
+            provenance=prov, metadata={"confidentiality_level": "public"})
         entries = client.retrieve(
             work_item_id=w, session_id=s, query="client integration", limit=5)
         assert any(getattr(x, "content", None) == "client integration"
