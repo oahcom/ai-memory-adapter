@@ -1,8 +1,13 @@
-//! Independently compiled, role-scoped reviewer context.
+//! Legacy reviewer-context compatibility and verification helpers.
 //!
 //! Reviewer isolation is enforced before evidence is exposed. Implementer
 //! records are filtered, while unverifiable or mixed precompiled datasets
 //! are rejected in their entirety.
+//!
+//! Production memory compilation has one entry point: `ContextCompiler` via
+//! `memory-stdio` v0.2 `compile_context`. The reviewer-specific compiler below
+//! is retained only as a compatibility layer for existing callers and tests;
+//! new production integrations must not introduce a second compilation path.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -846,6 +851,9 @@ fn verify_candidate_authorization(
     Ok(())
 }
 
+/// Compatibility-only implementation retained for `tests/review_context.rs`.
+/// Production callers must use `context::ContextCompiler` through the
+/// authenticated `memory-stdio` v0.2 `compile_context` operation.
 fn compile_context_unverified(
     input: ReviewContextInput,
     options: CompileOptions,

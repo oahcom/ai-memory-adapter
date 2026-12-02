@@ -613,6 +613,48 @@ impl ConvergenceStore {
         Ok(())
     }
 
+    /// Persist the complete FSM evaluation snapshot for recovery by a later process.
+    pub async fn save_evaluation_state(
+        &self,
+        work_item_id: &str,
+        state_json: &str,
+        updated_at: &str,
+    ) -> AdapterResult<()> {
+        validate_work_item(work_item_id)?;
+        validate_timestamp(updated_at)?;
+        let _: serde_json::Value = serde_json::from_str(state_json).map_err(|_| {
+            code_error(
+                "INVALID_CONVERGENCE_EVENT",
+                "evaluation state is invalid JSON",
+            )
+        })?;
+        sqlx::query(
+            "INSERT INTO convergence_evaluation_state (work_item_id, state_json, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(work_item_id) DO UPDATE SET
+                state_json = excluded.state_json,
+                updated_at = excluded.updated_at",
+        )
+        .bind(work_item_id)
+        .bind(state_json)
+        .bind(updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        Ok(())
+    }
+
+    pub async fn load_evaluation_state(&self, work_item_id: &str) -> AdapterResult<Option<String>> {
+        validate_work_item(work_item_id)?;
+        sqlx::query_scalar(
+            "SELECT state_json FROM convergence_evaluation_state WHERE work_item_id = ?",
+        )
+        .bind(work_item_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_error)
+    }
+
     /// Retrieve the full convergence history for one WorkItem.
     ///
     /// Snapshot ordering is by sequence, not timestamp. No synthetic snapshot
