@@ -1559,8 +1559,8 @@ impl SqliteStorage {
         session_id: &str,
     ) -> Result<Option<TypedMemoryEnvelope>, TypedMemoryError> {
         Self::authorize_typed_read(capability, work_item_id, session_id)?;
-        let row = sqlx::query("SELECT * FROM typed_memories WHERE work_item_id = ? AND (? IS NULL OR repository = ?) AND memory_id = ? AND kind != 'attempt_record' AND verification_status = 'verified' AND provenance_node_id IS NOT NULL")
-            .bind(work_item_id).bind(repository).bind(repository).bind(memory_id).fetch_optional(self.pool()).await.map_err(storage)?;
+        let row = sqlx::query("SELECT * FROM typed_memories WHERE work_item_id = ? AND (? IS NULL OR repository = ?) AND memory_id = ? AND json_extract(created_by_json, '$.session_id') = ? AND kind != 'attempt_record' AND verification_status = 'verified' AND provenance_node_id IS NOT NULL")
+            .bind(work_item_id).bind(repository).bind(repository).bind(memory_id).bind(session_id).fetch_optional(self.pool()).await.map_err(storage)?;
         let memory = row.map(|row| decode_envelope(&row)).transpose()?;
         if let Some(envelope) = memory {
             if self
@@ -1589,8 +1589,8 @@ impl SqliteStorage {
         if limit > 100 {
             return Err(invalid("limit must not exceed 100"));
         }
-        let rows = sqlx::query("SELECT * FROM typed_memories WHERE work_item_id = ? AND (? IS NULL OR repository = ?) AND (? IS NULL OR kind = ?) AND (? IS NULL OR verification_status = ?) AND kind != 'attempt_record' AND verification_status = 'verified' AND provenance_node_id IS NOT NULL ORDER BY created_at DESC, memory_id ASC LIMIT ? OFFSET ?")
-            .bind(work_item_id).bind(repository).bind(repository).bind(filter.kind.as_deref()).bind(filter.kind.as_deref()).bind(filter.verification_status.as_deref()).bind(filter.verification_status.as_deref()).bind(limit as i64).bind(filter.offset as i64).fetch_all(self.pool()).await.map_err(storage)?;
+        let rows = sqlx::query("SELECT * FROM typed_memories WHERE work_item_id = ? AND (? IS NULL OR repository = ?) AND (? IS NULL OR kind = ?) AND json_extract(created_by_json, '$.session_id') = ? AND (? IS NULL OR verification_status = ?) AND kind != 'attempt_record' AND verification_status = 'verified' AND provenance_node_id IS NOT NULL ORDER BY created_at DESC, memory_id ASC LIMIT ? OFFSET ?")
+            .bind(work_item_id).bind(repository).bind(repository).bind(filter.kind.as_deref()).bind(filter.kind.as_deref()).bind(session_id).bind(filter.verification_status.as_deref()).bind(filter.verification_status.as_deref()).bind(limit as i64).bind(filter.offset as i64).fetch_all(self.pool()).await.map_err(storage)?;
         let candidates = rows
             .iter()
             .map(decode_envelope)
@@ -1626,7 +1626,7 @@ impl SqliteStorage {
         session_id: &str,
     ) -> Result<Option<StoreReceipt>, TypedMemoryError> {
         Self::authorize_typed_read(capability, work_item_id, session_id)?;
-        self.get_store_receipt_in_scope(work_item_id, repository, request_id)
+        self.get_store_receipt_in_scope(work_item_id, repository, request_id, session_id)
             .await
     }
 
@@ -1635,6 +1635,7 @@ impl SqliteStorage {
         work_item_id: &str,
         repository: Option<&str>,
         request_id: &str,
+        session_id: &str,
     ) -> Result<Option<StoreReceipt>, TypedMemoryError> {
         let row = sqlx::query(
             "SELECT sr.request_id, sr.request_digest, sr.scope_key,
@@ -1643,11 +1644,13 @@ impl SqliteStorage {
              INNER JOIN typed_memories AS tm ON tm.memory_id = sr.memory_id
              WHERE tm.work_item_id = ?
                AND (? IS NULL OR tm.repository = ?)
+               AND json_extract(tm.created_by_json, '$.session_id') = ?
                AND sr.request_id = ?",
         )
         .bind(work_item_id)
         .bind(repository)
         .bind(repository)
+        .bind(session_id)
         .bind(request_id)
         .fetch_optional(self.pool())
         .await

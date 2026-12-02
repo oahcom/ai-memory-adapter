@@ -695,6 +695,33 @@ fn v02_capability_worker_and_reviewer_enforcement() {
         .expect("Worker store must return memory_id")
         .to_owned();
 
+    // A caller may have several authorized sessions, but each request is
+    // constrained to the explicitly selected session.
+    let other_session_store = attach_capability(
+        typed_store_request(
+            "cap_worker_store_other_session",
+            &item_a,
+            REPO_ALPHA,
+            "capability-worker-other-session-invariant",
+            reviewer_session,
+        ),
+        signed_capability("Worker", &item_a, &sessions, &operations),
+    );
+    let other_session_stored = response(&invoke_configured(
+        &db,
+        &other_session_store,
+        Some(&key_path),
+        true,
+    ));
+    assert_eq!(
+        other_session_stored["ok"],
+        Value::Bool(true),
+        "{other_session_stored}"
+    );
+    let other_session_memory_id = other_session_stored["result"]["memory_id"]
+        .as_str()
+        .expect("second session store must return memory_id");
+
     let worker_retrieve = attach_capability(
         typed_retrieve_request(
             "cap_worker_retrieve",
@@ -713,20 +740,24 @@ fn v02_capability_worker_and_reviewer_enforcement() {
     assert_eq!(retrieved["ok"], Value::Bool(true), "{retrieved}");
     assert_eq!(retrieved["result"]["count"], 1);
     assert_eq!(retrieved["result"]["memories"][0]["memory_id"], memory_id);
+    assert_ne!(
+        retrieved["result"]["memories"][0]["memory_id"],
+        other_session_memory_id
+    );
 
     let counts = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("runtime must build")
         .block_on(database_counts(&db));
-    assert_eq!(counts, (0, 1, 1));
+    assert_eq!(counts, (0, 2, 2));
 
     let reviewer_retrieve = attach_capability(
         typed_retrieve_request(
             "cap_reviewer_retrieve",
             &item_a,
             REPO_ALPHA,
-            Some(reviewer_session),
+            Some(worker_session),
         ),
         signed_capability("Reviewer", &item_a, &sessions, &["memory.retrieve"]),
     );
