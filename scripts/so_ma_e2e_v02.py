@@ -3,6 +3,8 @@
 import argparse
 import hashlib
 import hmac
+import inspect
+import types
 import json
 import os
 import struct
@@ -33,7 +35,7 @@ def _put_strings(values):
         _put_string(value) for value in values)
 
 
-def signed_capability(work_item_id, session_id):
+def signed_capability(work_item_id, session_id, operations=None):
     capability = {
         "capability_id": "cap-e2e-" + str(uuid.uuid4()),
         "issuer": "SO",
@@ -42,7 +44,7 @@ def signed_capability(work_item_id, session_id):
         "role": "Worker",
         "work_item_ids": [work_item_id],
         "session_ids": [session_id],
-        "operations": ["memory.retrieve"],
+        "operations": operations if operations is not None else ["memory.retrieve"],
         "expires_at": 4102444800,
         "max_spawn_depth": 0,
         "current_spawn_depth": 0,
@@ -195,22 +197,54 @@ def run(binary, db, so_repo):
             MemoryAdapterClient,
             MemoryProvenance,
         )
-        client = MemoryAdapterClient(
-            [binary, "--db", db], contract_version="0.2",
-            timeout_seconds=20)
+        client_command = [binary, "--db", db]
+        client_kwargs = {
+            "contract_version": "0.2",
+            "timeout_seconds": 20,
+        }
+        client_params = inspect.signature(
+            MemoryAdapterClient.__init__).parameters
+        capability_enabled = "capability_signer" in client_params
+        if capability_enabled:
+            client_command.extend([
+                "--capability-key-file", capability_key_file,
+            ])
+
+            def capability_snapshot_provider(
+                    work_item_id, session_id, operation,
+                    current_spawn_depth):
+                return types.SimpleNamespace(
+                    work_item_id=work_item_id,
+                    session_id=session_id)
+
+            def capability_signer(
+                    snapshot, operation, current_spawn_depth, ttl_seconds):
+                return signed_capability(
+                    snapshot.work_item_id, snapshot.session_id,
+                    operations=[operation])
+
+            client_kwargs.update(
+                capability_enabled=True,
+                capability_signer=capability_signer,
+                capability_snapshot_provider=capability_snapshot_provider,
+            )
         prov = MemoryProvenance(
             source_type="execution_result", source_id="e2e-client",
             captured_at="2026-11-30T12:00:00Z")
         if "get_store_status" in CLIENT_OPERATIONS_BY_VERSION.get("0.2", ()):
-            client_status = client.get_store_status(
+            status_client = MemoryAdapterClient(client_command, **client_kwargs)
+            client_status = status_client.get_store_status(
                 work_item_id=w, session_id=s, idempotency_key=key,
                 payload_digest=d)
             assert client_status.status == "PERSISTED"
             assert client_status.memory_id == mid
-            missing_status = client.get_store_status(
+            missing_status = status_client.get_store_status(
                 work_item_id=w, session_id=s, idempotency_key="unknown",
                 payload_digest=d)
             assert missing_status.status == "NOT_FOUND"
+        client = MemoryAdapterClient(
+            [binary, "--db", db], contract_version="0.2",
+            timeout_seconds=20)
         client.store(
             work_item_id=w, session_id=s, content="client integration",
             provenance=prov, metadata={"confidentiality_level": "public"})
