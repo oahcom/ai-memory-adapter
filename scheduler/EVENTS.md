@@ -254,10 +254,19 @@ on-disk revision is still N.
 A successful replacement writes revision N+1.
 
 A revision mismatch is never resolved by overwriting the newer state.
-`save_state()` performs exactly one disk-revision check and one conditional
-write attempt. If the observed revision differs from the expected revision,
-the operation immediately fails with exit code 7 (`EXIT_CONFLICT`). It does
-not retry or replay the caller's state snapshot.
+`save_state()` retries a bounded CAS operation up to three times. On a
+revision mismatch it rereads the latest ledger and merges only safe additions:
+new per-WorkItem reports, new consumed event IDs, and monotonic event-history
+records. The latest lease map wins because acquire/renew/release/expiry intent
+cannot be inferred safely from an already-mutated stale snapshot. Conflicting
+report values, event identity mutations, pending-transaction changes, or a
+non-mergeable event history fail closed with exit code 7 (`EXIT_CONFLICT`).
+Retries use bounded exponential backoff when the revision changes during the
+compare/write window.
+
+The merge never replaces the consumed-event map, dead-letter history, or
+failure history wholesale. Existing dead letters are retained, and duplicate
+event additions are deduplicated by their canonical JSON representation.
 
 This section describes the scheduler's state-revision CAS only. It does not
 describe event-delivery retries: a failed event is written to `dead_letters`

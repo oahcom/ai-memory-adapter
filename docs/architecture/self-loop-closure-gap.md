@@ -149,32 +149,35 @@
 
 ### A6. WorkItem DAG 与并发合并队列
 
-**判定 = 未闭合**
+**判定 = 半闭合（Track 7 实现后；真实 DAG 负载与外部 merge 事件来源仍缺失）**
 
 **代码证据**
 
 - `scripts/workitem_scheduler.py:validate_dag`：执行 DAG 环检测。
 - `scripts/workitem_scheduler.py:dependencies_ready`：要求父 WorkItem 状态为 `MERGED`。
 - `scripts/workitem_scheduler.py:apply_event`：接受带有严格 `merge_sha` 的 `WORK_ITEM_MERGED` 事件，并将子项标记为 `REBASE_REQUIRED`。
-- `scripts/workitem_scheduler.py:verify`：通过 git diff/rev-parse 只读核验原变更集是否消失，并区分 `ALREADY_IN_BASE`、`INTENTIONALLY_DROPPED` 和 `UNEXPECTEDLY_MISSING`。
-- `scripts/workitem_scheduler.py:save_state`：执行单次磁盘 revision 检查和条件写入；冲突立即返回 `EXIT_CONFLICT(7)`，不再执行 `CAS_RETRIES = 3` 重试循环。
-- `scheduler/work-items.json`：`items: []`。
-- `scheduler/state.json`：`leases/events/reports` 均为空。
+- `scripts/workitem_scheduler.py:verify`：按 §4 比较原 PR 三点文件集与 rebase 后两点文件集，保留新增/缺失差集；同时记录逐 commit diff、`git cherry` 与 `git range-diff`，对未匹配或改写且未进入 base 的原 commit fail closed，并区分 `ALREADY_IN_BASE`、`INTENTIONALLY_DROPPED` 和 `UNEXPECTEDLY_MISSING`。
+- `scripts/workitem_scheduler.py:save_state`：执行有界 `CAS_RETRIES = 3` 重读、退避与可安全合并的 revision 冲突恢复；重叠写入或耗尽时精确返回 `EXIT_CONFLICT(7)`，事件消费与 dead-letter 历史不做覆盖式合并。
+- `scripts/workitem_scheduler.py:rebase`：默认 dry-run；显式 `--execute` 才在指定工作树执行 `git rebase`，随后调用 `verify` 核对原 PR 变更集。
+- `scripts/workitem_scheduler.py:tick`：扫描依赖就绪节点、回收过期租约并汇报 `REBASE_REQUIRED`；`.github/workflows/workitem-scheduler-tick.yml` 提供 cron 与手动入口。
+- `.github/workflows/ci.yml`：`test` job 执行 `protection_guard.py --self-test`，目标仓库内使用 `GITHUB_TOKEN` 执行只读保护漂移检查。
+- `scheduler/work-items.json`：当前包含 `AID-2026-002`（PR #122，状态 `MERGED`），不是空队列；tick 在此基线上返回无就绪节点。
+- `scheduler/state.json`：revision 5；无 lease、一个已消费 `WORK_ITEM_MERGED` 事件、无 dead letter、一个历史 verify report。空队列行为由独立回归测试覆盖。
 - `scheduler/EVENTS.md`：明确其 CAS 说明仅描述 state-revision CAS，不描述事件投递重试。
 
 **具体缺失机制**
 
 1. DAG 当前没有任何 WorkItem，无法形成实际依赖关系或调度负载。
 2. scheduler state 没有 lease、event 或 report 记录。
-3. 没有 cron、workflow 或其他生产调用者周期性运行调度脚本。
-4. `apply_event` 仅把子项置为 `REBASE_REQUIRED`，没有实际 rebase 执行器。
-5. `verify` 只读核验变更集，没有将核验结果推进到真实队列执行或合并流程。
-6. `save_state` 的 revision CAS 冲突立即失败，不包含重试或事件投递恢复机制。
-7. 父项状态依赖 `MERGED` 事件，但没有生产事件来源和调度闭环。
+3. 已有 cron / workflow 调用 tick，但空 DAG 下不会产生实际执行负载；tick 只扫描与回收租约，不自动 acquire、push 或 merge。
+4. 已有受控 rebase 执行器和 verify 防丢失门禁，但仍需真实 PR/merge 事件来源及工作项执行者。
+5. `verify` 仍是变更集核验，不代表真实队列已完成合并。
+6. CAS 冲突可安全重读合并不冲突的变更；同一键冲突与耗尽仍 fail closed 为 exit 7。
+7. 父项状态仍依赖 `WORK_ITEM_MERGED` 事件，外部事件采集与生产投递闭环尚未接入。
 
 **结论**
 
-DAG 校验、租约、状态写入和只读 rebase 核验机制已经存在，但当前队列为空，也没有生产调度者、事件来源和 rebase 执行器。判定为未闭合。
+DAG 校验、租约、CAS 冲突恢复、周期 tick 与受控 rebase/verify 已具备可调用实现；但当前队列为空，且无外部 merge 事件采集、真实执行者及 merge 闭环。因此仅判半闭合，不将空队列或 dry-run 误报为生产执行闭环。
 
 ---
 
@@ -254,7 +257,7 @@ DAG 校验、租约、状态写入和只读 rebase 核验机制已经存在，�
 | A3 记忆编译器 | **未闭合** |
 | A4 收敛控制论 | **半闭合** |
 | A5 能力衰减与安全边界 | **半闭合** |
-| A6 WorkItem DAG 与并发合并队列 | **未闭合** |
+| A6 WorkItem DAG 与并发合并队列 | **半闭合** |
 
 **自循环闭环尚未闭合。**
 

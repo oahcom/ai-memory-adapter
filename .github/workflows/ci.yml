@@ -13,6 +13,7 @@ jobs:
       contents: read
       pull-requests: read
       checks: read
+      administration: read
     steps:
     - uses: actions/checkout@v4
     - name: Prepare private SQLite test directory
@@ -25,6 +26,13 @@ jobs:
       uses: actions/setup-python@v5
       with:
         python-version: '3.12'
+    - name: Test branch protection guard
+      run: python tools/protection_guard.py --self-test
+    - name: Check live branch protection drift (target repository only)
+      if: ${{ github.repository == 'oahcom/ai-memory-adapter' }}
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: python tools/protection_guard.py --auth-file env:GITHUB_TOKEN
     - name: Test WorkItem scheduler
       run: python scripts/test_workitem_scheduler.py
     - name: Test read-only MA scheduler

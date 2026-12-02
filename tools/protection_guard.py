@@ -68,16 +68,19 @@ def write_json(path, value):
 
 
 def api_get(url, auth_file):
-    raw = Path(auth_file).read_text(
-        encoding="utf-8-sig"
-    ).strip()
+    if auth_file == "env:GITHUB_TOKEN":
+        raw = os.environ.get("GITHUB_TOKEN", "").strip()
+        scheme = "Bearer "
+    else:
+        raw = Path(auth_file).read_text(encoding="utf-8-sig").strip()
+        scheme = "Basic "
 
     if not raw:
         raise GuardError("Authentication file is empty")
 
     headers = {
         "Accept": "application/vnd.github+json",
-        "Authorization": "Basic " + raw,
+        "Authorization": scheme + raw,
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "MA-Protection-Guard",
     }
@@ -741,10 +744,7 @@ def main():
 
     parser.add_argument(
         "--auth-file",
-        default=os.path.join(
-            os.environ.get("TEMP", "."),
-            "gh_b64.txt",
-        ),
+        default=os.path.join(os.environ.get("TEMP", "."), "gh_b64.txt"),
     )
 
     parser.add_argument(

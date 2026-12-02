@@ -27,6 +27,7 @@ EVENT_TYPES = {"WORK_ITEM_MERGED", "RETRY_FAILURE", "CIRCUIT_BREAKER_OPEN", "CIR
 TTL_SECONDS = 1800
 RENEW_INTERVAL_SECONDS = 600
 LOCK_STALE_SECONDS = 1800
+CAS_RETRIES = 3
 
 EXIT_CONFIG = 2
 EXIT_BLOCKED = 3
@@ -90,9 +91,10 @@ class GitRunner:
             )
         return result.stdout.strip()
 
-    def files(self, base: str, head: str) -> list[str]:
+    def files(self, base: str, head: str, triple_dot: bool = False) -> list[str]:
+        comparison = f"{base}...{head}" if triple_dot else f"{base}..{head}"
         raw = self.run(
-            "diff", "--name-only", "--no-renames", "-z", base, head
+            "diff", "--name-only", "--no-renames", "-z", comparison
         )
         return sorted(set(path for path in raw.split("\0") if path))
 
@@ -109,6 +111,68 @@ class GitRunner:
         if result.returncode:
             return None
         return result.stdout.strip()
+
+    def commit_audit(self, original_base: str, original_head: str,
+                     new_base: str, new_head: str) -> dict:
+        original_commits = self.run(
+            "log", "--reverse", "--format=%H", f"{original_base}..{original_head}"
+        ).splitlines()
+        rebased_commits = self.run(
+            "log", "--reverse", "--format=%H", f"{new_base}..{new_head}"
+        ).splitlines()
+        cherry = self.run("cherry", "-v", new_base, original_head)
+        if original_commits and rebased_commits:
+            range_diff = self.run(
+                "range-diff", "--no-color",
+                f"{original_base}..{original_head}",
+                f"{new_base}..{new_head}",
+            )
+        elif original_commits:
+            range_diff = "\n".join(
+                f"< {commit[:12]} {commit}" for commit in original_commits
+            )
+        else:
+            range_diff = "\n".join(
+                f"> {commit[:12]} {commit}" for commit in rebased_commits
+            )
+        # A '+' commit not represented by an exact '=' range-diff match is
+        # not automatically accepted. It may have been dropped or rewritten;
+        # fail closed so a reviewer can inspect its actual patch/behavior.
+        plus_hashes = {
+            line.split()[1] for line in cherry.splitlines()
+            if line.startswith("+") and len(line.split()) > 1
+        }
+        unresolved = []
+        if original_commits and not rebased_commits:
+            unresolved.extend(
+                {"commit": commit[:12], "marker": "<"}
+                for commit in original_commits
+                if any(commit.startswith(short) or short.startswith(commit[:12])
+                       for short in plus_hashes)
+            )
+        for line in range_diff.splitlines():
+            match = re.match(r"^\s*\d+:\s+([0-9a-f]+)\s+([=!<>])", line)
+            if match and match.group(2) in {"!", "<"}:
+                short = match.group(1)
+                if any(commit.startswith(short) for commit in plus_hashes):
+                    unresolved.append({"commit": short, "marker": match.group(2)})
+        return {
+            "original_commits": original_commits,
+            "rebased_commits": rebased_commits,
+            "original_commit_diffs": {
+                commit: self.run("show", "--format=", "--no-ext-diff",
+                                 "--no-renames", commit)
+                for commit in original_commits
+            },
+            "rebased_commit_diffs": {
+                commit: self.run("show", "--format=", "--no-ext-diff",
+                                 "--no-renames", commit)
+                for commit in rebased_commits
+            },
+            "cherry": cherry.splitlines(),
+            "range_diff": range_diff.splitlines(),
+            "unresolved_commits": unresolved,
+        }
 
 
 def normalize_path(value: str) -> str:
@@ -616,20 +680,158 @@ class Scheduler:
             else expected_revision
         )
 
-        actual = self._disk_revision()
-        if actual != expected:
-            raise SchedulerError(
-                f"state revision conflict: expected={expected} actual={actual}",
-                EXIT_CONFLICT,
-            )
+        original = json.loads(canonical_json(state))
+        base_revision = expected
+        for attempt in range(CAS_RETRIES):
+            latest_raw = self._read_state_disk()
+            latest = empty_state() if latest_raw is None else self._migrate_state(latest_raw)
+            actual = latest["revision"]
+            candidate = json.loads(canonical_json(original))
+            if actual != base_revision:
+                # Rebase only disjoint, monotonic changes. Never replace an
+                # event ledger wholesale: dead letters and consumed IDs are
+                # durable idempotency evidence and must not be lost.
+                candidate = json.loads(canonical_json(latest))
+                # Lease mutations (renew/release/expiry) are not safely
+                # inferable from a caller's already-mutated snapshot, so the
+                # latest lease map wins on a stale revision. Reports are
+                # append-by-WorkItem in this API: add absent keys, but reject
+                # a competing value for an existing key.
+                for key, record in original.get("reports", {}).items():
+                    current = latest["reports"].get(key)
+                    if current is None:
+                        candidate["reports"][key] = record
+                    elif current != record:
+                        raise SchedulerError(
+                            f"state revision conflict: reports.{key} changed concurrently",
+                            EXIT_CONFLICT,
+                        )
+                proposed_events = original.get("events", {})
+                latest_events = latest.get("events", {})
+                for event_id, record in proposed_events.get("consumed", {}).items():
+                    current = latest_events["consumed"].get(event_id)
+                    if current is None:
+                        candidate["events"]["consumed"][event_id] = record
+                    elif current != record:
+                        raise SchedulerError("event replay payload conflict", EXIT_CONFLICT)
+                for key in ("dead_letters", "failures"):
+                    combined = list(latest_events.get(key, []))
+                    known = {canonical_json(item) for item in combined}
+                    for item in proposed_events.get(key, []):
+                        marker = canonical_json(item)
+                        if marker not in known:
+                            combined.append(item)
+                            known.add(marker)
+                    candidate["events"][key] = combined
+                for key in ("pending", "failures_history_complete"):
+                    proposed = proposed_events.get(key)
+                    current = latest_events.get(key)
+                    if proposed != current:
+                        raise SchedulerError(
+                            f"event {key} changed concurrently", EXIT_CONFLICT
+                        )
+            candidate["schema_version"] = 2
+            candidate["revision"] = actual + 1
+            # Recheck immediately before replace; a competing writer causes
+            # another bounded merge attempt rather than a blind overwrite.
+            if self._disk_revision() != actual:
+                if attempt + 1 < CAS_RETRIES:
+                    time.sleep(0.01 * (2 ** attempt))
+                    continue
+                raise SchedulerError("state revision conflict: retry limit exhausted", EXIT_CONFLICT)
+            atomic_write(self.state, candidate)
+            state.clear()
+            state.update(candidate)
+            return candidate
+        raise SchedulerError("state revision conflict: retry limit exhausted", EXIT_CONFLICT)
 
-        candidate = json.loads(canonical_json(state))
-        candidate["schema_version"] = 2
-        candidate["revision"] = expected + 1
-        atomic_write(self.state, candidate)
-        state.clear()
-        state.update(candidate)
-        return candidate
+    def tick(self, now: int | None = None) -> dict:
+        """Return ready DAG nodes and reclaim expired leases under the state CAS."""
+        now = int(time.time()) if now is None else now
+        with self.mutex():
+            self._recover_pending()
+            config = self.load_config()
+            by_id = {item["id"]: item for item in config["items"]}
+            state = self.load_state()
+            expired = sorted(key for key, lease in state["leases"].items()
+                             if lease.get("expires_at", 0) <= now)
+            for key in expired:
+                state["leases"].pop(key, None)
+            ready = [item["id"] for item in config["items"]
+                     if item["status"] in ACTIVE_STATES and dependencies_ready(item, by_id)]
+            rebase = [item["id"] for item in config["items"]
+                      if item["status"] == "REBASE_REQUIRED"]
+            if expired:
+                self.save_state(state, expected_revision=state["revision"])
+            return {"ready": ready, "expired_leases": expired,
+                    "rebase_required": rebase, "revision": state["revision"]}
+
+    def rebase(self, item_id: str, worktree: Path, upstream: str,
+               original_base: str, original_head: str, execute: bool = False) -> dict:
+        """Plan or perform a controlled rebase, then verify the original path set."""
+        item, _ = self.get_item(item_id)
+        if item["status"] != "REBASE_REQUIRED":
+            raise SchedulerError(
+                f"{item_id} is not awaiting rebase", EXIT_BLOCKED
+            )
+        worktree = worktree.resolve()
+        if not worktree.is_dir() or not (worktree / ".git").exists():
+            raise SchedulerError("rebase worktree must be an existing Git worktree")
+        runner = GitRunner(worktree)
+        if runner.run("rev-parse", "--show-toplevel") != str(worktree):
+            raise SchedulerError("--worktree must name the Git worktree root")
+        for value in (original_base, original_head):
+            if not SHA_RE.fullmatch(value):
+                raise SchedulerError(f"invalid recorded Git SHA: {value}")
+        if not upstream or upstream.startswith("-"):
+            raise SchedulerError("invalid rebase upstream")
+        upstream = runner.run("rev-parse", "--verify", f"{upstream}^{{commit}}")
+        current_head = runner.run("rev-parse", "HEAD")
+        current_base = runner.run("merge-base", "HEAD", upstream)
+        plan = {"work_item_id": item_id, "worktree": str(worktree),
+                "upstream": upstream, "original_base": original_base,
+                "original_head": original_head, "current_head": current_head,
+                "current_base": current_base, "execute": bool(execute)}
+        if not execute:
+            return {"mode": "dry-run", **plan}
+        if current_head != original_head:
+            raise SchedulerError("worktree HEAD differs from recorded original_head", EXIT_CONFLICT)
+        if runner.run("status", "--porcelain"):
+            raise SchedulerError("rebase worktree must be clean before --execute", EXIT_BLOCKED)
+        runner.run("rebase", upstream)
+        new_head = runner.run("rev-parse", "HEAD")
+        new_base = runner.run("merge-base", "HEAD", upstream)
+        report = self.verify(item_id, original_base, original_head,
+                             new_base, new_head, runner)
+        if report["result"] != "PASS":
+            raise SchedulerError("rebase verification detected missing PR changes", EXIT_INTEGRITY)
+        # Project the verified transition through the existing durable
+        # pending-config protocol. A crash after the intent write is replayed
+        # by the next scheduler operation; unverified rebases never clear the
+        # REBASE_REQUIRED state.
+        with self.mutex():
+            self._recover_pending()
+            config = self.load_config()
+            current = next((entry for entry in config["items"]
+                            if entry["id"] == item_id), None)
+            if current is None or current["status"] != "REBASE_REQUIRED":
+                raise SchedulerError("WorkItem changed during rebase", EXIT_CONFLICT)
+            target = json.loads(canonical_json(config))
+            next(entry for entry in target["items"]
+                 if entry["id"] == item_id)["status"] = "READY"
+            state = self.load_state()
+            if state["events"].get("pending") is not None:
+                raise SchedulerError("another scheduler transaction is pending", EXIT_CONFLICT)
+            state["events"]["pending"] = {
+                "transaction_id": uuid.uuid4().hex,
+                "event_id": f"rebase:{item_id}:{new_head}",
+                "target_config": target,
+                "result": {"status": "REBASE_VERIFIED", "new_head": new_head},
+            }
+            self.save_state(state, expected_revision=state["revision"])
+            self._recover_pending()
+        return {"mode": "executed", **plan, "new_base": new_base,
+                "new_head": new_head, "verification": report}
 
     def _cleanup_temporary_files(self) -> None:
         for name in ("state.json.*.tmp", "work-items.json.*.tmp"):
@@ -1363,8 +1565,11 @@ class Scheduler:
                 raise SchedulerError(f"invalid Git SHA: {value}")
 
         waivers = waivers or {}
-        original = runner.files(original_base, original_head)
+        original = runner.files(original_base, original_head, triple_dot=True)
         current = runner.files(new_base, new_head)
+        commit_audit = runner.commit_audit(
+            original_base, original_head, new_base, new_head
+        )
         original_set = set(original)
         current_set = set(current)
         classifications = []
@@ -1412,8 +1617,13 @@ class Scheduler:
             "new_head": new_head,
             "original_files": original,
             "new_files": current,
+            "added_files": sorted(set(current) - set(original)),
             "classifications": classifications,
+            "commit_audit": commit_audit,
         }
+
+        if commit_audit["unresolved_commits"]:
+            report["result"] = "FAIL"
 
         with self.mutex():
             self._recover_pending()
@@ -1465,6 +1675,19 @@ def main() -> int:
     verify.add_argument("original_head")
     verify.add_argument("new_base")
     verify.add_argument("new_head")
+
+    tick = sub.add_parser("tick")
+    tick.add_argument("--now", type=int, default=None)
+
+    rebase = sub.add_parser("rebase")
+    rebase.add_argument("item")
+    rebase.add_argument("--worktree", type=Path, required=True)
+    rebase.add_argument("--upstream", required=True)
+    rebase.add_argument("--original-base", required=True)
+    rebase.add_argument("--original-head", required=True)
+    rebase_mode = rebase.add_mutually_exclusive_group()
+    rebase_mode.add_argument("--dry-run", action="store_true", default=True)
+    rebase_mode.add_argument("--execute", action="store_true")
 
     event = sub.add_parser("event")
     event_sub = event.add_subparsers(dest="event_command", required=True)
@@ -1531,6 +1754,19 @@ def main() -> int:
             )
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0 if report["result"] == "PASS" else EXIT_INTEGRITY
+
+        if args.command == "tick":
+            result = scheduler.tick(args.now)
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0
+
+        if args.command == "rebase":
+            result = scheduler.rebase(
+                args.item, args.worktree, args.upstream,
+                args.original_base, args.original_head, args.execute,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
 
         if args.command == "event" and args.event_command == "apply":
             result = scheduler.apply_event(read_event(args.file))

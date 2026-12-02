@@ -167,6 +167,25 @@ class SchedulerTests(unittest.TestCase):
             "ci.yml",
         )
 
+    def test_verify_detects_dropped_commit_even_when_same_path_changes(self):
+        (self.root / "shared.txt").write_text("base\n", encoding="utf-8")
+        base = commit(self.root, "base")
+        git(self.root, "checkout", "-b", "original")
+        (self.root / "shared.txt").write_text("base\nrequired PR line\n", encoding="utf-8")
+        original_head = commit(self.root, "required PR change")
+        git(self.root, "checkout", "-b", "new-base", base)
+        (self.root / "shared.txt").write_text("base\nunrelated replacement\n", encoding="utf-8")
+        new_base = commit(self.root, "new base change")
+        git(self.root, "checkout", "-b", "rebased-with-loss", new_base)
+        (self.root / "shared.txt").write_text("base\nunrelated replacement\nextra\n", encoding="utf-8")
+        new_head = commit(self.root, "unrelated follow-up")
+        report = self.scheduler.verify(
+            "AID-2026-907", base, original_head, new_base, new_head,
+            GitRunner(self.root),
+        )
+        self.assertEqual(report["result"], "FAIL")
+        self.assertTrue(report["commit_audit"]["unresolved_commits"])
+
     def test_merge_queue_reorder_preserves_integrity_result(self):
         (self.root / "ci.yml").write_text(
             "old\n",
@@ -498,7 +517,7 @@ class SchedulerTests(unittest.TestCase):
             1,
         )
 
-    def test_concurrent_ledger_write_conflict(self):
+    def test_concurrent_ledger_disjoint_reports_merge_without_loss(self):
         self.configure([
             self.item("AID-2026-701", ["src/core"])
         ])
@@ -525,20 +544,19 @@ class SchedulerTests(unittest.TestCase):
             "result": "PASS"
         }
 
-        with self.assertRaises(SchedulerError) as caught:
-            self.scheduler.save_state(
-                writer_two,
-                expected_revision=writer_two["revision"],
-            )
-
-        self.assertEqual(caught.exception.code, EXIT_CONFLICT)
+        self.scheduler.save_state(
+            writer_two,
+            expected_revision=writer_two["revision"],
+        )
 
         final_state = self.scheduler.load_state()
         self.assertIn("writer_one", final_state["reports"])
-        self.assertNotIn("writer_two", final_state["reports"])
+        self.assertIn("writer_two", final_state["reports"])
 
     def test_save_state_conflict_is_single_attempt_and_docs_match(self):
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.state = self.root / "scheduler" / "state.json"
+        scheduler.state.write_text(json.dumps(empty_state()), encoding="utf-8")
         revision_checks = []
 
         def disk_revision():
@@ -553,7 +571,7 @@ class SchedulerTests(unittest.TestCase):
                 expected_revision=0,
             )
 
-        self.assertEqual(len(revision_checks), 1)
+        self.assertEqual(len(revision_checks), 3)
         self.assertEqual(raised.exception.code, EXIT_CONFLICT)
 
         events_path = (
@@ -564,7 +582,7 @@ class SchedulerTests(unittest.TestCase):
         events_text = events_path.read_text(encoding="utf-8")
 
         self.assertIn(
-            "`save_state()` performs exactly one disk-revision check",
+            "`save_state()` retries a bounded CAS operation up to three times",
             events_text,
         )
         self.assertNotIn(
@@ -953,6 +971,98 @@ class SchedulerTests(unittest.TestCase):
                 item_id, "ci:test", "evt-" + "9" * 64,
             )
         self.assertEqual(caught.exception.code, EXIT_INTEGRITY)
+
+
+    def test_nonempty_dag_tick_advances_only_dependency_ready_nodes(self):
+        parent = "AID-2026-901"
+        child = "AID-2026-902"
+        blocked = "AID-2026-903"
+        self.configure([
+            self.item(parent, ["src/parent"], status="MERGED"),
+            self.item(child, ["src/child"], [parent]),
+            self.item(blocked, ["src/blocked"], [child]),
+        ])
+        result = self.scheduler.tick(now=1000)
+        self.assertEqual(result["ready"], [child])
+        self.assertEqual(result["rebase_required"], [])
+        self.assertEqual(result["expired_leases"], [])
+
+    def test_empty_dag_tick_remains_idle_without_state_creation(self):
+        result = self.scheduler.tick(now=1000)
+        self.assertEqual(result["ready"], [])
+        self.assertEqual(result["expired_leases"], [])
+        self.assertEqual(result["rebase_required"], [])
+        self.assertFalse((self.root / "scheduler" / "state.json").exists())
+
+    def test_save_state_retries_and_merges_disjoint_revision(self):
+        state_path = self.root / "scheduler" / "state.json"
+        state_path.write_text(json.dumps(empty_state()), encoding="utf-8")
+        stale = self.scheduler.load_state()
+        stale["reports"]["mine"] = {"result": "PASS"}
+        concurrent = empty_state()
+        concurrent["revision"] = 1
+        concurrent["reports"]["other"] = {"result": "PASS"}
+        state_path.write_text(json.dumps(concurrent), encoding="utf-8")
+        saved = self.scheduler.save_state(stale, expected_revision=0)
+        self.assertEqual(saved["revision"], 2)
+        self.assertEqual(set(saved["reports"]), {"mine", "other"})
+
+    def test_save_state_cas_retry_exhaustion_returns_exit_7(self):
+        state = empty_state()
+        with patch.object(self.scheduler, "_disk_revision", side_effect=[1, 2, 3]):
+            with self.assertRaises(SchedulerError) as caught:
+                self.scheduler.save_state(state, expected_revision=0)
+        self.assertEqual(caught.exception.code, EXIT_CONFLICT)
+        self.assertFalse((self.root / "scheduler" / "state.json").exists())
+
+    def test_controlled_rebase_executes_and_verifies_original_changes(self):
+        self.configure([self.item("AID-2026-904", ["original.txt"], status="REBASE_REQUIRED")])
+        (self.root / "original.txt").write_text("base\n", encoding="utf-8")
+        base = commit(self.root, "base")
+        git(self.root, "checkout", "-b", "feature")
+        (self.root / "original.txt").write_text("feature change\n", encoding="utf-8")
+        original_head = commit(self.root, "feature change")
+        git(self.root, "checkout", "-b", "upstream", base)
+        (self.root / "upstream.txt").write_text("upstream\n", encoding="utf-8")
+        upstream = commit(self.root, "upstream change")
+        git(self.root, "checkout", "feature")
+        plan = self.scheduler.rebase(
+            "AID-2026-904", self.root, upstream, base, original_head,
+            execute=False,
+        )
+        self.assertEqual(plan["mode"], "dry-run")
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), original_head)
+        result = self.scheduler.rebase(
+            "AID-2026-904", self.root, upstream, base, original_head,
+            execute=True,
+        )
+        self.assertEqual(result["mode"], "executed")
+        self.assertEqual(result["verification"]["result"], "PASS")
+        self.assertIn("original.txt", result["verification"]["new_files"])
+        self.assertEqual(
+            self.scheduler.load_config()["items"][0]["status"], "READY"
+        )
+
+    def test_tick_reclaims_expired_lease_and_reports_rebase_required(self):
+        item_id = "AID-2026-905"
+        rebase_id = "AID-2026-906"
+        self.configure([
+            self.item(item_id, ["src/ready"]),
+            self.item(rebase_id, ["src/rebase"], status="REBASE_REQUIRED"),
+        ])
+        state = empty_state()
+        state["leases"][item_id] = {
+            "work_item_id": item_id, "token": "expired",
+            "acquired_at": 1, "expires_at": 10, "paths": ["src/ready"],
+        }
+        (self.root / "scheduler" / "state.json").write_text(
+            json.dumps(state), encoding="utf-8",
+        )
+        result = self.scheduler.tick(now=20)
+        self.assertEqual(result["ready"], [item_id])
+        self.assertEqual(result["expired_leases"], [item_id])
+        self.assertEqual(result["rebase_required"], [rebase_id])
+        self.assertNotIn(item_id, self.scheduler.load_state()["leases"])
 
 
 if __name__ == "__main__":
