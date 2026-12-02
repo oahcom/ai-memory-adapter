@@ -1,6 +1,9 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 
 pub const SCHEMA_VERSION: u64 = 1;
 pub const MAX_FIX_ROUNDS: u64 = 3;
@@ -46,7 +49,7 @@ impl Verdict {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DefectVector {
     pub ci_failures: u64,
     pub blockers: u64,
@@ -369,8 +372,8 @@ fn validate_regressions(event: &Value) -> Result<(), Verdict> {
     Ok(())
 }
 
-#[derive(Default)]
-struct EvaluationState {
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct EvaluationState {
     state: String,
     previous_vector: Option<DefectVector>,
     previous_review_vector: Option<DefectVector>,
@@ -380,21 +383,21 @@ struct EvaluationState {
     frozen_head_sha: Option<String>,
     freeze_event_id: Option<String>,
     previous_fix_round: u64,
-    previous_fingerprint: Option<(u64, String)>,
+    fingerprint_occurrences: BTreeMap<String, u64>,
     previous_event_id: Option<String>,
     last_event_fingerprint: Option<String>,
-    pending_action: Option<&'static str>,
+    pending_action: Option<String>,
 }
 
 impl EvaluationState {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             state: "INTAKE".to_string(),
             ..Self::default()
         }
     }
 
-    fn process(&mut self, event: &Value) -> Result<(), Verdict> {
+    pub fn process(&mut self, event: &Value) -> Result<(), Verdict> {
         // Priority: evidence completeness, structural violations, then convergence breakers.
         validate_event_shape(event)?;
 
@@ -545,22 +548,21 @@ impl EvaluationState {
         }
 
         if to == "BOUNDED_FIX" {
-            if let Some(fingerprint) = event["error_fingerprints"]
+            for fingerprint in event["error_fingerprints"]
                 .as_array()
                 .unwrap()
-                .first()
-                .and_then(Value::as_str)
+                .iter()
+                .filter_map(Value::as_str)
             {
-                if let Some((previous_round, previous)) = &self.previous_fingerprint {
-                    if *previous_round + 1 == round && previous == fingerprint {
-                        validate_strategy_change(event)?;
-                        self.pending_action = Some("CHANGE_STRATEGY");
-                    }
+                let occurrences = self
+                    .fingerprint_occurrences
+                    .entry(fingerprint.to_owned())
+                    .or_default();
+                *occurrences = occurrences.saturating_add(1);
+                if *occurrences >= REPEATED_FINGERPRINT_LIMIT {
+                    validate_strategy_change(event)?;
+                    self.pending_action = Some("CHANGE_STRATEGY".to_owned());
                 }
-
-                self.previous_fingerprint = Some((round, fingerprint.to_string()));
-            } else {
-                self.previous_fingerprint = None;
             }
 
             if round >= MAX_FIX_ROUNDS && self.previous_vector.is_some() {
@@ -571,7 +573,7 @@ impl EvaluationState {
                     && self.stagnant_review_rounds < STAGNANT_REVIEW_ROUNDS_LIMIT.saturating_sub(1)
                 {
                     validate_escalation(event)?;
-                    self.pending_action = Some("ESCALATE_SPLIT");
+                    self.pending_action = Some("ESCALATE_SPLIT".to_owned());
                 }
             }
         }
@@ -580,7 +582,7 @@ impl EvaluationState {
             || event.get("model_control_lost").and_then(Value::as_bool) == Some(true)
         {
             validate_rotation(event)?;
-            self.pending_action = Some("SESSION_ROTATE");
+            self.pending_action = Some("SESSION_ROTATE".to_owned());
         }
 
         let vector = DefectVector::from_event(event)
@@ -607,7 +609,7 @@ impl EvaluationState {
                 }
 
                 if self.stagnant_review_rounds >= STAGNANT_REVIEW_ROUNDS_LIMIT {
-                    self.pending_action = Some("CHANGE_STRATEGY");
+                    self.pending_action = Some("CHANGE_STRATEGY".to_owned());
                 }
             }
 
@@ -619,9 +621,20 @@ impl EvaluationState {
 
         Ok(())
     }
+
+    pub fn pending_action(&self) -> Option<&str> {
+        self.pending_action.as_deref()
+    }
 }
 
 pub fn evaluate(document: &Value) -> Verdict {
+    let mut state = EvaluationState::new();
+    evaluate_with_state(document, &mut state)
+}
+
+/// Evaluate an event batch against a caller-owned state snapshot. The caller
+/// can persist the state after a successful batch and restore it in another process.
+pub fn evaluate_with_state(document: &Value, state: &mut EvaluationState) -> Verdict {
     if document.get("schema_version").and_then(Value::as_u64) != Some(SCHEMA_VERSION) {
         return Verdict::violation("SCHEMA_VERSION_INVALID");
     }
@@ -631,7 +644,16 @@ pub fn evaluate(document: &Value) -> Verdict {
         _ => return Verdict::incomplete("EVENTS_MISSING"),
     };
 
-    let mut state = EvaluationState::new();
+    // A WorkItem may enter another bounded convergence cycle after a prior
+    // MERGED terminal state. Retain the fingerprint ledger across cycles while
+    // resetting only the per-cycle FSM fields.
+    if state.state == "MERGED"
+        && events.first().and_then(|event| field(event, "from")) == Some("INTAKE")
+    {
+        let fingerprint_occurrences = std::mem::take(&mut state.fingerprint_occurrences);
+        *state = EvaluationState::new();
+        state.fingerprint_occurrences = fingerprint_occurrences;
+    }
 
     for event in events {
         if let Err(verdict) = state.process(event) {
@@ -647,11 +669,107 @@ pub fn evaluate(document: &Value) -> Verdict {
         return Verdict::violation("DEFECT_VECTOR_NOT_ZERO");
     }
 
-    if let Some(action) = state.pending_action {
-        return Verdict::action(action, "CONTROL_ACTION_REQUIRED");
+    if let Some(action) = state.pending_action.as_deref() {
+        let static_action = match action {
+            "SESSION_ROTATE" => "SESSION_ROTATE",
+            "CHANGE_STRATEGY" => "CHANGE_STRATEGY",
+            "ESCALATE_SPLIT" => "ESCALATE_SPLIT",
+            _ => "CONTROL_ACTION_REQUIRED",
+        };
+        return Verdict::action(static_action, "CONTROL_ACTION_REQUIRED");
     }
 
     Verdict::pass()
+}
+
+/// A validated, deterministic command emitted by the convergence gate.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct ConvergenceAction {
+    pub action_id: String,
+    pub action: String,
+    pub event_id: Option<String>,
+    pub payload: Value,
+}
+
+impl ConvergenceAction {
+    pub fn new(action: &str, event: &Value) -> Result<Self, Verdict> {
+        if !matches!(
+            action,
+            "SESSION_ROTATE" | "CHANGE_STRATEGY" | "ESCALATE_SPLIT"
+        ) {
+            return Err(Verdict::violation("CONTROL_ACTION_INVALID"));
+        }
+        let payload = match action {
+            "SESSION_ROTATE" => event.get("summary_artifact"),
+            "CHANGE_STRATEGY" => event.get("strategy_change"),
+            "ESCALATE_SPLIT" => event.get("escalation"),
+            _ => None,
+        }
+        .cloned()
+        .ok_or_else(|| Verdict::incomplete("CONTROL_ACTION_PAYLOAD_MISSING"))?;
+        let identity = serde_json::json!({
+            "action": action,
+            "event_id": field(event, "event_id"),
+            "payload": payload,
+        });
+        let bytes = serde_json::to_vec(&identity)
+            .map_err(|_| Verdict::incomplete("EVENT_SERIALIZATION_FAILED"))?;
+        Ok(Self {
+            action_id: sha256(&bytes),
+            action: action.to_owned(),
+            event_id: field(event, "event_id").map(str::to_owned),
+            payload,
+        })
+    }
+}
+
+/// Dispatch boundary for executable convergence control actions.
+pub trait ConvergenceActionDispatcher {
+    fn dispatch(&self, action: &ConvergenceAction) -> Result<(), String>;
+}
+
+/// Append-only JSONL audit dispatcher. Re-dispatching an identical action is
+/// idempotent: an existing action_id is not written a second time.
+#[derive(Debug, Clone)]
+pub struct JsonlConvergenceActionDispatcher {
+    path: PathBuf,
+}
+
+impl JsonlConvergenceActionDispatcher {
+    pub fn new(path: impl AsRef<Path>) -> Self {
+        Self {
+            path: path.as_ref().to_path_buf(),
+        }
+    }
+}
+
+impl ConvergenceActionDispatcher for JsonlConvergenceActionDispatcher {
+    fn dispatch(&self, action: &ConvergenceAction) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        if self.path.exists() {
+            let file = std::fs::File::open(&self.path).map_err(|error| error.to_string())?;
+            for line in BufReader::new(file).lines() {
+                let line = line.map_err(|error| error.to_string())?;
+                if serde_json::from_str::<ConvergenceAction>(&line)
+                    .is_ok_and(|record| record.action_id == action.action_id)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        let encoded = serde_json::to_vec(action).map_err(|error| error.to_string())?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|error| error.to_string())?;
+        file.write_all(&encoded)
+            .map_err(|error| error.to_string())?;
+        file.write_all(b"\n").map_err(|error| error.to_string())?;
+        file.sync_data().map_err(|error| error.to_string())
+    }
 }
 
 #[cfg(test)]

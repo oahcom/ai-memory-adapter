@@ -2182,7 +2182,6 @@ fn unsupported_operation_is_version_independent() {
     let operations = [
         "store_typed",
         "retrieve_typed",
-        "compile_context",
         "record_convergence",
         "retrieve_convergence",
         "frobnicate",

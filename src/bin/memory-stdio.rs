@@ -513,6 +513,7 @@ async fn handle(
                 .zip(object.get("payload").and_then(Value::as_object))
                 .is_some_and(|(operation, payload)| {
                     is_typed_v2_request(operation, payload)
+                        || operation == "compile_context"
                         || operation == "get_store_status"
                         || payload.get("capability").and_then(Value::as_str)
                             == Some("compile_context")
@@ -561,9 +562,10 @@ async fn handle(
 
     let operation_allowed = match version {
         CONTRACT_VERSION => matches!(operation, "store" | "retrieve"),
-        CONTRACT_VERSION_V2 => {
-            matches!(operation, "store" | "retrieve" | "get_store_status")
-        }
+        CONTRACT_VERSION_V2 => matches!(
+            operation,
+            "store" | "retrieve" | "compile_context" | "get_store_status"
+        ),
         _ => false,
     };
     if !operation_allowed {
@@ -601,17 +603,16 @@ async fn handle(
         );
     }
 
-    // The compile_context marker selects the typed, read-only compiler path.
-    // It is not a new wire operation: the operation remains "retrieve".
-    if payload.get("capability").and_then(Value::as_str) == Some("compile_context") {
-        if version != CONTRACT_VERSION_V2 || operation != "retrieve" {
+    // compile_context is a first-class v0.2 operation. Retain the old
+    // retrieve+marker spelling as a compatibility alias.
+    if operation == "compile_context"
+        || payload.get("capability").and_then(Value::as_str) == Some("compile_context")
+    {
+        if version != CONTRACT_VERSION_V2 || !matches!(operation, "compile_context" | "retrieve") {
             return error_response_with_envelope(
                 version,
                 request_id_value,
-                &Failure::new(
-                    "INVALID_REQUEST",
-                    "compile_context requires a v0.2 retrieve request",
-                ),
+                &Failure::new("INVALID_REQUEST", "compile_context requires a v0.2 request"),
             );
         }
 

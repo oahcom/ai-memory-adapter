@@ -1247,6 +1247,17 @@ async fn initialize_schema(
         .map_err(storage_error)?;
 
         sqlx::query(
+            "CREATE TABLE IF NOT EXISTS convergence_evaluation_state (
+                work_item_id TEXT PRIMARY KEY NOT NULL,
+                state_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )",
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+
+        sqlx::query(
             "CREATE TABLE IF NOT EXISTS convergence_fix_rounds (
                 record_id TEXT PRIMARY KEY NOT NULL,
                 work_item_id TEXT NOT NULL,
