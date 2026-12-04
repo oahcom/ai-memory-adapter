@@ -95,6 +95,10 @@ fn input() -> ReviewContextInput {
         cross_repository_handoff_verified: false,
         base_sha: BASE.into(),
         head_sha: HEAD.into(),
+        target_revision: "main".into(),
+        approved_prompt_digest: "review-context-prompt".into(),
+        allowed_paths: vec!["src".into()],
+        changed_paths: vec!["src/lib.rs".into()],
         frozen_spec: EvidenceDocument {
             content: "Frozen reviewer specification".into(),
             source: EvidenceSource::FrozenSpecification,
@@ -126,7 +130,13 @@ fn input() -> ReviewContextInput {
                 "wi-review-fixture",
                 "oahcom/ai-memory-adapter",
                 BASE,
-                "review-context-scope",
+                &ai_memory_adapter::loop_driver::research_scope_digest_from_parts(
+                    "wi-review-fixture",
+                    "main",
+                    "review-context-prompt",
+                    &["src".into()],
+                    &["src/lib.rs".into()],
+                ),
                 HEAD,
             ),
         ],
@@ -155,6 +165,24 @@ fn compile_with_options(
         fixture.authorization,
         &fixture.binding,
     )
+}
+
+#[test]
+fn research_artifact_scope_must_match_independent_review_scope() {
+    let mut value = input();
+    let check = value
+        .checks
+        .iter_mut()
+        .find(|check| check.kind == ai_memory_adapter::review_context::CheckKind::ResearchArtifact)
+        .unwrap();
+    let mut gate: serde_json::Value = serde_json::from_str(&check.result).unwrap();
+    gate["brief"]["scope_digest"] = serde_json::Value::String("sha256-rg1:stale-scope".into());
+    gate["dossier"]["scope_digest"] = serde_json::Value::String("sha256-rg1:stale-scope".into());
+    check.result = serde_json::to_string(&gate).unwrap();
+    assert_eq!(
+        compile(value),
+        Err(ReviewContextError::ResearchArtifactInvalid)
+    );
 }
 
 #[test]

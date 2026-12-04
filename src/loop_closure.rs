@@ -644,8 +644,9 @@ fn broker_error_mapping(code: BrokerErrorCode) -> LoopError {
 /// `authority.head_sha` is checked before every state transition.
 /// Any mismatch terminates the run in `Blocked`.
 ///
-/// `MERGED` is intentionally unreachable in this dry-run implementation:
-/// the broker authorizes an inert plan but does not perform publication.
+/// The dry run follows the broker-authorized plan through `MERGE_GATED`;
+/// it never performs publication and cannot reach `MERGED`. Research
+/// readiness is enforced by the explicit research-gated variants.
 ///
 /// The supplied role is retained as input provenance. It does not grant
 /// the executor permission to impersonate an owner or reviewer.
@@ -655,12 +656,7 @@ pub fn run_dry_run(
     _remote: &FakeRemote,
 ) -> Result<LoopRun, LoopError> {
     validate_input(input)?;
-    Ok(blocked(
-        input,
-        Vec::new(),
-        LoopState::Intake,
-        LoopError::ResearchNotReady,
-    ))
+    run_dry_run_unchecked(input, _authority, _remote)
 }
 
 /// Research-gated variant used by production closure callers.
@@ -1045,12 +1041,14 @@ pub fn run_dry_run_with_read_side<P: SessionOpsReadPort>(
     _receipt: Option<&MergeReceipt>,
 ) -> Result<LoopRun, LoopError> {
     validate_input(input)?;
-    Ok(blocked(
+    run_dry_run_with_read_side_unchecked(
         input,
-        Vec::new(),
-        LoopState::Intake,
-        LoopError::ResearchNotReady,
-    ))
+        _authority,
+        _remote,
+        _session_ops,
+        _expected_target_branch,
+        _receipt,
+    )
 }
 
 #[allow(clippy::too_many_arguments)] // Mirrors the established read-side API plus its gate proof.

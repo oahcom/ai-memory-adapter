@@ -29,8 +29,8 @@ The v3 review input consists of exactly three evidence classes:
 
 Existing public Rust types evolve in place:
 
-- `ReviewContextInput` gains `repo_context: Option<EvidenceDocument>` and `session_attestation: Option<ReviewerSessionAttestation>`.
-- `ReviewerContext` gains mandatory `repo_context: EvidenceDocument` and `session_attestation: ReviewerSessionAttestation`.
+- `ReviewContextInput` gains `repo_context: Option<EvidenceDocument>`, `session_attestation: Option<ReviewerSessionAttestation>`, and independently supplied research-scope inputs: `target_revision`, `approved_prompt_digest`, `allowed_paths`, and `changed_paths` (alongside its `work_item_id`).
+- `ReviewerContext` gains mandatory `repo_context: EvidenceDocument`, `session_attestation: ReviewerSessionAttestation`, and the complete `research_scope` binding. These scope fields are included in `context_hash`; `REVIEW_CONTEXT_SCHEMA_VERSION` remains `3`.
 - `ReviewIdentity` retains all existing fields and validation semantics.
 - `EvidenceSource` gains `RepoContext`.
 - `ReviewContextError` gains `MissingRepoContext` and `IncompleteAntiPatternEvidence`.
@@ -39,7 +39,7 @@ Existing public Rust types evolve in place:
 
 The two integration-test construction helpers in `tests/review_context.rs` and `tests/review_verdict.rs` must populate the new fields.
 
-There is no legacy compiler entry point. Missing v3 fields produce `INCOMPLETE` evidence or a compilation error. A caller must not construct a usable `ReviewerContext` without RepoContext.
+There is no legacy compiler entry point. Missing v3 fields produce `INCOMPLETE` evidence or a compilation error. A caller must not construct a usable `ReviewerContext` without RepoContext or its independently supplied research scope. Reviewer validation recomputes the v1 scope digest from these fields using the loop-side domain, tuple serialization, and sorted path lists; the digest in a research artifact is never an authority for its own expected scope. A research artifact is optional under this v3 contract. If present, it must be valid and READY for its classification; a `DEEP_RESEARCH` artifact additionally requires independently visible mandatory evidence and acceptance-criteria evidence. Absence of an artifact alone does not invalidate a Complete verdict.
 
 ## 3. Evidence class A: Frozen Specification
 

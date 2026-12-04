@@ -647,14 +647,32 @@ pub fn research_scope_digest_with_paths(
     allowed_paths: &[String],
     changed_paths: &[String],
 ) -> String {
+    research_scope_digest_from_parts(
+        &event.common.work_item_id,
+        &event.common.target_revision,
+        &event.common.approved_prompt_digest,
+        allowed_paths,
+        changed_paths,
+    )
+}
+
+/// Computes the v1 research scope using the exact tuple serialization and
+/// sorting contract shared by dispatch, closure, and independent review.
+pub fn research_scope_digest_from_parts(
+    work_item_id: &str,
+    target_revision: &str,
+    approved_prompt_digest: &str,
+    allowed_paths: &[String],
+    changed_paths: &[String],
+) -> String {
     let mut allowed_paths = allowed_paths.to_vec();
     let mut changed_paths = changed_paths.to_vec();
     allowed_paths.sort();
     changed_paths.sort();
     let material = serde_json::to_vec(&(
-        event.common.work_item_id.as_str(),
-        event.common.target_revision.as_str(),
-        event.common.approved_prompt_digest.as_str(),
+        work_item_id,
+        target_revision,
+        approved_prompt_digest,
         allowed_paths,
         changed_paths,
     ))

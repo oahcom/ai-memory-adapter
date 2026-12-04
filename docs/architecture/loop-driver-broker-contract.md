@@ -955,7 +955,24 @@ AUTONOMOUS_PUBLICATION = DISABLED
 
 ## MA-R1 Research readiness gate (normative)
 
-Before a pending event can produce a `DecisionRequest`, `dispatch_pending` MUST validate its WorkItem-bound `research_gate` against the authoritative snapshot base SHA, repository full name, and a domain-separated scope digest. The event payload MUST include `repository_full_name`; `changed_paths` participates in the scope digest. Missing, malformed, stale, wrong-WorkItem, or incomplete research is a rejected dispatch, not a new role or lifecycle state. Rejection is observable through the existing `DispatchReport.rejected` count and durable event `REJECTED` state. Explicit role selection and `--role auto` are subject to identical checks.
+Before a pending event can produce a `DecisionRequest`, `dispatch_pending` MUST validate its WorkItem-bound `research_gate` against the authoritative snapshot base SHA, repository full name, and a domain-separated scope digest.
+
+The following fields are mandatory. `repository_id` is the numeric GitHub repository identifier in the envelope and flattened common payload; `repository_full_name` is the canonical `owner/name` binding in the payload.
+
+| Field | Location / type | Required validation |
+|---|---|---|
+| `repository_id` | envelope and common payload: unsigned integer | Present and equal in both locations; must match the authoritative repository binding |
+| `repository_full_name` | payload: non-empty string | Must identify the repository bound to the research dossier |
+| `work_item_id` | flattened common payload: non-empty string | Must match the authoritative WorkItem snapshot and artifact |
+| `target_revision` | flattened common payload: non-empty string | Included in the independently computed research scope |
+| `work_category` | flattened common payload: non-empty string | Required common-event identity field |
+| `approved_prompt_digest` | flattened common payload: non-empty string | Must select the authoritative snapshot and is included in the scope |
+| `changed_paths` | payload: array of non-empty strings | Required even when empty; every entry must be a string; participates in sorted scope serialization |
+| `research_gate` | payload: `ResearchGateArtifact` object | Required; must parse and validate as READY for its classification, WorkItem, repository, base SHA, and independently computed scope |
+
+The `research_gate` object has the exact Rust/JSON shape `{ risk_metadata, decision, dossier, brief }`. `decision` is mandatory and contains mandatory `classification`, `score`, and `override_reasons`. `risk_metadata` is optional; when present, all `ResearchRiskMetadata` fields are required. `dossier` and `brief` are optional at the artifact type boundary, but when present must contain every field in `EvidenceDossier` and `ResearchBrief`, respectively. Readiness validation requires a valid brief; `DEEP_RESEARCH` additionally requires a dossier. The dossier's scope and the brief's scope must both match the independently computed digest. No nested value may supply a missing top-level event binding.
+
+A missing field, wrong type, empty required scalar, empty path entry, malformed artifact, or binding/readiness mismatch MUST reject the event. The event is durably transitioned to `REJECTED`, and the rejection increments `DispatchReport.rejected`; it does not create a new role or lifecycle state. Explicit role selection and `--role auto` are subject to identical checks. Missing fields are not defaulted or inferred from artifact contents. This is an intentional strict-compatibility change: older event producers that omit any required field are incompatible and must be upgraded; the consumer MUST reject rather than silently accept or synthesize the missing value.
 
 The direct `loop-driver` execution path MUST repeat validation against the authoritative `work_item_authority` snapshot before delivery-ledger claim and before `execute_delivery`. A retry is a new attempt at the same gate, not an exemption. Dry-run uses a read-only connection and reports the gate result without claiming or mutating ledger state. A missing snapshot is not a reason to trust event-supplied baseline metadata.
 

@@ -427,14 +427,21 @@ async fn prepare_pending(
         .payload
         .get("changed_paths")
         .and_then(serde_json::Value::as_array)
-        .map(|paths| {
-            paths
-                .iter()
-                .filter_map(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            DispatchError::Research("changed_paths is required and must be an array".into())
+        })?
+        .iter()
+        .map(|path| {
+            path.as_str()
+                .filter(|value| !value.trim().is_empty())
                 .map(str::to_owned)
-                .collect::<Vec<_>>()
+                .ok_or_else(|| {
+                    DispatchError::Research(
+                        "changed_paths entries must be non-empty strings".into(),
+                    )
+                })
         })
-        .unwrap_or_default();
+        .collect::<Result<Vec<_>, _>>()?;
     validate_research_gate(
         research_gate.as_ref(),
         &validated.common.work_item_id,

@@ -427,6 +427,10 @@ pub struct ReviewContextInput {
     pub cross_repository_handoff_verified: bool,
     pub base_sha: String,
     pub head_sha: String,
+    pub target_revision: String,
+    pub approved_prompt_digest: String,
+    pub allowed_paths: Vec<String>,
+    pub changed_paths: Vec<String>,
     pub frozen_spec: EvidenceDocument,
     pub diff: EvidenceDocument,
     pub repo_context: Option<EvidenceDocument>,
@@ -453,6 +457,15 @@ pub struct ContextAnchors {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewerResearchScope {
+    pub work_item_id: String,
+    pub target_revision: String,
+    pub approved_prompt_digest: String,
+    pub allowed_paths: Vec<String>,
+    pub changed_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReviewerContext {
     pub schema_version: u64,
     pub compiler_version: String,
@@ -466,6 +479,7 @@ pub struct ReviewerContext {
     pub session_attestation: ReviewerSessionAttestation,
     pub base_sha: String,
     pub head_sha: String,
+    pub research_scope: ReviewerResearchScope,
     pub diff: EvidenceDocument,
     pub checks: Vec<DeterministicCheck>,
     pub findings: Vec<ContextRecord>,
@@ -869,10 +883,10 @@ fn verify_candidate_authorization(
 
 fn validate_research_artifact_checks(
     checks: &[DeterministicCheck],
-    work_item_id: &str,
     repository: &str,
     base_sha: &str,
     head_sha: &str,
+    scope: &ReviewerResearchScope,
 ) -> Result<(), ReviewContextError> {
     let mut research_checks = checks
         .iter()
@@ -885,18 +899,19 @@ fn validate_research_artifact_checks(
     }
     let gate: crate::loop_driver::ResearchGateArtifact = serde_json::from_str(&check.result)
         .map_err(|_| ReviewContextError::ResearchArtifactInvalid)?;
-    let expected_scope = gate
-        .brief
-        .as_ref()
-        .ok_or(ReviewContextError::ResearchArtifactInvalid)?
-        .scope_digest
-        .as_str();
+    let expected_scope = crate::loop_driver::research_scope_digest_from_parts(
+        &scope.work_item_id,
+        &scope.target_revision,
+        &scope.approved_prompt_digest,
+        &scope.allowed_paths,
+        &scope.changed_paths,
+    );
     let readiness = crate::loop_driver::validate_research_gate(
         Some(&gate),
-        work_item_id,
+        &scope.work_item_id,
         repository,
         base_sha,
-        expected_scope,
+        &expected_scope,
     )
     .map_err(|_| ReviewContextError::ResearchArtifactInvalid)?;
     let brief = gate
@@ -961,12 +976,19 @@ fn compile_context_unverified(
     verify_reviewer_session_attestation(session_attestation, &input.head_sha)?;
     verify_attestation_identity(session_attestation, &input.identity)?;
 
+    let research_scope = ReviewerResearchScope {
+        work_item_id: input.work_item_id.clone(),
+        target_revision: input.target_revision.clone(),
+        approved_prompt_digest: input.approved_prompt_digest.clone(),
+        allowed_paths: input.allowed_paths.clone(),
+        changed_paths: input.changed_paths.clone(),
+    };
     validate_research_artifact_checks(
         &input.checks,
-        &input.work_item_id,
         &input.repository_id,
         &input.base_sha,
         &input.head_sha,
+        &research_scope,
     )?;
 
     for check in &input.checks {
@@ -1055,6 +1077,7 @@ fn compile_context_unverified(
         session_attestation: session_attestation.clone(),
         base_sha: input.base_sha.clone(),
         head_sha: input.head_sha.clone(),
+        research_scope,
         diff: input.diff,
         checks,
         findings: accepted,

@@ -109,12 +109,13 @@ fn execute_with_authority(
 }
 
 #[test]
-fn green_implementation_without_research_cannot_close() {
+fn run_dry_run_preserves_legacy_merge_gated_semantics() {
     let input = valid_input();
     let result = run_dry_run(&input, &authority(), &FakeRemote::default()).unwrap();
-    assert_eq!(result.terminal_state, LoopState::Blocked);
-    assert_eq!(result.failure.unwrap().code, LoopError::ResearchNotReady);
-    assert!(result.artifacts.is_empty());
+    assert_eq!(result.terminal_state, LoopState::MergeGated);
+    assert!(result.failure.is_none());
+    assert!(!result.merge_gate_authorized());
+    assert!(!result.autonomous_publication);
 }
 
 #[test]
