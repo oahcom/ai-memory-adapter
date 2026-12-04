@@ -115,6 +115,23 @@ impl Fixture {
 
         assert_ok(&response);
     }
+
+    fn seed_memory(&self, work_item_id: &str, session_id: &str, content: &str) {
+        let request = json!({
+            "contract_version": "0.1",
+            "request_id": format!("cross-session-seed-{}", Uuid::new_v4()),
+            "operation": "store",
+            "payload": store_payload_for(work_item_id, session_id, content)
+        });
+        let response = self.invoke(&request, false);
+        assert_ok(&response);
+    }
+
+    fn seed_cross_session_memories(&self) {
+        self.seed_memory(WI_A, "s001", "capability regression test current session");
+        self.seed_memory(WI_A, "s002", "capability regression test previous session");
+        self.seed_memory(WI_B, "s002", "capability regression test other work item");
+    }
 }
 
 fn sign_capability(mut value: Value) -> Value {
@@ -138,12 +155,15 @@ fn sign_capability(mut value: Value) -> Value {
 }
 
 fn capability(role: &str) -> Value {
+    capability_with_sessions(role, &["s001"])
+}
+
+fn capability_with_sessions(role: &str, session_ids: &[&str]) -> Value {
     let (operations, subject) = if role == "Reviewer" {
         (json!(["memory.retrieve"]), "reviewer-001")
     } else {
         (json!(["memory.store", "memory.retrieve"]), "worker-001")
     };
-
     sign_capability(json!({
         "capability_id": format!("cap-{}", Uuid::new_v4()),
         "issuer": "SO",
@@ -151,7 +171,7 @@ fn capability(role: &str) -> Value {
         "subject": subject,
         "role": role,
         "work_item_ids": [WI_A],
-        "session_ids": ["s001"],
+        "session_ids": session_ids,
         "operations": operations,
         "expires_at": 4102444800u64,
         "max_spawn_depth": 0,
@@ -192,6 +212,23 @@ fn store_payload() -> Value {
         "provenance": {
             "source_type": "conversation",
             "source_id": "capability-enforcement-regression",
+            "captured_at": "2026-11-30T00:00:00Z"
+        }
+    })
+}
+
+fn store_payload_for(work_item_id: &str, session_id: &str, content: &str) -> Value {
+    json!({
+        "work_item_id": work_item_id,
+        "session_id": session_id,
+        "content": content,
+        "metadata": {
+            "owner": "so",
+            "confidentiality_level": "public"
+        },
+        "provenance": {
+            "source_type": "conversation",
+            "source_id": "cross-session-capability-regression",
             "captured_at": "2026-11-30T00:00:00Z"
         }
     })
@@ -417,4 +454,173 @@ async fn missing_capability_is_denied_when_required() {
     let response = fixture.invoke(&request, true);
 
     assert_error(&response, "CAPABILITY_MISSING");
+}
+
+#[tokio::test]
+async fn cross_session_retrieve_returns_only_memories_for_authorized_work_item() {
+    let fixture = Fixture::new();
+    fixture.seed_cross_session_memories();
+
+    let mut payload = retrieve_payload(WI_A, "s001");
+    payload["cross_session"] = json!(true);
+    let response = fixture.invoke(
+        &request(
+            "retrieve",
+            payload,
+            capability_with_sessions("Reviewer", &["s001"]),
+        ),
+        true,
+    );
+
+    assert_ok(&response);
+    let entries = response["result"]["entries"]
+        .as_array()
+        .expect("retrieve result must contain entries");
+    assert!(
+        entries.iter().any(|entry| {
+            entry["session_id"] == "s002"
+                && entry["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("previous session"))
+        }),
+        "cross-session retrieval must include the previous-session WI_A memory: {response}"
+    );
+    assert!(
+        entries.iter().all(|entry| entry["work_item_id"] == WI_A),
+        "cross-session retrieval must remain scoped to WI_A: {response}"
+    );
+    assert!(
+        entries.iter().all(|entry| {
+            !entry["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("other work item"))
+        }),
+        "cross-session retrieval must exclude WI_B memories: {response}"
+    );
+}
+
+#[tokio::test]
+async fn cross_session_false_and_omitted_remain_caller_session_scoped() {
+    let fixture = Fixture::new();
+    fixture.seed_cross_session_memories();
+
+    let mut explicit_false = retrieve_payload(WI_A, "s001");
+    explicit_false["cross_session"] = json!(false);
+    let false_response = fixture.invoke(
+        &request(
+            "retrieve",
+            explicit_false,
+            capability_with_sessions("Reviewer", &["s001"]),
+        ),
+        true,
+    );
+
+    assert_ok(&false_response);
+    let false_entries = false_response["result"]["entries"]
+        .as_array()
+        .expect("retrieve result must contain entries");
+    assert!(
+        !false_entries.is_empty(),
+        "cross_session=false must return the current-session seed: {false_response}"
+    );
+    assert!(
+        false_entries.iter().any(|entry| {
+            entry["session_id"] == "s001"
+                && entry["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("current session"))
+        }),
+        "cross_session=false must include the current-session WI_A memory: {false_response}"
+    );
+    assert!(
+        false_entries
+            .iter()
+            .all(|entry| entry["session_id"] == "s001"),
+        "cross_session=false must remain scoped to the caller session: {false_response}"
+    );
+    assert!(
+        false_entries.iter().all(|entry| {
+            !entry["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("previous session"))
+        }),
+        "cross_session=false must exclude previous-session memories: {false_response}"
+    );
+
+    let omitted_response = fixture.invoke(
+        &request(
+            "retrieve",
+            retrieve_payload(WI_A, "s001"),
+            capability_with_sessions("Reviewer", &["s001"]),
+        ),
+        true,
+    );
+
+    assert_ok(&omitted_response);
+    let omitted_entries = omitted_response["result"]["entries"]
+        .as_array()
+        .expect("retrieve result must contain entries");
+    assert!(
+        !omitted_entries.is_empty(),
+        "omitted cross_session must return the current-session seed: {omitted_response}"
+    );
+    assert!(
+        omitted_entries.iter().any(|entry| {
+            entry["session_id"] == "s001"
+                && entry["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("current session"))
+        }),
+        "omitted cross_session must include the current-session WI_A memory: {omitted_response}"
+    );
+    assert!(
+        omitted_entries
+            .iter()
+            .all(|entry| entry["session_id"] == "s001"),
+        "omitted cross_session must remain scoped to the caller session: {omitted_response}"
+    );
+    assert!(
+        omitted_entries.iter().all(|entry| {
+            !entry["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("previous session"))
+        }),
+        "omitted cross_session must exclude previous-session memories: {omitted_response}"
+    );
+}
+
+#[tokio::test]
+async fn cross_session_does_not_bypass_capability_session_authorization() {
+    let fixture = Fixture::new();
+
+    let mut payload = retrieve_payload(WI_A, "unauthorized-session");
+    payload["cross_session"] = json!(true);
+    let response = fixture.invoke(
+        &request(
+            "retrieve",
+            payload,
+            capability_with_sessions("Reviewer", &["s001"]),
+        ),
+        true,
+    );
+
+    assert_error(&response, "CAPABILITY_SESSION_DENIED");
+}
+
+#[tokio::test]
+async fn cross_session_rejects_non_boolean_values() {
+    let fixture = Fixture::new();
+
+    let mut payload = retrieve_payload(WI_A, "s001");
+    payload["cross_session"] = json!("true");
+    let response = fixture.invoke(
+        &request(
+            "retrieve",
+            payload,
+            capability_with_sessions("Reviewer", &["s001"]),
+        ),
+        true,
+    );
+
+    assert_error(&response, "INVALID_REQUEST");
 }
