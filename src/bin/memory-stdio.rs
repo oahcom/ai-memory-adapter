@@ -1501,6 +1501,16 @@ async fn retrieve(
         None => return Err(Failure::new("INVALID_REQUEST", "query is required")),
         Some(_) => return Err(Failure::new("INVALID_REQUEST", "query must be a string")),
     };
+    let cross_session = match payload.get("cross_session") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(Failure::new(
+                "INVALID_REQUEST",
+                "cross_session must be a boolean",
+            ))
+        }
+    };
 
     let session_id = match payload.get("session_id") {
         None | Some(Value::Null) => None,
@@ -1563,7 +1573,7 @@ async fn retrieve(
 
     let query = Query {
         text: text.clone(),
-        session_id,
+        session_id: if cross_session { None } else { session_id },
         work_item_id: Some(work_item_id.clone()),
         limit,
         threshold,
