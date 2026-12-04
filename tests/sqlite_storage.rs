@@ -773,6 +773,8 @@ async fn concurrent_processes_migrate_legacy_database_once() {
             .env("AI_MEMORY_MIGRATION_WORKER_DB", &path)
             .env("AI_MEMORY_MIGRATION_WORKER_READY", ready)
             .env("AI_MEMORY_MIGRATION_WORKER_GO", &go)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap()
     };
@@ -784,21 +786,29 @@ async fn concurrent_processes_migrate_legacy_database_once() {
         if std::time::Instant::now() >= deadline {
             let _ = worker_a.kill();
             let _ = worker_b.kill();
+            let _ = worker_a.wait();
+            let _ = worker_b.wait();
             panic!("migration workers did not reach the start barrier");
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     std::fs::write(&go, "go").unwrap();
 
-    let status_a = worker_a.wait().unwrap();
-    let status_b = worker_b.wait().unwrap();
+    let output_a = worker_a.wait_with_output().unwrap();
+    let output_b = worker_b.wait_with_output().unwrap();
     assert!(
-        status_a.success(),
-        "first migration worker failed: {status_a}"
+        output_a.status.success(),
+        "first migration worker failed: {}\nstdout:\n{}\nstderr:\n{}",
+        output_a.status,
+        String::from_utf8_lossy(&output_a.stdout),
+        String::from_utf8_lossy(&output_a.stderr)
     );
     assert!(
-        status_b.success(),
-        "second migration worker failed: {status_b}"
+        output_b.status.success(),
+        "second migration worker failed: {}\nstdout:\n{}\nstderr:\n{}",
+        output_b.status,
+        String::from_utf8_lossy(&output_b.stdout),
+        String::from_utf8_lossy(&output_b.stderr)
     );
 
     let storage = SqliteStorage::open(&path).await.unwrap();

@@ -3319,17 +3319,23 @@ mod tests {
 
         let exe = std::env::current_exe().unwrap();
 
-        let status = std::process::Command::new(exe)
+        let output = std::process::Command::new(exe)
             .args([
                 "--exact",
                 "storage::sqlite::tests::write_committed_data_for_process_exit_test",
                 "--ignored",
             ])
             .env("AI_MEMORY_PROCESS_EXIT_DB", &path)
-            .status()
+            .output()
             .unwrap();
 
-        assert!(status.success(), "child process must exit successfully");
+        assert!(
+            output.status.success(),
+            "child process must exit successfully: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
 
         // The child process has terminated. Reopen the same database
         // from the parent process and verify the committed records.
