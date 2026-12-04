@@ -1,5 +1,5 @@
 use ai_memory_adapter::loop_closure::{
-    closure_scope_digest, map_broker_rejection, observe_merge_receipt, run_dry_run,
+    closure_scope_digest, map_broker_rejection, observe_merge_receipt_with_research, run_dry_run,
     run_dry_run_with_read_side, run_dry_run_with_read_side_and_research, run_dry_run_with_research,
     ArtifactKind, FakeRemote, HeadAuthority, LoopError, LoopInput, LoopState,
     MemorySessionOpsReadPort, MergeReceipt, ReviewEvidence, SessionOpsContext, SessionOpsErrorCode,
@@ -7,6 +7,8 @@ use ai_memory_adapter::loop_closure::{
 };
 use ai_memory_adapter::loop_driver::Role;
 use ai_memory_adapter::sandbox_broker::BrokerErrorCode;
+use std::fs;
+use std::process::Command;
 #[path = "common/research.rs"]
 mod research;
 
@@ -68,6 +70,27 @@ fn valid_merge_receipt() -> MergeReceipt {
 
 fn merge_gated_run() -> ai_memory_adapter::loop_closure::LoopRun {
     execute(&valid_input())
+}
+
+fn observe_receipt(
+    run: &ai_memory_adapter::loop_closure::LoopRun,
+    receipt: &MergeReceipt,
+) -> ai_memory_adapter::loop_closure::LoopRun {
+    let input = valid_input();
+    let gate = research::skip_research_gate(
+        &run.work_item_id,
+        "oahcom/ai-memory-adapter",
+        &run.base_sha,
+        &closure_scope_digest(&input),
+    );
+    observe_merge_receipt_with_research(
+        run,
+        receipt,
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
+        &input.allowed_paths,
+        &input.changed_paths,
+    )
 }
 
 fn execute(input: &LoopInput) -> ai_memory_adapter::loop_closure::LoopRun {
@@ -437,8 +460,104 @@ fn missing_merge_receipt_cannot_reach_merged() {
 }
 
 #[test]
+fn merge_receipt_collector_blocks_without_research_before_receipt_observation() {
+    let run = merge_gated_run();
+    let run_path = std::env::temp_dir().join(format!(
+        "merge-receipt-collector-no-research-{}-{}.json",
+        std::process::id(),
+        run.work_item_id,
+    ));
+    fs::write(&run_path, serde_json::to_vec(&run).unwrap()).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_merge-receipt-collector"))
+        .args([
+            "--repo",
+            "oahcom/ai-memory-adapter",
+            "--pr",
+            "1",
+            "--run-json",
+        ])
+        .arg(&run_path)
+        .args([
+            "--target-branch",
+            "main",
+            "--allowed-path",
+            "src",
+            "--allowed-path",
+            "tests",
+            "--changed-path",
+            "src/loop_closure.rs",
+        ])
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&run_path);
+
+    assert!(output.status.success());
+    let blocked: ai_memory_adapter::loop_closure::LoopRun =
+        serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(blocked.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        blocked.failure.as_ref().unwrap().code,
+        LoopError::ResearchNotReady
+    );
+    assert!(blocked.merge_receipt.is_none());
+    assert!(!blocked.merge_observed());
+    assert!(!blocked
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.kind == ArtifactKind::MergeReceiptObserved));
+}
+
+#[test]
+fn merge_receipt_observer_rejects_missing_research_evidence() {
+    let input = valid_input();
+    let result = observe_merge_receipt_with_research(
+        &merge_gated_run(),
+        &valid_merge_receipt(),
+        None,
+        "oahcom/ai-memory-adapter",
+        &input.allowed_paths,
+        &input.changed_paths,
+    );
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.as_ref().unwrap().code,
+        LoopError::ResearchNotReady
+    );
+    assert!(!result.merge_observed());
+    assert!(!result
+        .artifacts
+        .iter()
+        .any(|a| a.kind == ArtifactKind::MergeReceiptObserved));
+}
+
+#[test]
+fn merge_receipt_observer_rejects_scope_mismatch() {
+    let input = valid_input();
+    let gate = research::skip_research_gate(
+        "wi-001",
+        "oahcom/ai-memory-adapter",
+        "base-abc",
+        "sha256-rg1:wrong",
+    );
+    let result = observe_merge_receipt_with_research(
+        &merge_gated_run(),
+        &valid_merge_receipt(),
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
+        &input.allowed_paths,
+        &input.changed_paths,
+    );
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.as_ref().unwrap().code,
+        LoopError::ResearchNotReady
+    );
+}
+
+#[test]
 fn valid_merge_receipt_reaches_merged() {
-    let result = observe_merge_receipt(&merge_gated_run(), &valid_merge_receipt());
+    let result = observe_receipt(&merge_gated_run(), &valid_merge_receipt());
 
     assert_eq!(result.terminal_state, LoopState::Merged);
     assert!(result.failure.is_none());
@@ -459,7 +578,7 @@ fn missing_merge_sha_fails_closed() {
     let mut receipt = valid_merge_receipt();
     receipt.merge_commit_sha = None;
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(
@@ -473,7 +592,7 @@ fn nonexistent_merge_commit_fails_closed() {
     let mut receipt = valid_merge_receipt();
     receipt.merge_commit_exists = false;
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(result.failure.unwrap().code, LoopError::MergeCommitMissing);
@@ -484,7 +603,7 @@ fn merge_tree_drift_fails_closed() {
     let mut receipt = valid_merge_receipt();
     receipt.merge_commit_tree_sha = Some("different-tree".to_owned());
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(result.failure.unwrap().code, LoopError::MergeTreeMismatch);
@@ -495,7 +614,7 @@ fn missing_merge_timestamp_fails_closed() {
     let mut receipt = valid_merge_receipt();
     receipt.merged_at_utc_unix_seconds = None;
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(
@@ -509,7 +628,7 @@ fn non_monotonic_merge_timestamp_fails_closed() {
     let mut receipt = valid_merge_receipt();
     receipt.merged_at_utc_unix_seconds = Some(1_800_000_000);
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(
@@ -523,7 +642,7 @@ fn inconsistent_target_branch_fails_closed() {
     let mut receipt = valid_merge_receipt();
     receipt.base_ref = "develop".to_owned();
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(
@@ -537,7 +656,7 @@ fn head_drift_fails_closed() {
     let mut receipt = valid_merge_receipt();
     receipt.observed_head_sha = "different-head".to_owned();
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(result.failure.unwrap().code, LoopError::MergeHeadDrift);
@@ -548,7 +667,7 @@ fn target_branch_not_containing_merge_remains_merge_gated() {
     let mut receipt = valid_merge_receipt();
     receipt.target_branch_contains_merge = false;
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::MergeGated);
     assert!(result.merge_receipt.is_none());
@@ -559,7 +678,7 @@ fn incomplete_ci_remains_merge_gated() {
     let mut receipt = valid_merge_receipt();
     receipt.ci_completed = false;
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::MergeGated);
     assert!(result.merge_receipt.is_none());
@@ -570,7 +689,7 @@ fn failed_ci_blocks_merge() {
     let mut receipt = valid_merge_receipt();
     receipt.ci_success = false;
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(result.failure.unwrap().code, LoopError::MergeCiFailed);

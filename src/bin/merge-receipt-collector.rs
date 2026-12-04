@@ -1,6 +1,9 @@
-//! Read-only GitHub fact collector for the pure loop-closure receipt gate.
+//! Read-only GitHub fact collector for the research-gated loop-closure receipt gate.
 
-use ai_memory_adapter::loop_closure::{observe_merge_receipt, LoopRun, MergeReceipt};
+use ai_memory_adapter::loop_closure::{
+    observe_merge_receipt_with_research, validate_merge_receipt_research, LoopRun, MergeReceipt,
+};
+use ai_memory_adapter::loop_driver::ResearchGateArtifact;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::{env, path::PathBuf, process::Stdio};
@@ -34,6 +37,9 @@ async fn run() -> Result<()> {
     let mut pr = None;
     let mut run_file = None;
     let mut expected_target = None;
+    let mut research_file = None;
+    let mut allowed_paths = Vec::new();
+    let mut changed_paths = Vec::new();
     let mut previous_merged_at = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -41,13 +47,18 @@ async fn run() -> Result<()> {
             "--pr" => pr = Some(argument(&mut args, "--pr")?),
             "--run-json" => run_file = Some(PathBuf::from(argument(&mut args, "--run-json")?)),
             "--target-branch" => expected_target = Some(argument(&mut args, "--target-branch")?),
+            "--research-gate" => {
+                research_file = Some(PathBuf::from(argument(&mut args, "--research-gate")?))
+            }
+            "--allowed-path" => allowed_paths.push(argument(&mut args, "--allowed-path")?),
+            "--changed-path" => changed_paths.push(argument(&mut args, "--changed-path")?),
             "--previous-merged-at" => {
                 previous_merged_at =
                     Some(argument(&mut args, "--previous-merged-at")?.parse::<i64>()?);
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: merge-receipt-collector --repo OWNER/REPO --pr NUMBER --run-json PATH --target-branch BRANCH [--previous-merged-at UNIX_SECONDS]"
+                    "Usage: merge-receipt-collector --repo OWNER/REPO --pr NUMBER --run-json PATH --target-branch BRANCH [--research-gate FILE] --allowed-path PATH... --changed-path PATH... [--previous-merged-at UNIX_SECONDS]"
                 );
                 return Ok(());
             }
@@ -58,6 +69,9 @@ async fn run() -> Result<()> {
     let pr = pr.context("--pr NUMBER is required")?;
     let run_file = run_file.context("--run-json PATH is required")?;
     let expected_target = expected_target.context("--target-branch is required")?;
+    if allowed_paths.is_empty() || changed_paths.is_empty() {
+        bail!("at least one --allowed-path and --changed-path are required");
+    }
     if repo.split('/').count() != 2
         || repo.split('/').any(str::is_empty)
         || pr.parse::<u64>().is_err()
@@ -71,6 +85,36 @@ async fn run() -> Result<()> {
     let run: LoopRun = serde_json::from_slice(&serialized).context("run JSON is not a LoopRun")?;
     if run.terminal_state != ai_memory_adapter::loop_closure::LoopState::MergeGated {
         bail!("receipt collection requires a MERGE_GATED LoopRun");
+    }
+
+    // Missing, unreadable, or malformed research evidence is not an operator
+    // error that may be bypassed: pass None to the checked observer so it emits
+    // BLOCKED/ResearchNotReady and never a merge artifact.
+    let research: Option<ResearchGateArtifact> = match research_file {
+        Some(path) => match fs::read(&path).await {
+            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+            Err(_) => None,
+        },
+        None => None,
+    };
+    if validate_merge_receipt_research(
+        &run,
+        research.as_ref(),
+        &repo,
+        &allowed_paths,
+        &changed_paths,
+    )
+    .is_err()
+    {
+        let mut blocked = run;
+        blocked.terminal_state = ai_memory_adapter::loop_closure::LoopState::Blocked;
+        blocked.failure = Some(ai_memory_adapter::loop_closure::LoopFailure {
+            code: ai_memory_adapter::loop_closure::LoopError::ResearchNotReady,
+            blocked_at: ai_memory_adapter::loop_closure::LoopState::MergeGated,
+        });
+        blocked.merge_receipt = None;
+        println!("{}", serde_json::to_string_pretty(&blocked)?);
+        return Ok(());
     }
 
     let pr_args = vec![
@@ -187,7 +231,14 @@ async fn run() -> Result<()> {
         ci_completed,
         ci_success,
     };
-    let observed = observe_merge_receipt(&run, &receipt);
+    let observed = observe_merge_receipt_with_research(
+        &run,
+        &receipt,
+        research.as_ref(),
+        &repo,
+        &allowed_paths,
+        &changed_paths,
+    );
     println!("{}", serde_json::to_string_pretty(&observed)?);
     Ok(())
 }

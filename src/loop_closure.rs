@@ -689,15 +689,32 @@ pub fn run_dry_run_with_research(
 }
 
 pub fn closure_scope_digest(input: &LoopInput) -> String {
+    closure_scope_digest_from_parts(
+        &input.work_item_id,
+        &input.target_revision,
+        &input.approved_prompt_digest,
+        &input.allowed_paths,
+        &input.changed_paths,
+    )
+}
+
+/// Recomputes the research scope from independently supplied path lists.
+pub fn closure_scope_digest_from_parts(
+    work_item_id: &str,
+    target_revision: &str,
+    approved_prompt_digest: &str,
+    allowed_paths: &[String],
+    changed_paths: &[String],
+) -> String {
     use sha2::{Digest, Sha256};
-    let mut allowed_paths = input.allowed_paths.clone();
-    let mut changed_paths = input.changed_paths.clone();
+    let mut allowed_paths = allowed_paths.to_vec();
+    let mut changed_paths = changed_paths.to_vec();
     allowed_paths.sort();
     changed_paths.sort();
     let material = serde_json::to_vec(&(
-        input.work_item_id.as_str(),
-        input.target_revision.as_str(),
-        input.approved_prompt_digest.as_str(),
+        work_item_id,
+        target_revision,
+        approved_prompt_digest,
         allowed_paths,
         changed_paths,
     ))
@@ -907,7 +924,73 @@ fn run_dry_run_unchecked(
 /// - CI not yet completed => MERGE_GATED.
 /// - Completed unsuccessful CI => BLOCKED.
 /// - All facts consistent => MERGED.
-pub fn observe_merge_receipt(run: &LoopRun, receipt: &MergeReceipt) -> LoopRun {
+///
+/// Revalidates the research artifact against the run and independently supplied
+/// path scope. The scope fingerprint itself is never accepted from run JSON.
+pub fn validate_merge_receipt_research(
+    run: &LoopRun,
+    research: Option<&ResearchGateArtifact>,
+    repository: &str,
+    allowed_paths: &[String],
+    changed_paths: &[String],
+) -> Result<(), LoopError> {
+    let scope_digest = closure_scope_digest_from_parts(
+        &run.work_item_id,
+        &run.target_revision,
+        &run.approved_prompt_digest,
+        allowed_paths,
+        changed_paths,
+    );
+    validate_research_gate(
+        research,
+        &run.work_item_id,
+        repository,
+        &run.base_sha,
+        &scope_digest,
+    )
+    .map(|_| ())
+    .map_err(|_| LoopError::ResearchNotReady)
+}
+
+/// Validates the research artifact against independently supplied scope before
+/// allowing externally observed merge facts to close a run.
+pub fn observe_merge_receipt_with_research(
+    run: &LoopRun,
+    receipt: &MergeReceipt,
+    research: Option<&ResearchGateArtifact>,
+    repository: &str,
+    allowed_paths: &[String],
+    changed_paths: &[String],
+) -> LoopRun {
+    let scope_digest = closure_scope_digest_from_parts(
+        &run.work_item_id,
+        &run.target_revision,
+        &run.approved_prompt_digest,
+        allowed_paths,
+        changed_paths,
+    );
+    if validate_research_gate(
+        research,
+        &run.work_item_id,
+        repository,
+        &run.base_sha,
+        &scope_digest,
+    )
+    .is_err()
+    {
+        let mut blocked = run.clone();
+        blocked.terminal_state = LoopState::Blocked;
+        blocked.failure = Some(LoopFailure {
+            code: LoopError::ResearchNotReady,
+            blocked_at: LoopState::MergeGated,
+        });
+        blocked.merge_receipt = None;
+        return blocked;
+    }
+    observe_merge_receipt_unchecked(run, receipt)
+}
+
+fn observe_merge_receipt_unchecked(run: &LoopRun, receipt: &MergeReceipt) -> LoopRun {
     let mut result = run.clone();
 
     let fail = |result: &mut LoopRun, error: LoopError| {
@@ -1024,7 +1107,7 @@ pub fn map_broker_rejection(code: BrokerErrorCode) -> LoopError {
 /// 3. Execute the existing `run_dry_run` implementation unchanged.
 /// 4. Re-read the work item and reject any authority change.
 /// 5. If a receipt is supplied, compare its configured target branch before
-///    delegating all receipt validation to `observe_merge_receipt`.
+///    delegating receipt closure to the research-gated observer API.
 ///
 /// This function never invokes a SessionOps mutation, Broker write method,
 /// GitHub client, or `FakeRemote` publication method. Because this compatibility
@@ -1262,7 +1345,7 @@ fn run_dry_run_with_read_side_unchecked<P: SessionOpsReadPort>(
         ));
     }
 
-    let observed = observe_merge_receipt(&run, receipt);
+    let observed = observe_merge_receipt_unchecked(&run, receipt);
 
     match observed.terminal_state {
         LoopState::Merged => Ok(observed),
