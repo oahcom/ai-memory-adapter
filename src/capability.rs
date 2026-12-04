@@ -9,6 +9,10 @@ type HmacSha256 = Hmac<Sha256>;
 
 const EXPECTED_ISSUER: &str = "SO";
 const EXPECTED_AUDIENCE: &str = "ma.memory-adapter";
+pub const OP_MEMORY_STORE: &str = "memory.store";
+pub const OP_MEMORY_RETRIEVE: &str = "memory.retrieve";
+pub const OP_MEMORY_RETRIEVE_CROSS_SESSION: &str = "memory.retrieve_cross_session";
+
 const SIGNING_DOMAIN: &[u8] = b"MA-CAPABILITY-V1\0";
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -418,9 +422,9 @@ fn authorize_request_inner(
     }
 
     let required_operation = if operation == "store" {
-        "memory.store"
+        OP_MEMORY_STORE
     } else {
-        "memory.retrieve"
+        OP_MEMORY_RETRIEVE
     };
 
     if !operation_allowed(&capability, required_operation) {
@@ -512,6 +516,20 @@ fn authorize_request_inner(
         return Err(CapabilityFailure::new(
             "CAPABILITY_SESSION_DENIED",
             "session_id is required for capability-authorized memory access",
+        ));
+    }
+
+    // Cross-session retrieval is a separate signed permission. Both
+    // memory.retrieve and memory.retrieve_cross_session are required.
+    // Check it after WorkItem and Session authorization so that an
+    // unauthorized session retains CAPABILITY_SESSION_DENIED precedence.
+    if operation == "retrieve"
+        && payload.get("cross_session") == Some(&Value::Bool(true))
+        && !operation_allowed(&capability, OP_MEMORY_RETRIEVE_CROSS_SESSION)
+    {
+        return Err(CapabilityFailure::new(
+            "CAPABILITY_OPERATION_DENIED",
+            "capability does not grant cross-session retrieval",
         ));
     }
 
