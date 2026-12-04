@@ -258,4 +258,4 @@ Loop closure 只有在研究完成符合分类、无 mandatory blocker 时才能
 
 Research dossier/brief 通过现有 schema-v3 `DeterministicCheck` channel 以 `ResearchArtifact` 提供给 Reviewer，且 `trusted_executor=false`。该记录是 Implementer 的待核验声明，不是独立执行证据。上下文编译绑定 WorkItem、repository、base/head 和 context hash；Verdict validator 独立拒绝缺失、过期、BLOCKED、冲突的 deep artifact，并要求 deep acceptance criteria 具有非 research 来源的独立证据引用。Reviewer isolation、session attestation、head binding、`Untrusted` 拒绝及 schema-v3 不变量保持不变。
 
-MA-R1 不改变 public stdio：v0.1 仍仅 `store`/`retrieve`；v0.2 仍仅 `store`/`retrieve`/`compile_context`/`get_store_status`，并保留既有 capability verification 与 `cross_session` 行为。
+MA-R1 不改变 public stdio：v0.1 仍仅 `store`/`retrieve`；v0.2 仍仅 `store`/`retrieve`/`compile_context`/`get_store_status`，不改变 #169 引入的 `cross_session` capability 要求（必须具备签名的 `memory.retrieve_cross_session`）；v0.1/v0.2 操作集与校验路径未被 MA-R1 修改。
