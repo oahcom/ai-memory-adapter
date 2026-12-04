@@ -1009,10 +1009,7 @@ mod tests {
 
     #[test]
     fn linux_default_delivery_script_prefers_srv_then_falls_back_to_opt() {
-        let root = env::temp_dir().join(format!(
-            "loop-driver-delivery-path-{}",
-            Uuid::new_v4()
-        ));
+        let root = env::temp_dir().join(format!("loop-driver-delivery-path-{}", Uuid::new_v4()));
         let srv = root.join("srv/chatgpt-session-ops/scripts/chatgpt_send.py");
         let opt = root.join("opt/chatgpt-session-ops/scripts/chatgpt_send.py");
 
@@ -1028,5 +1025,4 @@ mod tests {
 
         fs::remove_dir_all(root).unwrap();
     }
-
 }
