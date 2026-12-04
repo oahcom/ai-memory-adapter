@@ -3,11 +3,15 @@ use ai_memory_adapter::loop_dispatch::{
     connect_memory_database, decision_request_count, dispatch_pending, enqueue_event, event_state,
     DispatchConfig, DispatchRole,
 };
-use ai_memory_adapter::loop_driver::{EventEnvelope, ProcessingState, Role};
+use ai_memory_adapter::loop_driver::{
+    parse_event, research_scope_digest_with_paths, EventEnvelope, ProcessingState, Role,
+};
 use ai_memory_adapter::sandbox_broker::{AuthoritySnapshot, PublishAction};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
+#[path = "common/research.rs"]
+mod research;
 
 const PROMPT_DIGEST: &str =
     "sha256-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -21,6 +25,8 @@ fn timestamp() -> DateTime<Utc> {
 fn common_payload(delivery_id: &str) -> Value {
     json!({
         "repository_id": 123,
+        "repository_full_name": "oahcom/ai-memory-adapter",
+        "changed_paths": ["src/loop_dispatch.rs"],
         "delivery_id": delivery_id,
         "work_item_id": "WI-001",
         "target_revision": "revision-001",
@@ -33,14 +39,28 @@ fn common_payload(delivery_id: &str) -> Value {
 }
 
 fn envelope(delivery_id: &str) -> EventEnvelope {
-    EventEnvelope {
+    let mut envelope = EventEnvelope {
         contract_version: "0.1".into(),
         repository_id: 123,
         delivery_id: delivery_id.into(),
         event_type: "job.terminal".into(),
         entity_number: 1795,
         payload: common_payload(delivery_id),
-    }
+    };
+    let validated = parse_event(&envelope).expect("test event validates");
+    let scope_digest = research_scope_digest_with_paths(
+        &validated,
+        &["src".into(), "tests".into()],
+        &["src/loop_dispatch.rs".into()],
+    );
+    envelope.payload["research_gate"] = serde_json::to_value(research::skip_research_gate(
+        "WI-001",
+        "oahcom/ai-memory-adapter",
+        "base-001",
+        &scope_digest,
+    ))
+    .expect("research gate serializes");
+    envelope
 }
 
 async fn database() -> SqlitePool {
@@ -180,6 +200,32 @@ async fn unknown_event_type_is_rejected_without_panic() {
         decision_request_count(&pool).await.expect("request count"),
         0
     );
+}
+
+#[tokio::test]
+async fn missing_research_gate_rejects_explicit_and_auto_roles() {
+    for role in [
+        DispatchRole::Explicit(Role::CImplementationWorker),
+        DispatchRole::ByWorkCategory,
+    ] {
+        let pool = database().await;
+        insert_authority_snapshot(&pool).await;
+        let mut event = envelope("delivery-without-research");
+        event
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .remove("research_gate");
+        enqueue(&pool, &event).await;
+        let mut dispatch_config = config();
+        dispatch_config.role = role;
+        let report = dispatch_pending(&pool, &dispatch_config)
+            .await
+            .expect("rejected dispatch remains observable");
+        assert_eq!(report.rejected, 1);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(decision_request_count(&pool).await.unwrap(), 0);
+    }
 }
 
 #[tokio::test]

@@ -28,8 +28,7 @@
 //! FNV-1a digests are correlation identifiers, not cryptographic
 //! authentication or integrity proofs.
 
-use crate::loop_driver::ProcessingState;
-use crate::loop_driver::Role;
+use crate::loop_driver::{validate_research_gate, ProcessingState, ResearchGateArtifact, Role};
 use crate::sandbox_broker::{
     plan_with_ports, AuthoritySnapshot, BrokerErrorCode, BrokerPortError, MemoryGitHubPort,
     MemoryWorkItemPort, PublishAction, PublishDecision, PublishPlan, PublishRequest,
@@ -197,6 +196,9 @@ pub enum LoopError {
 
     #[error("bounded-fix evidence is missing")]
     BoundedFixMissing,
+
+    #[error("mandatory research evidence is missing, stale, or not READY")]
+    ResearchNotReady,
 
     #[error("broker rejected publication plan: {0:?}")]
     BrokerRejected(BrokerErrorCode),
@@ -649,6 +651,69 @@ fn broker_error_mapping(code: BrokerErrorCode) -> LoopError {
 /// the executor permission to impersonate an owner or reviewer.
 pub fn run_dry_run(
     input: &LoopInput,
+    _authority: &HeadAuthority,
+    _remote: &FakeRemote,
+) -> Result<LoopRun, LoopError> {
+    validate_input(input)?;
+    Ok(blocked(
+        input,
+        Vec::new(),
+        LoopState::Intake,
+        LoopError::ResearchNotReady,
+    ))
+}
+
+/// Research-gated variant used by production closure callers.
+pub fn run_dry_run_with_research(
+    input: &LoopInput,
+    authority: &HeadAuthority,
+    remote: &FakeRemote,
+    research: Option<&ResearchGateArtifact>,
+    repository: &str,
+) -> Result<LoopRun, LoopError> {
+    validate_input(input)?;
+    let scope_digest = closure_scope_digest(input);
+    if validate_research_gate(
+        research,
+        &input.work_item_id,
+        repository,
+        &input.base_sha,
+        &scope_digest,
+    )
+    .is_err()
+    {
+        return Ok(blocked(
+            input,
+            Vec::new(),
+            LoopState::Intake,
+            LoopError::ResearchNotReady,
+        ));
+    }
+    run_dry_run_unchecked(input, authority, remote)
+}
+
+pub fn closure_scope_digest(input: &LoopInput) -> String {
+    use sha2::{Digest, Sha256};
+    let mut allowed_paths = input.allowed_paths.clone();
+    let mut changed_paths = input.changed_paths.clone();
+    allowed_paths.sort();
+    changed_paths.sort();
+    let material = serde_json::to_vec(&(
+        input.work_item_id.as_str(),
+        input.target_revision.as_str(),
+        input.approved_prompt_digest.as_str(),
+        allowed_paths,
+        changed_paths,
+    ))
+    .expect("serializing loop scope is infallible");
+    let mut hasher = Sha256::new();
+    hasher.update(crate::loop_driver::RESEARCH_SCOPE_DOMAIN);
+    hasher.update(material);
+    format!("sha256-rg1:{}", hex::encode(hasher.finalize()))
+}
+
+fn run_dry_run_unchecked(
+    input: &LoopInput,
     authority: &HeadAuthority,
     remote: &FakeRemote,
 ) -> Result<LoopRun, LoopError> {
@@ -973,6 +1038,61 @@ pub fn map_broker_rejection(code: BrokerErrorCode) -> LoopError {
 /// external facts are still pending. It is not a BLOCKED result.
 pub fn run_dry_run_with_read_side<P: SessionOpsReadPort>(
     input: &LoopInput,
+    _authority: &HeadAuthority,
+    _remote: &FakeRemote,
+    _session_ops: &mut P,
+    _expected_target_branch: &str,
+    _receipt: Option<&MergeReceipt>,
+) -> Result<LoopRun, LoopError> {
+    validate_input(input)?;
+    Ok(blocked(
+        input,
+        Vec::new(),
+        LoopState::Intake,
+        LoopError::ResearchNotReady,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)] // Mirrors the established read-side API plus its gate proof.
+pub fn run_dry_run_with_read_side_and_research<P: SessionOpsReadPort>(
+    input: &LoopInput,
+    authority: &HeadAuthority,
+    remote: &FakeRemote,
+    session_ops: &mut P,
+    expected_target_branch: &str,
+    receipt: Option<&MergeReceipt>,
+    research: Option<&ResearchGateArtifact>,
+    repository: &str,
+) -> Result<LoopRun, LoopError> {
+    validate_input(input)?;
+    if validate_research_gate(
+        research,
+        &input.work_item_id,
+        repository,
+        &input.base_sha,
+        &closure_scope_digest(input),
+    )
+    .is_err()
+    {
+        return Ok(blocked(
+            input,
+            Vec::new(),
+            LoopState::Intake,
+            LoopError::ResearchNotReady,
+        ));
+    }
+    run_dry_run_with_read_side_unchecked(
+        input,
+        authority,
+        remote,
+        session_ops,
+        expected_target_branch,
+        receipt,
+    )
+}
+
+fn run_dry_run_with_read_side_unchecked<P: SessionOpsReadPort>(
+    input: &LoopInput,
     authority: &HeadAuthority,
     remote: &FakeRemote,
     session_ops: &mut P,
@@ -1076,7 +1196,7 @@ pub fn run_dry_run_with_read_side<P: SessionOpsReadPort>(
 
     // Reuse the existing FSM and broker authorization path. No duplicate
     // transition logic is introduced here.
-    let run = run_dry_run(input, authority, remote)?;
+    let run = run_dry_run_unchecked(input, authority, remote)?;
 
     // A MergeGated result still requires read-side merge receipt validation.
     // The absence of a broker plan is not evidence of a completed merge and

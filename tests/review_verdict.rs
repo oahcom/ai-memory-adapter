@@ -1,3 +1,5 @@
+#[path = "common/research.rs"]
+mod research;
 #[path = "common/reviewer_auth.rs"]
 mod reviewer_auth;
 use ai_memory_adapter::loop_closure::MergeReceipt;
@@ -105,8 +107,20 @@ fn anti_pattern_answers() -> Vec<AntiPatternAnswer> {
 }
 
 fn context_with_checks(
-    checks: Vec<DeterministicCheck>,
+    mut checks: Vec<DeterministicCheck>,
 ) -> ai_memory_adapter::review_context::ReviewerContext {
+    if !checks
+        .iter()
+        .any(|check| check.kind == CheckKind::ResearchArtifact)
+    {
+        checks.push(research::skip_research_check(
+            "wi-review-fixture",
+            "oahcom/ai-memory-adapter",
+            BASE,
+            "review-context-scope",
+            HEAD,
+        ));
+    }
     let mut attestation = ReviewerSessionAttestation {
         reviewer_session_id: "review-session".into(),
         implementer_session_id: "implement-session".into(),
@@ -272,6 +286,41 @@ fn missing_evidence_yields_incomplete() {
 
     assert_eq!(value.allowed_action(), AllowedAction::RequestEvidence);
     assert!(!value.merge_gate_eligible(&context(), BASE, HEAD));
+}
+
+#[test]
+fn complete_verdict_rejects_missing_research_artifact() {
+    let mut context = context();
+    context
+        .checks
+        .retain(|check| check.kind != CheckKind::ResearchArtifact);
+    context.context_hash =
+        ai_memory_adapter::review_context::recompute_context_hash(&context).unwrap();
+    let mut value = verdict(HopVerdict::Approve);
+    rebind_verdict_to_context(&mut value, &context);
+    assert_eq!(
+        value.validate_for_context(&context, BASE, HEAD),
+        Err(ai_memory_adapter::review_verdict::ReviewVerdictError::ResearchEvidenceMissing)
+    );
+}
+
+#[test]
+fn complete_verdict_rejects_research_claim_promoted_to_trusted_executor() {
+    let mut context = context();
+    context
+        .checks
+        .iter_mut()
+        .find(|check| check.kind == CheckKind::ResearchArtifact)
+        .unwrap()
+        .trusted_executor = true;
+    context.context_hash =
+        ai_memory_adapter::review_context::recompute_context_hash(&context).unwrap();
+    let mut value = verdict(HopVerdict::Approve);
+    rebind_verdict_to_context(&mut value, &context);
+    assert_eq!(
+        value.validate_for_context(&context, BASE, HEAD),
+        Err(ai_memory_adapter::review_verdict::ReviewVerdictError::ResearchEvidenceInvalid)
+    );
 }
 
 #[test]

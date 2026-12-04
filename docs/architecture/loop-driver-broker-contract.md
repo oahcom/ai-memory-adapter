@@ -952,3 +952,15 @@ AUTONOMOUS_PUBLICATION = DISABLED
 ```
 
 不得因为 `PublishDecision::Approved`、outbox 存在或测试通过而开启真实发布权限。
+
+## MA-R1 Research readiness gate (normative)
+
+Before a pending event can produce a `DecisionRequest`, `dispatch_pending` MUST validate its WorkItem-bound `research_gate` against the authoritative snapshot base SHA, repository full name, and a domain-separated scope digest. The event payload MUST include `repository_full_name`; `changed_paths` participates in the scope digest. Missing, malformed, stale, wrong-WorkItem, or incomplete research is a rejected dispatch, not a new role or lifecycle state. Rejection is observable through the existing `DispatchReport.rejected` count and durable event `REJECTED` state. Explicit role selection and `--role auto` are subject to identical checks.
+
+The direct `loop-driver` execution path MUST repeat validation against the authoritative `work_item_authority` snapshot before delivery-ledger claim and before `execute_delivery`. A retry is a new attempt at the same gate, not an exemption. Dry-run uses a read-only connection and reports the gate result without claiming or mutating ledger state. A missing snapshot is not a reason to trust event-supplied baseline metadata.
+
+The event research artifact is retained in the existing durable event payload and is addressable through the `DecisionRequest.event_delivery_id`; dispatch does not copy it into `StatePacket`, preserving the existing StatePacket serialization, `sha256-v2` digest, deduplication, and timeout contracts. The artifact is transient input, not lifecycle authority or a public stdio operation. `SKIP_RESEARCH` requires a complete explicit justification; `LIGHT_RESEARCH` requires bounded verified symbol evidence and residual unknowns; `DEEP_RESEARCH` requires a complete dossier, explicit applicability matrix, acceptance criteria, and a `READY` brief. Budget exhaustion never changes readiness. Scope or contract-impact changes invalidate the scope digest and require reclassification.
+
+The loop-closure API requires the same readiness proof before producing closure artifacts. Missing research blocks at `INTAKE`; existing `AuthorityGrantRequired`, broker authorization, deduplication, replay, and merge-receipt semantics remain authoritative and unchanged. Research evidence in Reviewer context is explicitly untrusted (`ResearchArtifact`, `trusted_executor=false`); it cannot be counted as an independent CI/test execution result or authorize publication. SO-MCP remains the sole lifecycle/publication authority.
+
+The v0.1 public stdio surface remains exactly `store` and `retrieve`; v0.2 remains exactly `store`, `retrieve`, `compile_context`, and `get_store_status`, with existing capability verification and `cross_session` semantics unchanged. No lifecycle authority, provenance trust class, or publication capability is added by this gate.

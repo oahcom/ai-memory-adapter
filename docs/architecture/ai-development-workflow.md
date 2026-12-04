@@ -229,3 +229,33 @@ rebase 和 squash 后，必须核对原 PR 变更是否完整保留。无冲突�
 | 2026-11-20 | 首版文档创建 | — |
 | 2026-11-20 | 增加 rebase / squash 变更清单核对门禁 | — |
 | 2026-12-01 | 对齐治理基线、对象定义、证据链和能力状态；明确旧传输排除项及授权边界 | Adapter `c704eb91` / Session Ops `ea303ce4` |
+
+## 9. MA-R1：Research Evidence Readiness Gate（规范性）
+
+MA-R1 在既有递归工程循环中增加证据就绪门禁，不建立第二套生命周期授权或角色分派机制。SO-MCP 仍是唯一工程生命周期与 publication authority；研究完成、CI 通过或 Reviewer 的研究证据均不能替代 SO-MCP 授权。
+
+### 9.1 `ShouldResearch?` 分类
+
+风险维度均为 0–5：difficulty（D）、uncertainty（U）、authority impact（A）、cross-repository impact（X）、security/data-integrity risk（S）、concurrency/state-machine complexity（C）。评分为 `R = 4D + 4U + 5A + 3X + 5S + 3C`。`0–19` 为 `SKIP_RESEARCH`，`20–44` 为 `LIGHT_RESEARCH`，`45–120` 为 `DEEP_RESEARCH`。
+
+Frozen Contract、跨仓库、authority/lifecycle/publication、schema/persistence、security/provenance/declassification、并发/replay/dedup/state-machine、规范语义冲突以及无法可靠分类的困难或不确定性，均强制升级为 `DEEP_RESEARCH`。风险元数据缺失也按 `DEEP_RESEARCH` 处理。`SKIP_RESEARCH` 必须逐项证明机械性、单模块、无 schema/authority/cross-repository/concurrency/semantic-contract 影响，符号/调用方/契约均已核验且无未解决假设。
+
+### 9.2 EvidenceDossier / ResearchBrief
+
+研究材料按 research ID、WorkItem、仓库、baseline commit 和 scope digest 绑定。Dossier 记录符号定义与调用方、文件及行范围、数据库不变量、跨仓库与 Frozen Contract 兼容矩阵、失败模式、语义冲突、带权衡的备选项及带独立 source reference 的可证伪验收标准。数据库、跨仓库或 Frozen Contract 不适用时，必须显式记录带理由的 `NotApplicable`，不得静默省略。
+
+证据等级 `VERIFIED`、`INFERRED`、`UNVERIFIED`、`CONFLICTED` 不得相互提升。Deep research 的 mandatory evidence 必须 verified；缺少兼容矩阵、验收标准、符号图、当前 baseline、正确 WorkItem，或存在未解决 authority/semantic conflict 时，ResearchBrief 必须保持 `BLOCKED`。Light research 必须记录范围、verified symbols、结论及 residual unknowns。预算耗尽或超时永远不能产生 `READY`，即使其他材料表面完整也必须保持 `BLOCKED`。
+
+### 9.3 执行顺序与拒绝语义
+
+Webhook event payload 携带 `repository_full_name`、`changed_paths` 和 `research_gate`。`loop-dispatcher` 先读取权威 WorkItem snapshot，再验证 research gate；验证失败时将事件标记为 `REJECTED` 并增加 rejected 计数，不创建 DecisionRequest。显式 `--role` 与 `--role auto` 完全遵循同一门禁。
+
+`loop-driver` 在规划后续动作、claim delivery ledger 或调用 delivery command 之前，读取同一权威 snapshot 并验证 gate。直接 prompt-file、替代 delivery command、dry-run、retry 和 recovery 路径均不能绕过门禁。Dry-run 只允许读取已存在数据库，不执行 ledger 写入或 delivery side effect，并输出 readiness 结果。
+
+Loop closure 只有在研究完成符合分类、无 mandatory blocker 时才能继续。缺少 research 的旧闭合入口 fail closed。Research readiness 不改变 `AuthorityGrantRequired`、broker rejection 或 merge receipt 语义。
+
+### 9.4 Independent Reviewer
+
+Research dossier/brief 通过现有 schema-v3 `DeterministicCheck` channel 以 `ResearchArtifact` 提供给 Reviewer，且 `trusted_executor=false`。该记录是 Implementer 的待核验声明，不是独立执行证据。上下文编译绑定 WorkItem、repository、base/head 和 context hash；Verdict validator 独立拒绝缺失、过期、BLOCKED、冲突的 deep artifact，并要求 deep acceptance criteria 具有非 research 来源的独立证据引用。Reviewer isolation、session attestation、head binding、`Untrusted` 拒绝及 schema-v3 不变量保持不变。
+
+MA-R1 不改变 public stdio：v0.1 仍仅 `store`/`retrieve`；v0.2 仍仅 `store`/`retrieve`/`compile_context`/`get_store_status`，并保留既有 capability verification 与 `cross_session` 行为。

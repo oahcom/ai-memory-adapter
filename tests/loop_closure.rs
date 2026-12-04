@@ -1,11 +1,14 @@
 use ai_memory_adapter::loop_closure::{
-    map_broker_rejection, observe_merge_receipt, run_dry_run, run_dry_run_with_read_side,
-    ArtifactKind, FakeRemote, HeadAuthority, LoopError, LoopInput, LoopState,
-    MemorySessionOpsReadPort, MergeReceipt, ReviewEvidence, SessionOpsContext, SessionOpsErrorCode,
-    SessionOpsReadPort, SessionOpsSessionLink, SessionOpsWorkItem,
+    closure_scope_digest, map_broker_rejection, observe_merge_receipt, run_dry_run,
+    run_dry_run_with_read_side_and_research, run_dry_run_with_research, ArtifactKind, FakeRemote,
+    HeadAuthority, LoopError, LoopInput, LoopState, MemorySessionOpsReadPort, MergeReceipt,
+    ReviewEvidence, SessionOpsContext, SessionOpsErrorCode, SessionOpsReadPort,
+    SessionOpsSessionLink, SessionOpsWorkItem,
 };
 use ai_memory_adapter::loop_driver::Role;
 use ai_memory_adapter::sandbox_broker::BrokerErrorCode;
+#[path = "common/research.rs"]
+mod research;
 
 fn valid_input() -> LoopInput {
     LoopInput {
@@ -68,7 +71,50 @@ fn merge_gated_run() -> ai_memory_adapter::loop_closure::LoopRun {
 }
 
 fn execute(input: &LoopInput) -> ai_memory_adapter::loop_closure::LoopRun {
-    run_dry_run(input, &authority(), &FakeRemote::default()).unwrap()
+    let gate = research::skip_research_gate(
+        &input.work_item_id,
+        "oahcom/ai-memory-adapter",
+        &input.base_sha,
+        &closure_scope_digest(input),
+    );
+    run_dry_run_with_research(
+        input,
+        &authority(),
+        &FakeRemote::default(),
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
+    )
+    .unwrap()
+}
+
+fn execute_with_authority(
+    input: &LoopInput,
+    authority: &HeadAuthority,
+    remote: &FakeRemote,
+) -> ai_memory_adapter::loop_closure::LoopRun {
+    let gate = research::skip_research_gate(
+        &input.work_item_id,
+        "oahcom/ai-memory-adapter",
+        &input.base_sha,
+        &closure_scope_digest(input),
+    );
+    run_dry_run_with_research(
+        input,
+        authority,
+        remote,
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
+    )
+    .unwrap()
+}
+
+#[test]
+fn green_implementation_without_research_cannot_close() {
+    let input = valid_input();
+    let result = run_dry_run(&input, &authority(), &FakeRemote::default()).unwrap();
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(result.failure.unwrap().code, LoopError::ResearchNotReady);
+    assert!(result.artifacts.is_empty());
 }
 
 #[test]
@@ -101,7 +147,7 @@ fn every_execution_step_fails_closed_when_head_drifts() {
         head_sha: "different-head".to_owned(),
     };
 
-    let result = run_dry_run(&input, &mismatched_authority, &FakeRemote::default()).unwrap();
+    let result = execute_with_authority(&input, &mismatched_authority, &FakeRemote::default());
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(result.failure.as_ref().unwrap().code, LoopError::HeadDrift);
@@ -217,7 +263,7 @@ fn dry_run_never_invokes_remote_publication_operations() {
     let input = valid_input();
     let remote = FakeRemote::default();
 
-    let result = run_dry_run(&input, &authority(), &remote).unwrap();
+    let result = execute_with_authority(&input, &authority(), &remote);
 
     assert_eq!(result.terminal_state, LoopState::MergeGated);
     assert!(result.failure.is_none());
@@ -527,13 +573,22 @@ fn execute_with_read_side(
     port: &mut impl SessionOpsReadPort,
     receipt: Option<&MergeReceipt>,
 ) -> Result<ai_memory_adapter::loop_closure::LoopRun, LoopError> {
-    run_dry_run_with_read_side(
-        &valid_input(),
+    let input = valid_input();
+    let gate = research::skip_research_gate(
+        &input.work_item_id,
+        "oahcom/ai-memory-adapter",
+        &input.base_sha,
+        &closure_scope_digest(&input),
+    );
+    run_dry_run_with_read_side_and_research(
+        &input,
         &authority(),
         &FakeRemote::default(),
         port,
         "main",
         receipt,
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
     )
 }
 
@@ -717,13 +772,22 @@ fn second_work_item_read_detects_authority_change_and_clears_plan() {
         get_count: 0,
     };
 
-    let result = run_dry_run_with_read_side(
-        &valid_input(),
+    let input = valid_input();
+    let gate = research::skip_research_gate(
+        &input.work_item_id,
+        "oahcom/ai-memory-adapter",
+        &input.base_sha,
+        &closure_scope_digest(&input),
+    );
+    let result = run_dry_run_with_read_side_and_research(
+        &input,
         &authority(),
         &FakeRemote::default(),
         &mut port,
         "main",
         Some(&valid_merge_receipt()),
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
     )
     .unwrap();
 
@@ -798,13 +862,22 @@ fn incomplete_ci_or_unconfirmed_ancestry_returns_incomplete() {
 fn configured_target_branch_is_checked_before_receipt_observation() {
     let mut port = valid_session_ops();
 
-    let result = run_dry_run_with_read_side(
-        &valid_input(),
+    let input = valid_input();
+    let gate = research::skip_research_gate(
+        &input.work_item_id,
+        "oahcom/ai-memory-adapter",
+        &input.base_sha,
+        &closure_scope_digest(&input),
+    );
+    let result = run_dry_run_with_read_side_and_research(
+        &input,
         &authority(),
         &FakeRemote::default(),
         &mut port,
         "release",
         Some(&valid_merge_receipt()),
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
     )
     .unwrap();
 
@@ -821,13 +894,22 @@ fn read_side_execution_never_calls_fake_remote_publication_methods() {
     let mut port = valid_session_ops();
     let remote = FakeRemote::default();
 
-    let result = run_dry_run_with_read_side(
-        &valid_input(),
+    let input = valid_input();
+    let gate = research::skip_research_gate(
+        &input.work_item_id,
+        "oahcom/ai-memory-adapter",
+        &input.base_sha,
+        &closure_scope_digest(&input),
+    );
+    let result = run_dry_run_with_read_side_and_research(
+        &input,
         &authority(),
         &remote,
         &mut port,
         "main",
         Some(&valid_merge_receipt()),
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
     )
     .unwrap();
 

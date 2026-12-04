@@ -25,8 +25,9 @@ use thiserror::Error;
 
 use crate::broker_store::{BrokerStore, BrokerStoreError};
 use crate::loop_driver::{
-    build_decision_request, parse_event, AllowedAction, DecisionRequest, DriverError,
-    EventEnvelope, LoopDriver, Role, StatePacket,
+    build_decision_request, parse_event, parse_research_gate_payload,
+    research_scope_digest_with_paths, validate_research_gate, AllowedAction, DecisionRequest,
+    DriverError, EventEnvelope, LoopDriver, Role, StatePacket,
 };
 use crate::sandbox_broker::AuthoritySnapshot;
 
@@ -97,6 +98,9 @@ pub enum DispatchError {
 
     #[error("decision request error: {0}")]
     Decision(String),
+
+    #[error("research readiness gate rejected dispatch: {0}")]
+    Research(String),
 
     #[error("time arithmetic overflow")]
     TimeOverflow,
@@ -408,6 +412,37 @@ async fn prepare_pending(
         &validated.common.approved_prompt_digest,
     )
     .await?;
+
+    let research_gate = parse_research_gate_payload(&envelope.payload)
+        .map_err(|error| DispatchError::Research(error.to_string()))?;
+    let repository_binding = envelope
+        .payload
+        .get("repository_full_name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            DispatchError::Research("repository_full_name is required for dossier binding".into())
+        })?;
+    let changed_paths = envelope
+        .payload
+        .get("changed_paths")
+        .and_then(serde_json::Value::as_array)
+        .map(|paths| {
+            paths
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    validate_research_gate(
+        research_gate.as_ref(),
+        &validated.common.work_item_id,
+        repository_binding,
+        &snapshot.base_sha,
+        &research_scope_digest_with_paths(&validated, &snapshot.allowed_paths, &changed_paths),
+    )
+    .map_err(|error| DispatchError::Research(error.to_string()))?;
 
     prepare_event(pending.id, &envelope, snapshot, config)
 }
