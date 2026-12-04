@@ -1,20 +1,23 @@
-name: WorkItem scheduler tick
+name: WorkItem scheduler DAG validation (read-only diagnostic)
 
 on:
-  schedule:
-    - cron: '*/15 * * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  tick:
+  validate:
+    name: Read-only DAG validation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Scan WorkItem DAG and reclaim expired leases
-        run: python scripts/workitem_scheduler.py tick --root "$GITHUB_WORKSPACE"
+      # This ephemeral, read-only runner is diagnostic only. Persistent lease
+      # reclamation must run against a persistent state store or via a host
+      # systemd timer; a scheduled tick here would discard its local state when
+      # the runner exits and cannot provide a durable reclamation loop.
+      - name: Validate WorkItem DAG (read-only; no lease reclamation)
+        run: python scripts/workitem_scheduler.py validate --root "$GITHUB_WORKSPACE"

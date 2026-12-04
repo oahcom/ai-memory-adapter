@@ -207,6 +207,21 @@ fn required_arg(args: &mut impl Iterator<Item = OsString>, option: &str) -> Resu
         .with_context(|| format!("{option} requires a value"))
 }
 
+fn resolve_linux_delivery_script_path(srv: &Path, opt: &Path) -> PathBuf {
+    if srv.is_file() || !opt.is_file() {
+        srv.to_path_buf()
+    } else {
+        opt.to_path_buf()
+    }
+}
+
+fn linux_default_delivery_script_path() -> PathBuf {
+    resolve_linux_delivery_script_path(
+        Path::new("/srv/chatgpt-session-ops/scripts/chatgpt_send.py"),
+        Path::new("/opt/chatgpt-session-ops/scripts/chatgpt_send.py"),
+    )
+}
+
 fn delivery_script_path() -> Result<PathBuf> {
     let candidate = if let Some(path) = env::var_os("SO_DELIVERY_SCRIPT") {
         PathBuf::from(path)
@@ -219,6 +234,8 @@ fn delivery_script_path() -> Result<PathBuf> {
             .join("chatgpt-session-ops")
             .join("scripts")
             .join("chatgpt_send.py")
+    } else if cfg!(target_os = "linux") {
+        linux_default_delivery_script_path()
     } else {
         PathBuf::from("/opt/chatgpt-session-ops/scripts/chatgpt_send.py")
     };
@@ -989,4 +1006,27 @@ mod tests {
         let _ = fs::remove_file(db_path);
         let _ = fs::remove_file(delivery_marker);
     }
+
+    #[test]
+    fn linux_default_delivery_script_prefers_srv_then_falls_back_to_opt() {
+        let root = env::temp_dir().join(format!(
+            "loop-driver-delivery-path-{}",
+            Uuid::new_v4()
+        ));
+        let srv = root.join("srv/chatgpt-session-ops/scripts/chatgpt_send.py");
+        let opt = root.join("opt/chatgpt-session-ops/scripts/chatgpt_send.py");
+
+        assert_eq!(resolve_linux_delivery_script_path(&srv, &opt), srv);
+
+        fs::create_dir_all(opt.parent().unwrap()).unwrap();
+        fs::write(&opt, "#!/usr/bin/env python3\n").unwrap();
+        assert_eq!(resolve_linux_delivery_script_path(&srv, &opt), opt);
+
+        fs::create_dir_all(srv.parent().unwrap()).unwrap();
+        fs::write(&srv, "#!/usr/bin/env python3\n").unwrap();
+        assert_eq!(resolve_linux_delivery_script_path(&srv, &opt), srv);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
 }
