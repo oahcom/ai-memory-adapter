@@ -1,9 +1,9 @@
 use ai_memory_adapter::loop_closure::{
     closure_scope_digest, map_broker_rejection, observe_merge_receipt, run_dry_run,
-    run_dry_run_with_read_side_and_research, run_dry_run_with_research, ArtifactKind, FakeRemote,
-    HeadAuthority, LoopError, LoopInput, LoopState, MemorySessionOpsReadPort, MergeReceipt,
-    ReviewEvidence, SessionOpsContext, SessionOpsErrorCode, SessionOpsReadPort,
-    SessionOpsSessionLink, SessionOpsWorkItem,
+    run_dry_run_with_read_side, run_dry_run_with_read_side_and_research, run_dry_run_with_research,
+    ArtifactKind, FakeRemote, HeadAuthority, LoopError, LoopInput, LoopState,
+    MemorySessionOpsReadPort, MergeReceipt, ReviewEvidence, SessionOpsContext, SessionOpsErrorCode,
+    SessionOpsReadPort, SessionOpsSessionLink, SessionOpsWorkItem,
 };
 use ai_memory_adapter::loop_driver::Role;
 use ai_memory_adapter::sandbox_broker::BrokerErrorCode;
@@ -106,6 +106,31 @@ fn execute_with_authority(
         "oahcom/ai-memory-adapter",
     )
     .unwrap()
+}
+
+#[test]
+fn green_implementation_without_research_cannot_close() {
+    let input = valid_input();
+    let mut port = valid_session_ops();
+    let result = run_dry_run_with_read_side(
+        &input,
+        &authority(),
+        &FakeRemote::default(),
+        &mut port,
+        "main",
+        Some(&valid_merge_receipt()),
+    )
+    .unwrap();
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.as_ref().unwrap().code,
+        LoopError::ResearchNotReady
+    );
+    assert!(result.artifacts.is_empty());
+    assert!(!result.merge_observed());
+    assert!(result.merge_receipt.is_none());
+    assert_eq!(port.call_count(), 0);
 }
 
 #[test]
@@ -802,12 +827,23 @@ fn second_work_item_read_detects_authority_change_and_clears_plan() {
 }
 
 #[test]
-fn absent_merge_receipt_returns_incomplete_without_claiming_merged() {
+fn absent_merge_receipt_remains_merge_gated_without_claiming_merged() {
+    let input = valid_input();
     let mut port = valid_session_ops();
 
-    let result = execute_with_read_side(&mut port, None);
+    let result = run_dry_run_with_read_side(
+        &input,
+        &authority(),
+        &FakeRemote::default(),
+        &mut port,
+        "main",
+        None,
+    )
+    .unwrap();
 
-    assert_eq!(result, Err(LoopError::MergeReceiptIncomplete));
+    assert_eq!(result.terminal_state, LoopState::MergeGated);
+    assert!(result.failure.is_none());
+    assert!(!result.merge_observed());
     assert_eq!(port.call_count(), 5);
 }
 

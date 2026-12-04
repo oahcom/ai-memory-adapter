@@ -1027,11 +1027,14 @@ pub fn map_broker_rejection(code: BrokerErrorCode) -> LoopError {
 ///    delegating all receipt validation to `observe_merge_receipt`.
 ///
 /// This function never invokes a SessionOps mutation, Broker write method,
-/// GitHub client, or `FakeRemote` publication method.
+/// GitHub client, or `FakeRemote` publication method. Because this compatibility
+/// API has no research-evidence input, a supplied receipt is rejected with
+/// `ResearchNotReady` before read-side operations; receipt reconciliation must
+/// use `run_dry_run_with_read_side_and_research` instead.
 ///
-/// `Err(LoopError::MergeReceiptIncomplete)` means the run remains at the
-/// merge gate because no receipt was supplied or #88 determined that
-/// external facts are still pending. It is not a BLOCKED result.
+/// A missing receipt leaves the run at `MERGE_GATED`. An incomplete receipt
+/// may still return `Err(LoopError::MergeReceiptIncomplete)` when external
+/// facts are pending. Neither case is a successful merge.
 pub fn run_dry_run_with_read_side<P: SessionOpsReadPort>(
     input: &LoopInput,
     _authority: &HeadAuthority,
@@ -1041,6 +1044,17 @@ pub fn run_dry_run_with_read_side<P: SessionOpsReadPort>(
     _receipt: Option<&MergeReceipt>,
 ) -> Result<LoopRun, LoopError> {
     validate_input(input)?;
+    if _receipt.is_some() {
+        // This compatibility entry point has no research-evidence parameter.
+        // Never allow it to consume a merge receipt and close the loop without
+        // an independently validated research gate.
+        return Ok(blocked(
+            input,
+            Vec::new(),
+            LoopState::Intake,
+            LoopError::ResearchNotReady,
+        ));
+    }
     run_dry_run_with_read_side_unchecked(
         input,
         _authority,
@@ -1230,7 +1244,10 @@ fn run_dry_run_with_read_side_unchecked<P: SessionOpsReadPort>(
 
     let receipt = match receipt {
         Some(receipt) => receipt,
-        None => return Err(LoopError::MergeReceiptIncomplete),
+        // Without a receipt there is no closure claim to validate. Preserve
+        // the dry-run's MERGE_GATED result rather than treating absence as a
+        // failed execution.
+        None => return Ok(run),
     };
 
     // The configured target is checked before invoking the #88 validator.
