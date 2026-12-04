@@ -597,7 +597,7 @@ def _scan_contract_drift(root: Path) -> list[Finding]:
         re.IGNORECASE,
     )
 
-    for path in sorted(storage.glob("*.rs")):
+    for path in sorted(storage.rglob("*.rs")):
         source = _read(path)
         if not source:
             continue
