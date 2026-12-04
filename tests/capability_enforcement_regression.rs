@@ -159,10 +159,30 @@ fn capability(role: &str) -> Value {
 }
 
 fn capability_with_sessions(role: &str, session_ids: &[&str]) -> Value {
-    let (operations, subject) = if role == "Reviewer" {
-        (json!(["memory.retrieve"]), "reviewer-001")
+    capability_with_sessions_and_cross_session(role, session_ids, false)
+}
+
+fn capability_with_cross_session(role: &str, session_ids: &[&str]) -> Value {
+    capability_with_sessions_and_cross_session(role, session_ids, true)
+}
+
+fn capability_with_sessions_and_cross_session(
+    role: &str,
+    session_ids: &[&str],
+    cross_session: bool,
+) -> Value {
+    let mut operations = if role == "Reviewer" {
+        vec!["memory.retrieve"]
     } else {
-        (json!(["memory.store", "memory.retrieve"]), "worker-001")
+        vec!["memory.store", "memory.retrieve"]
+    };
+    if cross_session {
+        operations.push("memory.retrieve_cross_session");
+    }
+    let (operations, subject) = if role == "Reviewer" {
+        (json!(operations), "reviewer-001")
+    } else {
+        (json!(operations), "worker-001")
     };
     sign_capability(json!({
         "capability_id": format!("cap-{}", Uuid::new_v4()),
@@ -467,7 +487,7 @@ async fn cross_session_retrieve_returns_only_memories_for_authorized_work_item()
         &request(
             "retrieve",
             payload,
-            capability_with_sessions("Reviewer", &["s001"]),
+            capability_with_cross_session("Reviewer", &["s001"]),
         ),
         true,
     );
@@ -599,12 +619,31 @@ async fn cross_session_does_not_bypass_capability_session_authorization() {
         &request(
             "retrieve",
             payload,
-            capability_with_sessions("Reviewer", &["s001"]),
+            capability_with_cross_session("Reviewer", &["s001"]),
         ),
         true,
     );
 
     assert_error(&response, "CAPABILITY_SESSION_DENIED");
+}
+
+#[tokio::test]
+async fn cross_session_retrieve_is_denied_without_signed_cross_session_operation() {
+    let fixture = Fixture::new();
+    fixture.seed_cross_session_memories();
+
+    let mut payload = retrieve_payload(WI_A, "s001");
+    payload["cross_session"] = json!(true);
+    let response = fixture.invoke(
+        &request(
+            "retrieve",
+            payload,
+            capability_with_sessions("Reviewer", &["s001"]),
+        ),
+        true,
+    );
+
+    assert_error(&response, "CAPABILITY_OPERATION_DENIED");
 }
 
 #[tokio::test]

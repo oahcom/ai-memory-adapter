@@ -170,12 +170,16 @@ Worker:
 
 - `memory.store`
 - `memory.retrieve`
+- `memory.retrieve_cross_session` (explicit additional permission required
+  for WorkItem-wide cross-session retrieval)
 - WorkItem scope limited by `work_item_ids`
 - Session scope limited by `session_ids`
 
 Reviewer:
 
 - `memory.retrieve`
+- `memory.retrieve_cross_session` (explicit additional permission required
+  for WorkItem-wide cross-session retrieval)
 - WorkItem scope limited by `work_item_ids`
 - Session scope limited by `session_ids`
 - `memory.store` denied
@@ -194,6 +198,17 @@ For every capability-authorized `store` or `retrieve` request:
 1. `payload.work_item_id` must be in `work_item_ids`;
 2. `payload.session_id` must be present and non-empty;
 3. `payload.session_id` must be in `session_ids`.
+
+Cross-session retrieval has an additional signed permission requirement:
+
+- When `retrieve` sets `payload.cross_session` to boolean `true`, the
+  capability must grant both `memory.retrieve` and
+  `memory.retrieve_cross_session`.
+- Without `memory.retrieve_cross_session`, the request is rejected with
+  `CAPABILITY_OPERATION_DENIED`.
+- When `cross_session` is omitted, `null`, or `false`, only
+  `memory.retrieve` is required.
+- A non-boolean `cross_session` value remains an `INVALID_REQUEST`.
 
 WorkItem scope is checked before Session scope. A WorkItem mismatch
 returns `CAPABILITY_SCOPE_DENIED`. A missing or unauthorized Session
