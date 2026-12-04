@@ -173,10 +173,11 @@ jobs:
     - name: Verify test-support retrieval observer
       run: cargo test --features test-support --test retrieval_bias
     # Run the complete default suite repeatedly with libtest's normal
-    # parallel execution. Each run must execute all three newly enabled
-    # regressions and produce the exact expected aggregate test summary.
-    # The expected total is 548 tests on ubuntu-latest.
-    # The expected summary is 546 passed, 0 failed, and 2 ignored.
+    # parallel execution. Each run must execute every guarded regression
+    # and produce the exact expected aggregate test summary.
+    # Main baseline after #169: 546 passed, 0 failed, and 2 ignored.
+    # MA-R1 adds 29 tests: expected summary is 575 passed, 0 failed, and 2 ignored.
+    # The expected total is 577 tests on current main.
     - name: Verify parallel SQLite regression isolation
       shell: bash
       run: |
@@ -235,10 +236,10 @@ jobs:
 
           read -r passed failed ignored <<<"$summary"
 
-          printf 'CHECK: run=%s passed=%s failed=%s ignored=%s expected=546/0/2\n' \
+          printf 'CHECK: run=%s passed=%s failed=%s ignored=%s expected=575/0/2\n' \
             "$iteration" "$passed" "$failed" "$ignored"
 
-          if (( passed != 546 || failed != 0 || ignored != 2 )); then
+          if (( passed != 575 || failed != 0 || ignored != 2 )); then
             printf 'ERROR: unexpected test totals on run %s\n' "$iteration" >&2
             return 1
           fi
@@ -246,7 +247,37 @@ jobs:
           for test_name in \
             "storage::sqlite::tests::query_max_candidate_limit_1000_is_enforced" \
             "storage::sqlite::tests::initialize_schema_rolls_back_ddl_failure_after_alter" \
-            "storage::sqlite::tests::initialize_schema_rolls_back_index_failure_after_first_index"
+            "storage::sqlite::tests::initialize_schema_rolls_back_index_failure_after_first_index" \
+            "tests::direct_driver_entry_rejects_missing_research_before_ledger_claim" \
+            "green_implementation_without_research_cannot_close" \
+            "run_dry_run_preserves_legacy_merge_gated_semantics" \
+            "absent_merge_receipt_remains_merge_gated_without_claiming_merged" \
+            "merge_receipt_collector_blocks_without_research_before_receipt_observation" \
+            "merge_receipt_observer_rejects_missing_research_evidence" \
+            "merge_receipt_observer_rejects_scope_mismatch" \
+            "missing_research_gate_rejects_explicit_and_auto_roles" \
+            "cross_repository_and_frozen_contract_overrides_require_deep_research" \
+            "deep_research_requires_compatibility_matrix_and_acceptance_criteria" \
+            "budget_exhaustion_never_allows_ready_research" \
+            "deep_research_rejects_unresolved_semantic_conflicts" \
+            "explicit_not_applicable_sections_are_accepted" \
+            "light_research_requires_bounded_verified_symbol_evidence" \
+            "localized_uncertainty_requires_light_research" \
+            "explicit_override_cannot_be_downgraded_to_skip" \
+            "missing_dossier_blocks_deep_research" \
+            "missing_mandatory_symbol_map_blocks_deep_research" \
+            "scope_expansion_invalidates_the_research_brief" \
+            "missing_risk_metadata_defaults_to_deep_research" \
+            "stale_baseline_and_wrong_work_item_are_rejected" \
+            "skip_without_justification_is_blocked" \
+            "verified_mechanical_task_can_skip_research" \
+            "unverified_or_conflicted_mandatory_invariants_block_deep_research" \
+            "research_artifact_is_included_as_an_untrusted_reviewer_claim" \
+            "research_artifact_cannot_be_promoted_to_trusted_executor_evidence" \
+            "complete_verdict_without_research_artifact_remains_valid" \
+            "complete_verdict_rejects_research_claim_promoted_to_trusted_executor" \
+            "research_artifact_scope_must_match_independent_review_scope" \
+            "verdict_rejects_research_artifact_with_stale_independent_scope"
           do
             if ! grep -F "$test_name" <<<"$output" |
                  grep -F " ok" >/dev/null; then

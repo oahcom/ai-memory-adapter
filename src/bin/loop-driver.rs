@@ -11,10 +11,17 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    Row, SqlitePool,
+};
 use tokio::process::Command;
 use uuid::Uuid;
 
+use ai_memory_adapter::loop_driver::{
+    parse_research_gate_payload, research_scope_digest_with_paths, validate_research_gate,
+    ResearchReadiness,
+};
 use ai_memory_adapter::{
     capability::verify_typed_and_authenticate,
     context::compile::{CompileRequest, ContextCompiler},
@@ -60,6 +67,7 @@ struct RunPlan {
     event_type: String,
     work_item_id: String,
     role: String,
+    research_readiness: Option<ResearchReadiness>,
     compile_request: CompileRequest,
     delivery: DeliveryPlan,
     anchor: Value,
@@ -385,6 +393,7 @@ fn build_plan(
         event_type: event.event_type.as_str().to_owned(),
         work_item_id: event.common.work_item_id.clone(),
         role: role_name.to_owned(),
+        research_readiness: None,
         compile_request,
         delivery,
         anchor,
@@ -627,16 +636,42 @@ async fn process(
     envelope: ai_memory_adapter::loop_driver::EventEnvelope,
     event: ai_memory_adapter::loop_driver::ValidatedEvent,
 ) -> Result<()> {
-    let plan = build_plan(&config, &envelope, &event)?;
+    // Read the authoritative snapshot and validate the research artifact
+    // before any delivery-ledger claim or delivery command can occur.
+    // Dry-run uses a read-only connection and has no persistent side effects.
+    let storage = if config.dry_run {
+        None
+    } else {
+        Some(
+            SqliteStorage::open(&config.db_path)
+                .await
+                .context("failed to open adapter SQLite storage")?,
+        )
+    };
+    let gate_pool = match storage.as_ref() {
+        Some(storage) => storage.pool().clone(),
+        None => {
+            let options = SqliteConnectOptions::new()
+                .filename(&config.db_path)
+                .read_only(true);
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .context("dry-run requires an existing readable authority database")?
+        }
+    };
+    let readiness = load_research_readiness(&gate_pool, &config, &envelope, &event).await?;
+    let mut plan = build_plan(&config, &envelope, &event)?;
+    plan.research_readiness = Some(readiness);
 
     if config.dry_run {
         println!("{}", serde_json::to_string_pretty(&plan)?);
+        gate_pool.close().await;
         return Ok(());
     }
 
-    let storage = SqliteStorage::open(&config.db_path)
-        .await
-        .context("failed to open adapter SQLite storage")?;
+    let storage = storage.expect("non-dry-run opened persistent storage");
     let ledger_pool = storage.pool().clone();
     create_ledger_pool(&ledger_pool).await?;
     claim_delivery_pool(&ledger_pool, &event).await?;
@@ -822,6 +857,67 @@ async fn process(
     }
 }
 
+async fn load_research_readiness(
+    pool: &SqlitePool,
+    config: &Config,
+    envelope: &ai_memory_adapter::loop_driver::EventEnvelope,
+    event: &ai_memory_adapter::loop_driver::ValidatedEvent,
+) -> Result<ResearchReadiness> {
+    let row = sqlx::query("SELECT snapshot_json FROM work_item_authority WHERE work_item_id = ?")
+        .bind(&event.common.work_item_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| {
+            anyhow!("RESEARCH_GATE_BLOCKED: authoritative WorkItem snapshot is missing")
+        })?;
+    let snapshot_json: String = row.try_get("snapshot_json")?;
+    let snapshot: Value = serde_json::from_str(&snapshot_json)
+        .context("RESEARCH_GATE_BLOCKED: authority snapshot JSON is invalid")?;
+    if snapshot.get("work_item_id").and_then(Value::as_str)
+        != Some(event.common.work_item_id.as_str())
+        || snapshot.get("prompt_digest").and_then(Value::as_str)
+            != Some(event.common.approved_prompt_digest.as_str())
+    {
+        bail!("RESEARCH_GATE_BLOCKED: authority snapshot WorkItem or prompt binding is stale");
+    }
+    if envelope
+        .payload
+        .get("repository_full_name")
+        .and_then(Value::as_str)
+        != Some(config.repo_name.as_str())
+    {
+        bail!("RESEARCH_GATE_BLOCKED: event repository does not match the execution repository");
+    }
+    let baseline = snapshot
+        .get("base_sha")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow!("RESEARCH_GATE_BLOCKED: authority snapshot base_sha is missing"))?;
+    let allowed_paths: Vec<String> =
+        serde_json::from_value(snapshot.get("allowed_paths").cloned().ok_or_else(|| {
+            anyhow!("RESEARCH_GATE_BLOCKED: authority snapshot allowed_paths is missing")
+        })?)
+        .context("RESEARCH_GATE_BLOCKED: authority snapshot allowed_paths is invalid")?;
+    let changed_paths: Vec<String> = envelope
+        .payload
+        .get("changed_paths")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .context("RESEARCH_GATE_BLOCKED: event changed_paths is invalid")?
+        .unwrap_or_default();
+    let gate = parse_research_gate_payload(&envelope.payload)
+        .map_err(|error| anyhow!("RESEARCH_GATE_BLOCKED: {error}"))?;
+    validate_research_gate(
+        gate.as_ref(),
+        &event.common.work_item_id,
+        &config.repo_name,
+        baseline,
+        &research_scope_digest_with_paths(event, &allowed_paths, &changed_paths),
+    )
+    .map_err(|error| anyhow!("RESEARCH_GATE_BLOCKED: {error}"))
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
@@ -845,6 +941,110 @@ async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_driver_entry_rejects_missing_research_before_ledger_claim() {
+        use ai_memory_adapter::broker_store::BrokerStore;
+        use ai_memory_adapter::sandbox_broker::{AuthoritySnapshot, PublishAction};
+        use std::os::unix::fs::PermissionsExt;
+
+        let private_dir = env::temp_dir().join(format!("loop-driver-research-{}", Uuid::new_v4()));
+        fs::create_dir(&private_dir).unwrap();
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let db_path = private_dir.join("ledger.sqlite3");
+        let storage = SqliteStorage::open(&db_path).await.unwrap();
+        let snapshot = AuthoritySnapshot {
+            storage_available: true,
+            work_item_id: "work-research-gate".into(),
+            state_version: 1,
+            current_worker_id: "worker-1".into(),
+            current_fencing_token: 1,
+            lease_expires_at: Utc::now().timestamp() + 3600,
+            work_item_state: ai_memory_adapter::loop_driver::ProcessingState::Eligible,
+            base_sha: "a".repeat(40),
+            head_sha: "b".repeat(40),
+            prompt_digest:
+                "sha256-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            owner_approved: true,
+            allowed_paths: vec!["src".into()],
+            allowed_actions: vec![PublishAction::Push],
+            last_seen_time: Utc::now().timestamp(),
+        };
+        BrokerStore::new(storage.pool().clone())
+            .put_authority_cache_snapshot(&snapshot)
+            .await
+            .unwrap();
+        drop(storage);
+
+        let envelope = ai_memory_adapter::loop_driver::EventEnvelope {
+            contract_version: "0.1".into(),
+            repository_id: 1,
+            delivery_id: "delivery-no-research".into(),
+            event_type: "job.terminal".into(),
+            entity_number: 1,
+            payload: json!({
+                "repository_id": 1,
+                "delivery_id": "delivery-no-research",
+                "work_item_id": "work-research-gate",
+                "target_revision": "main",
+                "work_category": "implementation",
+                "approved_prompt_digest": snapshot.prompt_digest,
+                "occurred_at": Utc::now(),
+                "job_id": "job-research-gate",
+                "terminal_status": "completed",
+                "repository_full_name": "owner/repo",
+                "changed_paths": ["src/main.rs"]
+            }),
+        };
+        let config = Config {
+            event_file: PathBuf::from("unused-event.json"),
+            db_path: db_path.clone(),
+            account: "test".into(),
+            conversation: Some("conversation".into()),
+            new_conversation: false,
+            prompt_file: PathBuf::from("unused-prompt.md"),
+            repo_name: "owner/repo".into(),
+            repo_path: PathBuf::from("."),
+            delivery_cmd: OsString::from("must-not-run"),
+            delivery_args: vec![],
+            dry_run: true,
+            max_context_chars: 16_000,
+        };
+        for dry_run in [true, false, false] {
+            let mut attempt_config = config.clone();
+            attempt_config.dry_run = dry_run;
+            let attempt_envelope = envelope.clone();
+            let attempt_event =
+                ai_memory_adapter::loop_driver::parse_event(&attempt_envelope).unwrap();
+            let error = process(attempt_config, attempt_envelope, attempt_event)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("RESEARCH_GATE_BLOCKED"));
+        }
+
+        let read_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .read_only(true),
+            )
+            .await
+            .unwrap();
+        let ledger_tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'loop_driver_ledger'",
+        )
+        .fetch_one(&read_pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            ledger_tables, 0,
+            "blocked direct invocation must not create or claim the ledger"
+        );
+        read_pool.close().await;
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_dir(private_dir);
+    }
 
     #[test]
     fn dry_run_plan_is_pure_and_does_not_require_a_database() {

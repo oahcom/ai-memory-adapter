@@ -45,6 +45,11 @@ Role auto-routing:
   review         -> e_security_reviewer
   other          -> c_implementation_worker
 
+Research readiness:
+  Every dispatch requires a WorkItem-bound research_gate artifact in the event payload.
+  Missing or stale research is rejected before DecisionRequest creation.
+  Explicit --role and --role auto cannot bypass the research gate.
+
 This binary performs no model call, no network access, and no publication side effect.
 ";
 

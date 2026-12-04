@@ -1,3 +1,5 @@
+#[path = "common/research.rs"]
+mod research;
 #[path = "common/reviewer_auth.rs"]
 mod reviewer_auth;
 use ai_memory_adapter::review_context::{
@@ -93,6 +95,10 @@ fn input() -> ReviewContextInput {
         cross_repository_handoff_verified: false,
         base_sha: BASE.into(),
         head_sha: HEAD.into(),
+        target_revision: "main".into(),
+        approved_prompt_digest: "review-context-prompt".into(),
+        allowed_paths: vec!["src".into()],
+        changed_paths: vec!["src/lib.rs".into()],
         frozen_spec: EvidenceDocument {
             content: "Frozen reviewer specification".into(),
             source: EvidenceSource::FrozenSpecification,
@@ -109,16 +115,31 @@ fn input() -> ReviewContextInput {
         },
         repo_context: Some(repo_context_for_head(HEAD)),
         session_attestation: Some(attestation()),
-        checks: vec![DeterministicCheck {
-            check_id: "ci-001".into(),
-            kind: ai_memory_adapter::review_context::CheckKind::Ci,
-            command: "cargo test".into(),
-            result: "success".into(),
-            source_ref: "ci/run/001".into(),
-            head_sha: HEAD.into(),
-            trusted_executor: true,
-            completed: true,
-        }],
+        checks: vec![
+            DeterministicCheck {
+                check_id: "ci-001".into(),
+                kind: ai_memory_adapter::review_context::CheckKind::Ci,
+                command: "cargo test".into(),
+                result: "success".into(),
+                source_ref: "ci/run/001".into(),
+                head_sha: HEAD.into(),
+                trusted_executor: true,
+                completed: true,
+            },
+            research::skip_research_check(
+                "wi-review-fixture",
+                "oahcom/ai-memory-adapter",
+                BASE,
+                &ai_memory_adapter::loop_driver::research_scope_digest_from_parts(
+                    "wi-review-fixture",
+                    "main",
+                    "review-context-prompt",
+                    &["src".into()],
+                    &["src/lib.rs".into()],
+                ),
+                HEAD,
+            ),
+        ],
         records: Vec::new(),
         anchors: Vec::new(),
         isolation: isolation(),
@@ -144,6 +165,51 @@ fn compile_with_options(
         fixture.authorization,
         &fixture.binding,
     )
+}
+
+#[test]
+fn research_artifact_scope_must_match_independent_review_scope() {
+    let mut value = input();
+    let check = value
+        .checks
+        .iter_mut()
+        .find(|check| check.kind == ai_memory_adapter::review_context::CheckKind::ResearchArtifact)
+        .unwrap();
+    let mut gate: serde_json::Value = serde_json::from_str(&check.result).unwrap();
+    gate["brief"]["scope_digest"] = serde_json::Value::String("sha256-rg1:stale-scope".into());
+    gate["dossier"]["scope_digest"] = serde_json::Value::String("sha256-rg1:stale-scope".into());
+    check.result = serde_json::to_string(&gate).unwrap();
+    assert_eq!(
+        compile(value),
+        Err(ReviewContextError::ResearchArtifactInvalid)
+    );
+}
+
+#[test]
+fn research_artifact_is_included_as_an_untrusted_reviewer_claim() {
+    let context = compile(input()).expect("valid research artifact compiles");
+    let check = context
+        .checks
+        .iter()
+        .find(|check| check.kind == ai_memory_adapter::review_context::CheckKind::ResearchArtifact)
+        .expect("research artifact is retained for reviewer inspection");
+    assert!(!check.trusted_executor);
+    assert!(check.completed);
+}
+
+#[test]
+fn research_artifact_cannot_be_promoted_to_trusted_executor_evidence() {
+    let mut value = input();
+    let check = value
+        .checks
+        .iter_mut()
+        .find(|check| check.kind == ai_memory_adapter::review_context::CheckKind::ResearchArtifact)
+        .unwrap();
+    check.trusted_executor = true;
+    assert_eq!(
+        compile(value),
+        Err(ReviewContextError::ResearchArtifactInvalid)
+    );
 }
 
 #[test]

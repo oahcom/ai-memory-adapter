@@ -28,8 +28,7 @@
 //! FNV-1a digests are correlation identifiers, not cryptographic
 //! authentication or integrity proofs.
 
-use crate::loop_driver::ProcessingState;
-use crate::loop_driver::Role;
+use crate::loop_driver::{validate_research_gate, ProcessingState, ResearchGateArtifact, Role};
 use crate::sandbox_broker::{
     plan_with_ports, AuthoritySnapshot, BrokerErrorCode, BrokerPortError, MemoryGitHubPort,
     MemoryWorkItemPort, PublishAction, PublishDecision, PublishPlan, PublishRequest,
@@ -197,6 +196,9 @@ pub enum LoopError {
 
     #[error("bounded-fix evidence is missing")]
     BoundedFixMissing,
+
+    #[error("mandatory research evidence is missing, stale, or not READY")]
+    ResearchNotReady,
 
     #[error("broker rejected publication plan: {0:?}")]
     BrokerRejected(BrokerErrorCode),
@@ -642,12 +644,88 @@ fn broker_error_mapping(code: BrokerErrorCode) -> LoopError {
 /// `authority.head_sha` is checked before every state transition.
 /// Any mismatch terminates the run in `Blocked`.
 ///
-/// `MERGED` is intentionally unreachable in this dry-run implementation:
-/// the broker authorizes an inert plan but does not perform publication.
+/// The dry run follows the broker-authorized plan through `MERGE_GATED`;
+/// it never performs publication and cannot reach `MERGED`. Research
+/// readiness is enforced by the explicit research-gated variants.
 ///
 /// The supplied role is retained as input provenance. It does not grant
 /// the executor permission to impersonate an owner or reviewer.
 pub fn run_dry_run(
+    input: &LoopInput,
+    _authority: &HeadAuthority,
+    _remote: &FakeRemote,
+) -> Result<LoopRun, LoopError> {
+    validate_input(input)?;
+    run_dry_run_unchecked(input, _authority, _remote)
+}
+
+/// Research-gated variant used by production closure callers.
+pub fn run_dry_run_with_research(
+    input: &LoopInput,
+    authority: &HeadAuthority,
+    remote: &FakeRemote,
+    research: Option<&ResearchGateArtifact>,
+    repository: &str,
+) -> Result<LoopRun, LoopError> {
+    validate_input(input)?;
+    let scope_digest = closure_scope_digest(input);
+    if validate_research_gate(
+        research,
+        &input.work_item_id,
+        repository,
+        &input.base_sha,
+        &scope_digest,
+    )
+    .is_err()
+    {
+        return Ok(blocked(
+            input,
+            Vec::new(),
+            LoopState::Intake,
+            LoopError::ResearchNotReady,
+        ));
+    }
+    run_dry_run_unchecked(input, authority, remote)
+}
+
+pub fn closure_scope_digest(input: &LoopInput) -> String {
+    closure_scope_digest_from_parts(
+        &input.work_item_id,
+        &input.target_revision,
+        &input.approved_prompt_digest,
+        &input.allowed_paths,
+        &input.changed_paths,
+    )
+}
+
+/// Recomputes the research scope from independently supplied path lists.
+pub fn closure_scope_digest_from_parts(
+    work_item_id: &str,
+    target_revision: &str,
+    approved_prompt_digest: &str,
+    allowed_paths: &[String],
+    changed_paths: &[String],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut allowed_paths = allowed_paths.to_vec();
+    let mut changed_paths = changed_paths.to_vec();
+    allowed_paths.sort();
+    changed_paths.sort();
+    let material = serde_json::to_vec(&(
+        work_item_id,
+        target_revision,
+        approved_prompt_digest,
+        allowed_paths,
+        changed_paths,
+    ))
+    .expect("serializing loop scope is infallible");
+    let mut hasher = Sha256::new();
+    hasher.update(crate::loop_driver::RESEARCH_SCOPE_DOMAIN);
+    hasher.update(material);
+    format!("sha256-rg1:{}", hex::encode(hasher.finalize()))
+}
+
+fn run_dry_run_unchecked(
     input: &LoopInput,
     authority: &HeadAuthority,
     remote: &FakeRemote,
@@ -846,7 +924,73 @@ pub fn run_dry_run(
 /// - CI not yet completed => MERGE_GATED.
 /// - Completed unsuccessful CI => BLOCKED.
 /// - All facts consistent => MERGED.
-pub fn observe_merge_receipt(run: &LoopRun, receipt: &MergeReceipt) -> LoopRun {
+///
+/// Revalidates the research artifact against the run and independently supplied
+/// path scope. The scope fingerprint itself is never accepted from run JSON.
+pub fn validate_merge_receipt_research(
+    run: &LoopRun,
+    research: Option<&ResearchGateArtifact>,
+    repository: &str,
+    allowed_paths: &[String],
+    changed_paths: &[String],
+) -> Result<(), LoopError> {
+    let scope_digest = closure_scope_digest_from_parts(
+        &run.work_item_id,
+        &run.target_revision,
+        &run.approved_prompt_digest,
+        allowed_paths,
+        changed_paths,
+    );
+    validate_research_gate(
+        research,
+        &run.work_item_id,
+        repository,
+        &run.base_sha,
+        &scope_digest,
+    )
+    .map(|_| ())
+    .map_err(|_| LoopError::ResearchNotReady)
+}
+
+/// Validates the research artifact against independently supplied scope before
+/// allowing externally observed merge facts to close a run.
+pub fn observe_merge_receipt_with_research(
+    run: &LoopRun,
+    receipt: &MergeReceipt,
+    research: Option<&ResearchGateArtifact>,
+    repository: &str,
+    allowed_paths: &[String],
+    changed_paths: &[String],
+) -> LoopRun {
+    let scope_digest = closure_scope_digest_from_parts(
+        &run.work_item_id,
+        &run.target_revision,
+        &run.approved_prompt_digest,
+        allowed_paths,
+        changed_paths,
+    );
+    if validate_research_gate(
+        research,
+        &run.work_item_id,
+        repository,
+        &run.base_sha,
+        &scope_digest,
+    )
+    .is_err()
+    {
+        let mut blocked = run.clone();
+        blocked.terminal_state = LoopState::Blocked;
+        blocked.failure = Some(LoopFailure {
+            code: LoopError::ResearchNotReady,
+            blocked_at: LoopState::MergeGated,
+        });
+        blocked.merge_receipt = None;
+        return blocked;
+    }
+    observe_merge_receipt_unchecked(run, receipt)
+}
+
+fn observe_merge_receipt_unchecked(run: &LoopRun, receipt: &MergeReceipt) -> LoopRun {
     let mut result = run.clone();
 
     let fail = |result: &mut LoopRun, error: LoopError| {
@@ -963,15 +1107,86 @@ pub fn map_broker_rejection(code: BrokerErrorCode) -> LoopError {
 /// 3. Execute the existing `run_dry_run` implementation unchanged.
 /// 4. Re-read the work item and reject any authority change.
 /// 5. If a receipt is supplied, compare its configured target branch before
-///    delegating all receipt validation to `observe_merge_receipt`.
+///    delegating receipt closure to the research-gated observer API.
 ///
 /// This function never invokes a SessionOps mutation, Broker write method,
-/// GitHub client, or `FakeRemote` publication method.
+/// GitHub client, or `FakeRemote` publication method. Because this compatibility
+/// API has no research-evidence input, a supplied receipt is rejected with
+/// `ResearchNotReady` before read-side operations; receipt reconciliation must
+/// use `run_dry_run_with_read_side_and_research` instead.
 ///
-/// `Err(LoopError::MergeReceiptIncomplete)` means the run remains at the
-/// merge gate because no receipt was supplied or #88 determined that
-/// external facts are still pending. It is not a BLOCKED result.
+/// A missing receipt leaves the run at `MERGE_GATED`. An incomplete receipt
+/// may still return `Err(LoopError::MergeReceiptIncomplete)` when external
+/// facts are pending. Neither case is a successful merge.
 pub fn run_dry_run_with_read_side<P: SessionOpsReadPort>(
+    input: &LoopInput,
+    _authority: &HeadAuthority,
+    _remote: &FakeRemote,
+    _session_ops: &mut P,
+    _expected_target_branch: &str,
+    _receipt: Option<&MergeReceipt>,
+) -> Result<LoopRun, LoopError> {
+    validate_input(input)?;
+    if _receipt.is_some() {
+        // This compatibility entry point has no research-evidence parameter.
+        // Never allow it to consume a merge receipt and close the loop without
+        // an independently validated research gate.
+        return Ok(blocked(
+            input,
+            Vec::new(),
+            LoopState::Intake,
+            LoopError::ResearchNotReady,
+        ));
+    }
+    run_dry_run_with_read_side_unchecked(
+        input,
+        _authority,
+        _remote,
+        _session_ops,
+        _expected_target_branch,
+        _receipt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Mirrors the established read-side API plus its gate proof.
+pub fn run_dry_run_with_read_side_and_research<P: SessionOpsReadPort>(
+    input: &LoopInput,
+    authority: &HeadAuthority,
+    remote: &FakeRemote,
+    session_ops: &mut P,
+    expected_target_branch: &str,
+    receipt: Option<&MergeReceipt>,
+    research: Option<&ResearchGateArtifact>,
+    repository: &str,
+) -> Result<LoopRun, LoopError> {
+    validate_input(input)?;
+    if validate_research_gate(
+        research,
+        &input.work_item_id,
+        repository,
+        &input.base_sha,
+        &closure_scope_digest(input),
+    )
+    .is_err()
+    {
+        return Ok(blocked(
+            input,
+            Vec::new(),
+            LoopState::Intake,
+            LoopError::ResearchNotReady,
+        ));
+    }
+    run_dry_run_with_read_side_unchecked(
+        input,
+        authority,
+        remote,
+        session_ops,
+        expected_target_branch,
+        receipt,
+    )
+}
+
+fn run_dry_run_with_read_side_unchecked<P: SessionOpsReadPort>(
     input: &LoopInput,
     authority: &HeadAuthority,
     remote: &FakeRemote,
@@ -1076,7 +1291,7 @@ pub fn run_dry_run_with_read_side<P: SessionOpsReadPort>(
 
     // Reuse the existing FSM and broker authorization path. No duplicate
     // transition logic is introduced here.
-    let run = run_dry_run(input, authority, remote)?;
+    let run = run_dry_run_unchecked(input, authority, remote)?;
 
     // A MergeGated result still requires read-side merge receipt validation.
     // The absence of a broker plan is not evidence of a completed merge and
@@ -1112,7 +1327,10 @@ pub fn run_dry_run_with_read_side<P: SessionOpsReadPort>(
 
     let receipt = match receipt {
         Some(receipt) => receipt,
-        None => return Err(LoopError::MergeReceiptIncomplete),
+        // Without a receipt there is no closure claim to validate. Preserve
+        // the dry-run's MERGE_GATED result rather than treating absence as a
+        // failed execution.
+        None => return Ok(run),
     };
 
     // The configured target is checked before invoking the #88 validator.
@@ -1127,7 +1345,7 @@ pub fn run_dry_run_with_read_side<P: SessionOpsReadPort>(
         ));
     }
 
-    let observed = observe_merge_receipt(&run, receipt);
+    let observed = observe_merge_receipt_unchecked(&run, receipt);
 
     match observed.terminal_state {
         LoopState::Merged => Ok(observed),

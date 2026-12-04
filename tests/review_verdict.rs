@@ -1,3 +1,5 @@
+#[path = "common/research.rs"]
+mod research;
 #[path = "common/reviewer_auth.rs"]
 mod reviewer_auth;
 use ai_memory_adapter::loop_closure::MergeReceipt;
@@ -104,6 +106,26 @@ fn anti_pattern_answers() -> Vec<AntiPatternAnswer> {
     answers
 }
 
+fn attach_skip_research_artifact(context: &mut ai_memory_adapter::review_context::ReviewerContext) {
+    let scope = &context.research_scope;
+    let digest = ai_memory_adapter::loop_driver::research_scope_digest_from_parts(
+        &scope.work_item_id,
+        &scope.target_revision,
+        &scope.approved_prompt_digest,
+        &scope.allowed_paths,
+        &scope.changed_paths,
+    );
+    context.checks.push(research::skip_research_check(
+        &scope.work_item_id,
+        &context.repository_id,
+        BASE,
+        &digest,
+        HEAD,
+    ));
+    context.context_hash =
+        ai_memory_adapter::review_context::recompute_context_hash(context).unwrap();
+}
+
 fn context_with_checks(
     checks: Vec<DeterministicCheck>,
 ) -> ai_memory_adapter::review_context::ReviewerContext {
@@ -141,6 +163,10 @@ fn context_with_checks(
         cross_repository_handoff_verified: false,
         base_sha: BASE.into(),
         head_sha: HEAD.into(),
+        target_revision: "main".into(),
+        approved_prompt_digest: "review-context-prompt".into(),
+        allowed_paths: vec!["src".into()],
+        changed_paths: vec!["src/lib.rs".into()],
         frozen_spec: EvidenceDocument {
             content: "Frozen spec".into(),
             source: EvidenceSource::FrozenSpecification,
@@ -272,6 +298,61 @@ fn missing_evidence_yields_incomplete() {
 
     assert_eq!(value.allowed_action(), AllowedAction::RequestEvidence);
     assert!(!value.merge_gate_eligible(&context(), BASE, HEAD));
+}
+
+#[test]
+fn complete_verdict_without_research_artifact_remains_valid() {
+    let mut context = context();
+    context
+        .checks
+        .retain(|check| check.kind != CheckKind::ResearchArtifact);
+    context.context_hash =
+        ai_memory_adapter::review_context::recompute_context_hash(&context).unwrap();
+    let mut value = verdict(HopVerdict::Approve);
+    rebind_verdict_to_context(&mut value, &context);
+    value.validate_for_context(&context, BASE, HEAD).unwrap();
+}
+
+#[test]
+fn complete_verdict_rejects_research_claim_promoted_to_trusted_executor() {
+    let mut context = context();
+    attach_skip_research_artifact(&mut context);
+    context
+        .checks
+        .iter_mut()
+        .find(|check| check.kind == CheckKind::ResearchArtifact)
+        .unwrap()
+        .trusted_executor = true;
+    context.context_hash =
+        ai_memory_adapter::review_context::recompute_context_hash(&context).unwrap();
+    let mut value = verdict(HopVerdict::Approve);
+    rebind_verdict_to_context(&mut value, &context);
+    assert_eq!(
+        value.validate_for_context(&context, BASE, HEAD),
+        Err(ai_memory_adapter::review_verdict::ReviewVerdictError::ResearchEvidenceInvalid)
+    );
+}
+
+#[test]
+fn verdict_rejects_research_artifact_with_stale_independent_scope() {
+    let mut context = context();
+    attach_skip_research_artifact(&mut context);
+    let check = context
+        .checks
+        .iter_mut()
+        .find(|check| check.kind == CheckKind::ResearchArtifact)
+        .unwrap();
+    let mut gate: serde_json::Value = serde_json::from_str(&check.result).unwrap();
+    gate["brief"]["scope_digest"] = serde_json::Value::String("sha256-rg1:stale-scope".into());
+    check.result = serde_json::to_string(&gate).unwrap();
+    context.context_hash =
+        ai_memory_adapter::review_context::recompute_context_hash(&context).unwrap();
+    let mut value = verdict(HopVerdict::Approve);
+    rebind_verdict_to_context(&mut value, &context);
+    assert_eq!(
+        value.validate_for_context(&context, BASE, HEAD),
+        Err(ReviewVerdictError::ResearchEvidenceInvalid)
+    );
 }
 
 #[test]

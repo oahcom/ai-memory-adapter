@@ -137,6 +137,12 @@ pub enum ReviewVerdictError {
     MissingAntiPatternAnswer,
     #[error("anti-pattern answer is invalid or contains an unknown question ID")]
     InvalidAntiPatternAnswer,
+    #[error("review context is missing its WorkItem-bound research artifact")]
+    ResearchEvidenceMissing,
+    #[error("research artifact is stale, blocked, conflicted, or invalid")]
+    ResearchEvidenceInvalid,
+    #[error("research acceptance criteria lack independent review evidence")]
+    ResearchIndependentEvidenceMissing,
 }
 
 impl ReviewVerdict {
@@ -334,6 +340,131 @@ impl ReviewVerdict {
             || self.reviewer_session_id != context.reviewer_session_id
         {
             return Err(ReviewVerdictError::ReviewerIdentityMismatch);
+        }
+
+        // Research material is carried as an explicitly untrusted claim in
+        // the existing v3 check channel. It is never promoted to trusted
+        // executor evidence; the Reviewer validates it independently.
+        let mut research_checks = context
+            .checks
+            .iter()
+            .filter(|check| check.kind == crate::review_context::CheckKind::ResearchArtifact);
+        if let Some(research_check) = research_checks.next() {
+            if research_checks.next().is_some()
+                || research_check.trusted_executor
+                || !research_check.completed
+                || research_check.head_sha != current_head_sha
+            {
+                return Err(ReviewVerdictError::ResearchEvidenceInvalid);
+            }
+            let gate: crate::loop_driver::ResearchGateArtifact =
+                serde_json::from_str(&research_check.result)
+                    .map_err(|_| ReviewVerdictError::ResearchEvidenceInvalid)?;
+            let brief = gate
+                .brief
+                .as_ref()
+                .ok_or(ReviewVerdictError::ResearchEvidenceInvalid)?;
+            let mut binding = research_check.source_ref.split(':');
+            if binding.next() != Some("research")
+                || binding.next() != Some(brief.work_item_id.as_str())
+                || binding.next() != Some(brief.research_id.as_str())
+                || binding.next().is_some()
+            {
+                return Err(ReviewVerdictError::ResearchEvidenceInvalid);
+            }
+            let expected_scope = crate::loop_driver::research_scope_digest_from_parts(
+                &context.research_scope.work_item_id,
+                &context.research_scope.target_revision,
+                &context.research_scope.approved_prompt_digest,
+                &context.research_scope.allowed_paths,
+                &context.research_scope.changed_paths,
+            );
+            let readiness = crate::loop_driver::validate_research_gate(
+                Some(&gate),
+                &context.research_scope.work_item_id,
+                &context.repository_id,
+                current_base_sha,
+                &expected_scope,
+            )
+            .map_err(|_| ReviewVerdictError::ResearchEvidenceInvalid)?;
+            if readiness.decision.classification
+                == crate::loop_driver::ResearchClassification::DeepResearch
+            {
+                let dossier = gate
+                    .dossier
+                    .as_ref()
+                    .ok_or(ReviewVerdictError::ResearchEvidenceInvalid)?;
+                let independently_visible = |source_ref: &str| {
+                    context.frozen_spec.source_ref == source_ref
+                        || context.repo_context.source_ref == source_ref
+                        || context.diff.source_ref == source_ref
+                        || context.checks.iter().any(|check| {
+                            check.kind != crate::review_context::CheckKind::ResearchArtifact
+                                && check.trusted_executor
+                                && check.completed
+                                && check.head_sha == current_head_sha
+                                && check.source_ref == source_ref
+                        })
+                };
+                let mut mandatory_evidence = dossier
+                    .evidence
+                    .iter()
+                    .filter(|evidence| evidence.mandatory)
+                    .collect::<Vec<_>>();
+                for applicability in [
+                    &dossier.database_invariants,
+                    &dossier.cross_repository_compatibility,
+                    &dossier.frozen_contract_compatibility,
+                ] {
+                    if let crate::loop_driver::ResearchApplicability::Applicable { evidence } =
+                        applicability
+                    {
+                        mandatory_evidence.extend(evidence.iter().filter(|item| item.mandatory));
+                    }
+                }
+                if mandatory_evidence
+                    .iter()
+                    .any(|evidence| !independently_visible(&evidence.source_ref))
+                    || dossier.symbols.iter().any(|symbol| {
+                        !context
+                            .repo_context
+                            .content
+                            .contains(&symbol.definition_ref)
+                            || symbol
+                                .caller_refs
+                                .iter()
+                                .any(|caller| !context.repo_context.content.contains(caller))
+                    })
+                {
+                    return Err(ReviewVerdictError::ResearchIndependentEvidenceMissing);
+                }
+                if self.evidence_refs.len() < dossier.acceptance_criteria.len()
+                    || dossier.acceptance_criteria.iter().any(|criterion| {
+                        criterion.evidence_refs.iter().any(|evidence_id| {
+                            let Some(source_ref) = dossier
+                                .evidence
+                                .iter()
+                                .find(|evidence| evidence.evidence_id == *evidence_id)
+                                .map(|evidence| evidence.source_ref.as_str())
+                            else {
+                                return true;
+                            };
+                            !independently_visible(source_ref)
+                                || !self.evidence_refs.iter().any(|evidence| {
+                                    evidence.source_ref == source_ref
+                                        && evidence.head_sha == current_head_sha
+                                        && evidence.context_hash == context.context_hash
+                                })
+                        })
+                    })
+                    || self
+                        .evidence_refs
+                        .iter()
+                        .any(|evidence| !independently_visible(&evidence.source_ref))
+                {
+                    return Err(ReviewVerdictError::ResearchIndependentEvidenceMissing);
+                }
+            }
         }
 
         // A machine checklist answer is accepted only if its exact check

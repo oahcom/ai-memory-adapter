@@ -952,3 +952,32 @@ AUTONOMOUS_PUBLICATION = DISABLED
 ```
 
 不得因为 `PublishDecision::Approved`、outbox 存在或测试通过而开启真实发布权限。
+
+## MA-R1 Research readiness gate (normative)
+
+Before a pending event can produce a `DecisionRequest`, `dispatch_pending` MUST validate its WorkItem-bound `research_gate` against the authoritative snapshot base SHA, repository full name, and a domain-separated scope digest.
+
+The following fields are mandatory. `repository_id` is the numeric GitHub repository identifier in the envelope and flattened common payload; `repository_full_name` is the canonical `owner/name` binding in the payload.
+
+| Field | Location / type | Required validation |
+|---|---|---|
+| `repository_id` | envelope and common payload: unsigned integer | Present and equal in both locations; must match the authoritative repository binding |
+| `repository_full_name` | payload: non-empty string | Must identify the repository bound to the research dossier |
+| `work_item_id` | flattened common payload: non-empty string | Must match the authoritative WorkItem snapshot and artifact |
+| `target_revision` | flattened common payload: non-empty string | Included in the independently computed research scope |
+| `work_category` | flattened common payload: non-empty string | Required common-event identity field |
+| `approved_prompt_digest` | flattened common payload: non-empty string | Must select the authoritative snapshot and is included in the scope |
+| `changed_paths` | payload: array of non-empty strings | Required even when empty; every entry must be a string; participates in sorted scope serialization |
+| `research_gate` | payload: `ResearchGateArtifact` object | Required; must parse and validate as READY for its classification, WorkItem, repository, base SHA, and independently computed scope |
+
+The `research_gate` object has the exact Rust/JSON shape `{ risk_metadata, decision, dossier, brief }`. `decision` is mandatory and contains mandatory `classification`, `score`, and `override_reasons`. `risk_metadata` is optional; when present, all `ResearchRiskMetadata` fields are required. `dossier` and `brief` are optional at the artifact type boundary, but when present must contain every field in `EvidenceDossier` and `ResearchBrief`, respectively. Readiness validation requires a valid brief; `DEEP_RESEARCH` additionally requires a dossier. The dossier's scope and the brief's scope must both match the independently computed digest. No nested value may supply a missing top-level event binding.
+
+A missing field, wrong type, empty required scalar, empty path entry, malformed artifact, or binding/readiness mismatch MUST reject the event. The event is durably transitioned to `REJECTED`, and the rejection increments `DispatchReport.rejected`; it does not create a new role or lifecycle state. Explicit role selection and `--role auto` are subject to identical checks. Missing fields are not defaulted or inferred from artifact contents. This is an intentional strict-compatibility change: older event producers that omit any required field are incompatible and must be upgraded; the consumer MUST reject rather than silently accept or synthesize the missing value.
+
+The direct `loop-driver` execution path MUST repeat validation against the authoritative `work_item_authority` snapshot before delivery-ledger claim and before `execute_delivery`. A retry is a new attempt at the same gate, not an exemption. Dry-run uses a read-only connection and reports the gate result without claiming or mutating ledger state. A missing snapshot is not a reason to trust event-supplied baseline metadata.
+
+The event research artifact is retained in the existing durable event payload and is addressable through the `DecisionRequest.event_delivery_id`; dispatch does not copy it into `StatePacket`, preserving the existing StatePacket serialization, `sha256-v2` digest, deduplication, and timeout contracts. The artifact is transient input, not lifecycle authority or a public stdio operation. `SKIP_RESEARCH` requires a complete explicit justification; `LIGHT_RESEARCH` requires bounded verified symbol evidence and residual unknowns; `DEEP_RESEARCH` requires a complete dossier, explicit applicability matrix, acceptance criteria, and a `READY` brief. Budget exhaustion never changes readiness. Scope or contract-impact changes invalidate the scope digest and require reclassification.
+
+The loop-closure API requires the same readiness proof before producing closure artifacts. Missing research blocks at `INTAKE`; existing `AuthorityGrantRequired`, broker authorization, deduplication, replay, and merge-receipt semantics remain authoritative and unchanged. Research evidence in Reviewer context is explicitly untrusted (`ResearchArtifact`, `trusted_executor=false`); it cannot be counted as an independent CI/test execution result or authorize publication. SO-MCP remains the sole lifecycle/publication authority.
+
+The v0.1 public stdio surface remains exactly `store` and `retrieve`; v0.2 remains exactly `store`, `retrieve`, `compile_context`, and `get_store_status`, MA-R1 does not change the `cross_session` capability requirement introduced by #169 (a signed `memory.retrieve_cross_session` capability is required); the v0.1/v0.2 operation sets and validation paths are not modified by MA-R1. No lifecycle authority, provenance trust class, or publication capability is added by this gate.

@@ -1,11 +1,16 @@
 use ai_memory_adapter::loop_closure::{
-    map_broker_rejection, observe_merge_receipt, run_dry_run, run_dry_run_with_read_side,
+    closure_scope_digest, map_broker_rejection, observe_merge_receipt_with_research, run_dry_run,
+    run_dry_run_with_read_side, run_dry_run_with_read_side_and_research, run_dry_run_with_research,
     ArtifactKind, FakeRemote, HeadAuthority, LoopError, LoopInput, LoopState,
     MemorySessionOpsReadPort, MergeReceipt, ReviewEvidence, SessionOpsContext, SessionOpsErrorCode,
     SessionOpsReadPort, SessionOpsSessionLink, SessionOpsWorkItem,
 };
 use ai_memory_adapter::loop_driver::Role;
 use ai_memory_adapter::sandbox_broker::BrokerErrorCode;
+use std::fs;
+use std::process::Command;
+#[path = "common/research.rs"]
+mod research;
 
 fn valid_input() -> LoopInput {
     LoopInput {
@@ -67,8 +72,98 @@ fn merge_gated_run() -> ai_memory_adapter::loop_closure::LoopRun {
     execute(&valid_input())
 }
 
+fn observe_receipt(
+    run: &ai_memory_adapter::loop_closure::LoopRun,
+    receipt: &MergeReceipt,
+) -> ai_memory_adapter::loop_closure::LoopRun {
+    let input = valid_input();
+    let gate = research::skip_research_gate(
+        &run.work_item_id,
+        "oahcom/ai-memory-adapter",
+        &run.base_sha,
+        &closure_scope_digest(&input),
+    );
+    observe_merge_receipt_with_research(
+        run,
+        receipt,
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
+        &input.allowed_paths,
+        &input.changed_paths,
+    )
+}
+
 fn execute(input: &LoopInput) -> ai_memory_adapter::loop_closure::LoopRun {
-    run_dry_run(input, &authority(), &FakeRemote::default()).unwrap()
+    let gate = research::skip_research_gate(
+        &input.work_item_id,
+        "oahcom/ai-memory-adapter",
+        &input.base_sha,
+        &closure_scope_digest(input),
+    );
+    run_dry_run_with_research(
+        input,
+        &authority(),
+        &FakeRemote::default(),
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
+    )
+    .unwrap()
+}
+
+fn execute_with_authority(
+    input: &LoopInput,
+    authority: &HeadAuthority,
+    remote: &FakeRemote,
+) -> ai_memory_adapter::loop_closure::LoopRun {
+    let gate = research::skip_research_gate(
+        &input.work_item_id,
+        "oahcom/ai-memory-adapter",
+        &input.base_sha,
+        &closure_scope_digest(input),
+    );
+    run_dry_run_with_research(
+        input,
+        authority,
+        remote,
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
+    )
+    .unwrap()
+}
+
+#[test]
+fn green_implementation_without_research_cannot_close() {
+    let input = valid_input();
+    let mut port = valid_session_ops();
+    let result = run_dry_run_with_read_side(
+        &input,
+        &authority(),
+        &FakeRemote::default(),
+        &mut port,
+        "main",
+        Some(&valid_merge_receipt()),
+    )
+    .unwrap();
+
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.as_ref().unwrap().code,
+        LoopError::ResearchNotReady
+    );
+    assert!(result.artifacts.is_empty());
+    assert!(!result.merge_observed());
+    assert!(result.merge_receipt.is_none());
+    assert_eq!(port.call_count(), 0);
+}
+
+#[test]
+fn run_dry_run_preserves_legacy_merge_gated_semantics() {
+    let input = valid_input();
+    let result = run_dry_run(&input, &authority(), &FakeRemote::default()).unwrap();
+    assert_eq!(result.terminal_state, LoopState::MergeGated);
+    assert!(result.failure.is_none());
+    assert!(!result.merge_gate_authorized());
+    assert!(!result.autonomous_publication);
 }
 
 #[test]
@@ -101,7 +196,7 @@ fn every_execution_step_fails_closed_when_head_drifts() {
         head_sha: "different-head".to_owned(),
     };
 
-    let result = run_dry_run(&input, &mismatched_authority, &FakeRemote::default()).unwrap();
+    let result = execute_with_authority(&input, &mismatched_authority, &FakeRemote::default());
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(result.failure.as_ref().unwrap().code, LoopError::HeadDrift);
@@ -217,7 +312,7 @@ fn dry_run_never_invokes_remote_publication_operations() {
     let input = valid_input();
     let remote = FakeRemote::default();
 
-    let result = run_dry_run(&input, &authority(), &remote).unwrap();
+    let result = execute_with_authority(&input, &authority(), &remote);
 
     assert_eq!(result.terminal_state, LoopState::MergeGated);
     assert!(result.failure.is_none());
@@ -365,8 +460,104 @@ fn missing_merge_receipt_cannot_reach_merged() {
 }
 
 #[test]
+fn merge_receipt_collector_blocks_without_research_before_receipt_observation() {
+    let run = merge_gated_run();
+    let run_path = std::env::temp_dir().join(format!(
+        "merge-receipt-collector-no-research-{}-{}.json",
+        std::process::id(),
+        run.work_item_id,
+    ));
+    fs::write(&run_path, serde_json::to_vec(&run).unwrap()).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_merge-receipt-collector"))
+        .args([
+            "--repo",
+            "oahcom/ai-memory-adapter",
+            "--pr",
+            "1",
+            "--run-json",
+        ])
+        .arg(&run_path)
+        .args([
+            "--target-branch",
+            "main",
+            "--allowed-path",
+            "src",
+            "--allowed-path",
+            "tests",
+            "--changed-path",
+            "src/loop_closure.rs",
+        ])
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&run_path);
+
+    assert!(output.status.success());
+    let blocked: ai_memory_adapter::loop_closure::LoopRun =
+        serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(blocked.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        blocked.failure.as_ref().unwrap().code,
+        LoopError::ResearchNotReady
+    );
+    assert!(blocked.merge_receipt.is_none());
+    assert!(!blocked.merge_observed());
+    assert!(!blocked
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.kind == ArtifactKind::MergeReceiptObserved));
+}
+
+#[test]
+fn merge_receipt_observer_rejects_missing_research_evidence() {
+    let input = valid_input();
+    let result = observe_merge_receipt_with_research(
+        &merge_gated_run(),
+        &valid_merge_receipt(),
+        None,
+        "oahcom/ai-memory-adapter",
+        &input.allowed_paths,
+        &input.changed_paths,
+    );
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.as_ref().unwrap().code,
+        LoopError::ResearchNotReady
+    );
+    assert!(!result.merge_observed());
+    assert!(!result
+        .artifacts
+        .iter()
+        .any(|a| a.kind == ArtifactKind::MergeReceiptObserved));
+}
+
+#[test]
+fn merge_receipt_observer_rejects_scope_mismatch() {
+    let input = valid_input();
+    let gate = research::skip_research_gate(
+        "wi-001",
+        "oahcom/ai-memory-adapter",
+        "base-abc",
+        "sha256-rg1:wrong",
+    );
+    let result = observe_merge_receipt_with_research(
+        &merge_gated_run(),
+        &valid_merge_receipt(),
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
+        &input.allowed_paths,
+        &input.changed_paths,
+    );
+    assert_eq!(result.terminal_state, LoopState::Blocked);
+    assert_eq!(
+        result.failure.as_ref().unwrap().code,
+        LoopError::ResearchNotReady
+    );
+}
+
+#[test]
 fn valid_merge_receipt_reaches_merged() {
-    let result = observe_merge_receipt(&merge_gated_run(), &valid_merge_receipt());
+    let result = observe_receipt(&merge_gated_run(), &valid_merge_receipt());
 
     assert_eq!(result.terminal_state, LoopState::Merged);
     assert!(result.failure.is_none());
@@ -387,7 +578,7 @@ fn missing_merge_sha_fails_closed() {
     let mut receipt = valid_merge_receipt();
     receipt.merge_commit_sha = None;
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(
@@ -401,7 +592,7 @@ fn nonexistent_merge_commit_fails_closed() {
     let mut receipt = valid_merge_receipt();
     receipt.merge_commit_exists = false;
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(result.failure.unwrap().code, LoopError::MergeCommitMissing);
@@ -412,7 +603,7 @@ fn merge_tree_drift_fails_closed() {
     let mut receipt = valid_merge_receipt();
     receipt.merge_commit_tree_sha = Some("different-tree".to_owned());
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(result.failure.unwrap().code, LoopError::MergeTreeMismatch);
@@ -423,7 +614,7 @@ fn missing_merge_timestamp_fails_closed() {
     let mut receipt = valid_merge_receipt();
     receipt.merged_at_utc_unix_seconds = None;
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(
@@ -437,7 +628,7 @@ fn non_monotonic_merge_timestamp_fails_closed() {
     let mut receipt = valid_merge_receipt();
     receipt.merged_at_utc_unix_seconds = Some(1_800_000_000);
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(
@@ -451,7 +642,7 @@ fn inconsistent_target_branch_fails_closed() {
     let mut receipt = valid_merge_receipt();
     receipt.base_ref = "develop".to_owned();
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(
@@ -465,7 +656,7 @@ fn head_drift_fails_closed() {
     let mut receipt = valid_merge_receipt();
     receipt.observed_head_sha = "different-head".to_owned();
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(result.failure.unwrap().code, LoopError::MergeHeadDrift);
@@ -476,7 +667,7 @@ fn target_branch_not_containing_merge_remains_merge_gated() {
     let mut receipt = valid_merge_receipt();
     receipt.target_branch_contains_merge = false;
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::MergeGated);
     assert!(result.merge_receipt.is_none());
@@ -487,7 +678,7 @@ fn incomplete_ci_remains_merge_gated() {
     let mut receipt = valid_merge_receipt();
     receipt.ci_completed = false;
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::MergeGated);
     assert!(result.merge_receipt.is_none());
@@ -498,7 +689,7 @@ fn failed_ci_blocks_merge() {
     let mut receipt = valid_merge_receipt();
     receipt.ci_success = false;
 
-    let result = observe_merge_receipt(&merge_gated_run(), &receipt);
+    let result = observe_receipt(&merge_gated_run(), &receipt);
 
     assert_eq!(result.terminal_state, LoopState::Blocked);
     assert_eq!(result.failure.unwrap().code, LoopError::MergeCiFailed);
@@ -527,13 +718,22 @@ fn execute_with_read_side(
     port: &mut impl SessionOpsReadPort,
     receipt: Option<&MergeReceipt>,
 ) -> Result<ai_memory_adapter::loop_closure::LoopRun, LoopError> {
-    run_dry_run_with_read_side(
-        &valid_input(),
+    let input = valid_input();
+    let gate = research::skip_research_gate(
+        &input.work_item_id,
+        "oahcom/ai-memory-adapter",
+        &input.base_sha,
+        &closure_scope_digest(&input),
+    );
+    run_dry_run_with_read_side_and_research(
+        &input,
         &authority(),
         &FakeRemote::default(),
         port,
         "main",
         receipt,
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
     )
 }
 
@@ -717,13 +917,22 @@ fn second_work_item_read_detects_authority_change_and_clears_plan() {
         get_count: 0,
     };
 
-    let result = run_dry_run_with_read_side(
-        &valid_input(),
+    let input = valid_input();
+    let gate = research::skip_research_gate(
+        &input.work_item_id,
+        "oahcom/ai-memory-adapter",
+        &input.base_sha,
+        &closure_scope_digest(&input),
+    );
+    let result = run_dry_run_with_read_side_and_research(
+        &input,
         &authority(),
         &FakeRemote::default(),
         &mut port,
         "main",
         Some(&valid_merge_receipt()),
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
     )
     .unwrap();
 
@@ -737,12 +946,23 @@ fn second_work_item_read_detects_authority_change_and_clears_plan() {
 }
 
 #[test]
-fn absent_merge_receipt_returns_incomplete_without_claiming_merged() {
+fn absent_merge_receipt_remains_merge_gated_without_claiming_merged() {
+    let input = valid_input();
     let mut port = valid_session_ops();
 
-    let result = execute_with_read_side(&mut port, None);
+    let result = run_dry_run_with_read_side(
+        &input,
+        &authority(),
+        &FakeRemote::default(),
+        &mut port,
+        "main",
+        None,
+    )
+    .unwrap();
 
-    assert_eq!(result, Err(LoopError::MergeReceiptIncomplete));
+    assert_eq!(result.terminal_state, LoopState::MergeGated);
+    assert!(result.failure.is_none());
+    assert!(!result.merge_observed());
     assert_eq!(port.call_count(), 5);
 }
 
@@ -798,13 +1018,22 @@ fn incomplete_ci_or_unconfirmed_ancestry_returns_incomplete() {
 fn configured_target_branch_is_checked_before_receipt_observation() {
     let mut port = valid_session_ops();
 
-    let result = run_dry_run_with_read_side(
-        &valid_input(),
+    let input = valid_input();
+    let gate = research::skip_research_gate(
+        &input.work_item_id,
+        "oahcom/ai-memory-adapter",
+        &input.base_sha,
+        &closure_scope_digest(&input),
+    );
+    let result = run_dry_run_with_read_side_and_research(
+        &input,
         &authority(),
         &FakeRemote::default(),
         &mut port,
         "release",
         Some(&valid_merge_receipt()),
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
     )
     .unwrap();
 
@@ -821,13 +1050,22 @@ fn read_side_execution_never_calls_fake_remote_publication_methods() {
     let mut port = valid_session_ops();
     let remote = FakeRemote::default();
 
-    let result = run_dry_run_with_read_side(
-        &valid_input(),
+    let input = valid_input();
+    let gate = research::skip_research_gate(
+        &input.work_item_id,
+        "oahcom/ai-memory-adapter",
+        &input.base_sha,
+        &closure_scope_digest(&input),
+    );
+    let result = run_dry_run_with_read_side_and_research(
+        &input,
         &authority(),
         &remote,
         &mut port,
         "main",
         Some(&valid_merge_receipt()),
+        Some(&gate),
+        "oahcom/ai-memory-adapter",
     )
     .unwrap();
 

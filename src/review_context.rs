@@ -230,6 +230,8 @@ pub enum CheckKind {
     Clippy,
     Format,
     Other,
+    /// Implementer-supplied research material; always remains untrusted.
+    ResearchArtifact,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -252,6 +254,13 @@ impl DeterministicCheck {
             || self.source_ref.trim().is_empty()
         {
             return Err(ReviewContextError::UntrustedSource);
+        }
+
+        if self.kind == CheckKind::ResearchArtifact {
+            if self.trusted_executor || !self.completed || self.head_sha != expected_head {
+                return Err(ReviewContextError::ResearchArtifactInvalid);
+            }
+            return Ok(());
         }
 
         if !self.trusted_executor {
@@ -418,6 +427,10 @@ pub struct ReviewContextInput {
     pub cross_repository_handoff_verified: bool,
     pub base_sha: String,
     pub head_sha: String,
+    pub target_revision: String,
+    pub approved_prompt_digest: String,
+    pub allowed_paths: Vec<String>,
+    pub changed_paths: Vec<String>,
     pub frozen_spec: EvidenceDocument,
     pub diff: EvidenceDocument,
     pub repo_context: Option<EvidenceDocument>,
@@ -444,6 +457,15 @@ pub struct ContextAnchors {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewerResearchScope {
+    pub work_item_id: String,
+    pub target_revision: String,
+    pub approved_prompt_digest: String,
+    pub allowed_paths: Vec<String>,
+    pub changed_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReviewerContext {
     pub schema_version: u64,
     pub compiler_version: String,
@@ -457,6 +479,7 @@ pub struct ReviewerContext {
     pub session_attestation: ReviewerSessionAttestation,
     pub base_sha: String,
     pub head_sha: String,
+    pub research_scope: ReviewerResearchScope,
     pub diff: EvidenceDocument,
     pub checks: Vec<DeterministicCheck>,
     pub findings: Vec<ContextRecord>,
@@ -509,6 +532,8 @@ pub enum ReviewContextError {
     FilterExecutionFailed,
     #[error("source dataset is incomplete")]
     IncompleteSourceSet,
+    #[error("research artifact is malformed, stale, or incorrectly bound")]
+    ResearchArtifactInvalid,
     #[error("evidence source is not trusted")]
     UntrustedSource,
     #[error("author role cannot be verified")]
@@ -573,16 +598,21 @@ fn stable_hash<T: Serialize>(value: &T) -> Result<String, ReviewContextError> {
 /// The stored `context_hash` field is cleared before hashing because the
 /// compiler creates the original hash over the context with that field empty.
 pub fn verify_context_hash(context: &ReviewerContext) -> Result<(), ReviewContextError> {
-    let mut unhashed_context = context.clone();
-    unhashed_context.context_hash.clear();
-
-    let expected_hash = stable_hash(&unhashed_context)?;
+    let expected_hash = recompute_context_hash(context)?;
 
     if context.context_hash != expected_hash {
         return Err(ReviewContextError::ContextHashMismatch);
     }
 
     Ok(())
+}
+
+/// Recomputes the deterministic schema-v3 context digest. This does not
+/// authenticate the context; callers must still verify its attestation.
+pub fn recompute_context_hash(context: &ReviewerContext) -> Result<String, ReviewContextError> {
+    let mut unhashed_context = context.clone();
+    unhashed_context.context_hash.clear();
+    stable_hash(&unhashed_context)
 }
 
 fn verify_attestation_identity(
@@ -851,6 +881,51 @@ fn verify_candidate_authorization(
     Ok(())
 }
 
+fn validate_research_artifact_checks(
+    checks: &[DeterministicCheck],
+    repository: &str,
+    base_sha: &str,
+    head_sha: &str,
+    scope: &ReviewerResearchScope,
+) -> Result<(), ReviewContextError> {
+    let mut research_checks = checks
+        .iter()
+        .filter(|check| check.kind == CheckKind::ResearchArtifact);
+    let Some(check) = research_checks.next() else {
+        return Ok(());
+    };
+    if research_checks.next().is_some() || check.trusted_executor || check.head_sha != head_sha {
+        return Err(ReviewContextError::ResearchArtifactInvalid);
+    }
+    let gate: crate::loop_driver::ResearchGateArtifact = serde_json::from_str(&check.result)
+        .map_err(|_| ReviewContextError::ResearchArtifactInvalid)?;
+    let expected_scope = crate::loop_driver::research_scope_digest_from_parts(
+        &scope.work_item_id,
+        &scope.target_revision,
+        &scope.approved_prompt_digest,
+        &scope.allowed_paths,
+        &scope.changed_paths,
+    );
+    let readiness = crate::loop_driver::validate_research_gate(
+        Some(&gate),
+        &scope.work_item_id,
+        repository,
+        base_sha,
+        &expected_scope,
+    )
+    .map_err(|_| ReviewContextError::ResearchArtifactInvalid)?;
+    let brief = gate
+        .brief
+        .as_ref()
+        .ok_or(ReviewContextError::ResearchArtifactInvalid)?;
+    if check.source_ref != format!("research:{}:{}", brief.work_item_id, brief.research_id)
+        || readiness.brief_id.as_deref() != Some(brief.research_id.as_str())
+    {
+        return Err(ReviewContextError::ResearchArtifactInvalid);
+    }
+    Ok(())
+}
+
 /// Compatibility-only implementation retained for `tests/review_context.rs`.
 /// Production callers must use `context::ContextCompiler` through the
 /// authenticated `memory-stdio` v0.2 `compile_context` operation.
@@ -900,6 +975,21 @@ fn compile_context_unverified(
 
     verify_reviewer_session_attestation(session_attestation, &input.head_sha)?;
     verify_attestation_identity(session_attestation, &input.identity)?;
+
+    let research_scope = ReviewerResearchScope {
+        work_item_id: input.work_item_id.clone(),
+        target_revision: input.target_revision.clone(),
+        approved_prompt_digest: input.approved_prompt_digest.clone(),
+        allowed_paths: input.allowed_paths.clone(),
+        changed_paths: input.changed_paths.clone(),
+    };
+    validate_research_artifact_checks(
+        &input.checks,
+        &input.repository_id,
+        &input.base_sha,
+        &input.head_sha,
+        &research_scope,
+    )?;
 
     for check in &input.checks {
         check.validate(&input.head_sha)?;
@@ -987,6 +1077,7 @@ fn compile_context_unverified(
         session_attestation: session_attestation.clone(),
         base_sha: input.base_sha.clone(),
         head_sha: input.head_sha.clone(),
+        research_scope,
         diff: input.diff,
         checks,
         findings: accepted,
