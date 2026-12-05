@@ -114,7 +114,7 @@ pub(super) async fn handle(
             );
         }
 
-        let key = match std::fs::read(key_path) {
+        let key = match read_capability_key_file(std::path::Path::new(key_path)) {
             Ok(key) => key,
             Err(_) => {
                 return error_response_with_envelope(
@@ -455,4 +455,105 @@ pub(super) async fn handle(
         Ok(result) => ok_response_with_envelope(version, request_id_value, result),
         Err(failure) => error_response_with_envelope(version, request_id_value, &failure),
     }
+}
+
+const MAX_CAPABILITY_KEY_FILE_BYTES: u64 = 4096;
+const MIN_CAPABILITY_KEY_BYTES: usize = 32;
+
+fn is_ascii_key_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_capability_key_bytes(raw: Vec<u8>) -> Result<Vec<u8>, ()> {
+    let start = raw
+        .iter()
+        .position(|&b| !is_ascii_key_ws(b))
+        .unwrap_or(raw.len());
+    let end = raw
+        .iter()
+        .rposition(|&b| !is_ascii_key_ws(b))
+        .map(|idx| idx + 1)
+        .unwrap_or(start);
+    let stripped = &raw[start..end];
+
+    if stripped.len() >= MIN_CAPABILITY_KEY_BYTES * 2
+        && stripped.len().is_multiple_of(2)
+        && stripped.iter().all(|b| b.is_ascii_hexdigit())
+    {
+        let mut decoded = Vec::with_capacity(stripped.len() / 2);
+        for &[hi_b, lo_b] in stripped.as_chunks::<2>().0 {
+            let hi = hex_nibble(hi_b).ok_or(())?;
+            let lo = hex_nibble(lo_b).ok_or(())?;
+            decoded.push((hi << 4) | lo);
+        }
+        return Ok(decoded);
+    }
+
+    if raw.len() == MIN_CAPABILITY_KEY_BYTES {
+        return Ok(raw);
+    }
+
+    if raw.len() > MIN_CAPABILITY_KEY_BYTES
+        && !raw
+            .iter()
+            .all(|&b| b.is_ascii_hexdigit() || is_ascii_key_ws(b))
+    {
+        return Ok(raw);
+    }
+
+    Err(())
+}
+
+fn read_capability_key_file(key_path: &std::path::Path) -> Result<Vec<u8>, ()> {
+    use std::io::Read;
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(key_path)
+            .map_err(|_| ())?;
+        let meta = f.metadata().map_err(|_| ())?;
+        if !meta.is_file() {
+            return Err(());
+        }
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(());
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return Err(());
+        }
+        f
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        // Best-effort non-Unix check; full O_NOFOLLOW/uid/mode hardening is Unix-only.
+        let lmeta = std::fs::symlink_metadata(key_path).map_err(|_| ())?;
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            return Err(());
+        }
+        std::fs::File::open(key_path).map_err(|_| ())?
+    };
+
+    let mut raw = Vec::new();
+    file.take(MAX_CAPABILITY_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| ())?;
+    if raw.len() as u64 > MAX_CAPABILITY_KEY_FILE_BYTES {
+        return Err(());
+    }
+    decode_capability_key_bytes(raw)
 }

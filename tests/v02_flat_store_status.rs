@@ -60,6 +60,11 @@ fn request(db: &str, operation: &str, payload: Value) -> Value {
     req["capability"] = serde_json::to_value(capability).unwrap();
     let key_path = std::env::temp_dir().join(format!("ma-flat-v02-key-{}", Uuid::new_v4()));
     std::fs::write(&key_path, KEY).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let mut child = Command::new(env!("CARGO_BIN_EXE_memory-stdio"))
         .args([
             "--db",

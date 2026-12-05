@@ -104,6 +104,11 @@ fn invoke_with_options(request: &Value, with_key: bool, require_capability: bool
 
     if with_key {
         std::fs::write(&key_path, KEY).expect("key file must be writable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_memory-stdio"));
@@ -438,4 +443,166 @@ fn unsupported_unknown_version_is_independent_of_key_configuration() {
 
     let response = invoke(&request, false);
     assert_error(&response, "UNSUPPORTED_VERSION");
+}
+
+#[cfg(unix)]
+#[test]
+fn capability_key_file_rejects_wide_mode_and_symlink_fail_closed() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = std::env::temp_dir().join(format!("ma-cap-key-sec-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let db = dir.join("memory.sqlite3");
+
+    let cap = capability("Worker");
+    let req = serde_json::json!({
+        "contract_version": "0.1",
+        "request_id": "req-key-sec-1",
+        "operation": "retrieve",
+        "capability": cap,
+        "payload": {
+            "work_item_id": WI_A,
+            "query": "test",
+            "session_id": "s001",
+            "limit": 5,
+            "threshold": 0.1
+        }
+    });
+
+    // 1. Wide 0644 key file must fail closed with CAPABILITY_KEY_UNAVAILABLE
+    let wide_key = dir.join("wide.key");
+    std::fs::write(&wide_key, KEY).unwrap();
+    std::fs::set_permissions(&wide_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_memory-stdio"));
+    cmd.args([
+        "--db",
+        db.to_str().unwrap(),
+        "--capability-key-file",
+        wide_key.to_str().unwrap(),
+        "--require-capability",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{req}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let resp: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(resp["ok"], false);
+    assert_eq!(resp["error"]["code"], "CAPABILITY_KEY_UNAVAILABLE");
+
+    // 2. Symlink to 0600 key file must fail closed with CAPABILITY_KEY_UNAVAILABLE
+    let good_key = dir.join("good.key");
+    std::fs::write(&good_key, KEY).unwrap();
+    std::fs::set_permissions(&good_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link_key = dir.join("link.key");
+    symlink(&good_key, &link_key).unwrap();
+
+    let mut cmd2 = Command::new(env!("CARGO_BIN_EXE_memory-stdio"));
+    cmd2.args([
+        "--db",
+        db.to_str().unwrap(),
+        "--capability-key-file",
+        link_key.to_str().unwrap(),
+        "--require-capability",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child2 = cmd2.spawn().unwrap();
+    writeln!(child2.stdin.take().unwrap(), "{req}").unwrap();
+    let out2 = child2.wait_with_output().unwrap();
+    assert!(out2.status.success());
+    let resp2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(resp2["ok"], false);
+    assert_eq!(resp2["error"]["code"], "CAPABILITY_KEY_UNAVAILABLE");
+
+    // 3. Empty (0-byte), short (31-byte), odd hex (63-byte), and oversized (4097-byte) files must fail closed
+    for (name, bytes) in [
+        ("empty.key", Vec::<u8>::new()),
+        ("short31.key", vec![1u8; 31]),
+        ("odd63.key", vec![b'a'; 63]),
+        ("oversized.key", vec![1u8; 4097]),
+    ] {
+        let p = dir.join(name);
+        std::fs::write(&p, &bytes).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_memory-stdio"));
+        c.args([
+            "--db",
+            db.to_str().unwrap(),
+            "--capability-key-file",
+            p.to_str().unwrap(),
+            "--require-capability",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut ch = c.spawn().unwrap();
+        writeln!(ch.stdin.take().unwrap(), "{req}").unwrap();
+        let o = ch.wait_with_output().unwrap();
+        assert!(o.status.success(), "case {name}");
+        let r: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(r["ok"], false, "case {name}");
+        assert_eq!(
+            r["error"]["code"], "CAPABILITY_KEY_UNAVAILABLE",
+            "case {name}"
+        );
+    }
+
+    // 4. FIFO named pipe must fail closed without blocking
+    let fifo_key = dir.join("pipe.key");
+    let c_fifo = std::ffi::CString::new(fifo_key.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let mut cmd_fifo = Command::new(env!("CARGO_BIN_EXE_memory-stdio"));
+    cmd_fifo
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "--capability-key-file",
+            fifo_key.to_str().unwrap(),
+            "--require-capability",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut ch_fifo = cmd_fifo.spawn().unwrap();
+    writeln!(ch_fifo.stdin.take().unwrap(), "{req}").unwrap();
+    let out_fifo = ch_fifo.wait_with_output().unwrap();
+    assert!(out_fifo.status.success());
+    let resp_fifo: serde_json::Value = serde_json::from_slice(&out_fifo.stdout).unwrap();
+    assert_eq!(resp_fifo["ok"], false);
+    assert_eq!(resp_fifo["error"]["code"], "CAPABILITY_KEY_UNAVAILABLE");
+
+    // 5. 64-char ASCII hex key file (with trailing newline) decodes identically to raw 32-byte KEY
+    let hex_key_str: String = KEY.iter().map(|b| format!("{b:02x}")).collect::<String>() + "\n";
+    let hex_key = dir.join("hex.key");
+    std::fs::write(&hex_key, hex_key_str.as_bytes()).unwrap();
+    std::fs::set_permissions(&hex_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut cmd_hex = Command::new(env!("CARGO_BIN_EXE_memory-stdio"));
+    cmd_hex
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "--capability-key-file",
+            hex_key.to_str().unwrap(),
+            "--require-capability",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut ch_hex = cmd_hex.spawn().unwrap();
+    writeln!(ch_hex.stdin.take().unwrap(), "{req}").unwrap();
+    let out_hex = ch_hex.wait_with_output().unwrap();
+    assert!(out_hex.status.success());
+    let resp_hex: serde_json::Value = serde_json::from_slice(&out_hex.stdout).unwrap();
+    assert_eq!(
+        resp_hex["ok"], true,
+        "hex key file should verify capability: {resp_hex}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
