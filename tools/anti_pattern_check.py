@@ -71,16 +71,70 @@ def _excluded_path(path: Path) -> bool:
         ".git", ".venv", "venv", "target", "tests", "test", "fixtures",
         "fixture", "benches", "__pycache__", "node_modules",
     }
-    return bool(set(path.parts) & excluded)
+    return (
+        bool(set(path.parts) & excluded)
+        or bool(re.fullmatch(
+            r"(?:tests(?:_.*)?|test_support(?:_.*)?)\.rs",
+            path.name,
+        ))
+    )
+
+
+def _external_test_files(source: Path) -> set[Path]:
+    """Resolve external modules declared under #[cfg(test)]."""
+    if not source.exists():
+        return set()
+
+    declaration = re.compile(
+        r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*"
+        r"(?:#\s*\[\s*path\s*=\s*\"([^\"]+)\"\s*\]\s*)?"
+        r"(?:(?:pub(?:\([^)]*\))?)\s+)?mod\s+([A-Za-z_]\w*)\s*;"
+    )
+    resolved: set[Path] = set()
+    for declaring_file in source.rglob("*.rs"):
+        if not declaring_file.is_file() or _excluded_path(declaring_file):
+            continue
+        masked = _mask_rust_comments_keep_strings(_read(declaring_file))
+        for match in declaration.finditer(masked):
+            explicit_path, module_name = match.groups()
+            if explicit_path is not None:
+                candidates = [
+                    declaring_file.parent / explicit_path,
+                    declaring_file.with_suffix("") / explicit_path,
+                ]
+            else:
+                module_directories = (
+                    declaring_file.parent,
+                    declaring_file.with_suffix(""),
+                )
+                candidates = [
+                    candidate
+                    for directory in module_directories
+                    for candidate in (
+                        directory / f"{module_name}.rs",
+                        directory / module_name / "mod.rs",
+                    )
+                ]
+            resolved.update(
+                candidate.resolve()
+                for candidate in candidates
+                if candidate.is_file()
+            )
+    return resolved
 
 
 def _rust_files(root: Path) -> list[Path]:
     source = root / "src"
     if not source.exists():
         return []
+    external_tests = _external_test_files(source)
     return sorted(
         path for path in source.rglob("*.rs")
-        if path.is_file() and not _excluded_path(path)
+        if (
+            path.is_file()
+            and not _excluded_path(path)
+            and path.resolve() not in external_tests
+        )
     )
 
 
@@ -597,11 +651,19 @@ def _scan_contract_drift(root: Path) -> list[Finding]:
         re.IGNORECASE,
     )
 
+    external_tests = _external_test_files(root / "src")
     for path in sorted(storage.rglob("*.rs")):
+        if (
+            not path.is_file()
+            or _excluded_path(path)
+            or path.resolve() in external_tests
+        ):
+            continue
         source = _read(path)
         if not source:
             continue
-        sql_source = _mask_rust_comments_keep_strings(source)
+        production = _remove_cfg_test_modules(source)
+        sql_source = _mask_rust_comments_keep_strings(production)
         for table in create_table.finditer(sql_source):
             for match in forbidden.finditer(table.group(0)):
                 offset = table.start() + match.start()
