@@ -86,42 +86,60 @@ def _external_test_files(source: Path) -> set[Path]:
         return set()
 
     declaration = re.compile(
-        r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*"
-        r"(?:#\s*\[\s*path\s*=\s*\"([^\"]+)\"\s*\]\s*)?"
-        r"(?:(?:pub(?:\([^)]*\))?)\s+)?mod\s+([A-Za-z_]\w*)\s*;"
+        r"(?P<attrs>(?:#\s*\[[^\]]*\]\s*)+)"
+        r"(?:(?:pub(?:\([^)]*\))?)\s+)?"
+        r"mod\s+([A-Za-z_]\w*)\s*;"
     )
+    cfg_test = re.compile(
+        r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]"
+    )
+    explicit_path = re.compile(
+        r"#\s*\[\s*path\s*=\s*\"([^\"]+)\"\s*\]"
+    )
+
     resolved: set[Path] = set()
     for declaring_file in source.rglob("*.rs"):
         if not declaring_file.is_file() or _excluded_path(declaring_file):
             continue
-        masked = _mask_rust_comments_keep_strings(_read(declaring_file))
+
+        original = _read(declaring_file)
+        masked = _mask_rust(original)
+        comments_stripped = _mask_rust_comments_keep_strings(original)
+
+        if (
+            declaring_file.name in {"lib.rs", "main.rs", "mod.rs"}
+            or declaring_file.parent == source / "bin"
+        ):
+            module_directory = declaring_file.parent
+        else:
+            module_directory = declaring_file.with_suffix("")
+
         for match in declaration.finditer(masked):
-            explicit_path, module_name = match.groups()
-            if explicit_path is not None:
-                candidates = [
-                    declaring_file.parent / explicit_path,
-                    declaring_file.with_suffix("") / explicit_path,
-                ]
+            attrs = match.group("attrs")
+            if not cfg_test.search(attrs):
+                continue
+
+            original_attrs = comments_stripped[
+                match.start("attrs"):match.end("attrs")
+            ]
+            path_match = explicit_path.search(original_attrs)
+
+            if path_match:
+                candidates = [module_directory / path_match.group(1)]
             else:
-                module_directories = (
-                    declaring_file.parent,
-                    declaring_file.with_suffix(""),
-                )
+                module_name = match.group(2)
                 candidates = [
-                    candidate
-                    for directory in module_directories
-                    for candidate in (
-                        directory / f"{module_name}.rs",
-                        directory / module_name / "mod.rs",
-                    )
+                    module_directory / f"{module_name}.rs",
+                    module_directory / module_name / "mod.rs",
                 ]
+
             resolved.update(
                 candidate.resolve()
                 for candidate in candidates
                 if candidate.is_file()
             )
-    return resolved
 
+    return resolved
 
 def _rust_files(root: Path) -> list[Path]:
     source = root / "src"

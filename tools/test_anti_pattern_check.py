@@ -607,5 +607,120 @@ for index, left in enumerate(active_writers):
         self.assertEqual(findings[0].file, "src/storage/sqlite.rs")
 
 
+    def test_cfg_test_declarations_in_string_literals_do_not_exclude_schema(self):
+        self.write(
+            "src/storage/mod.rs",
+            'const REGULAR_DOC: &str = "#[cfg(test)] mod schema;";\n'
+            'const RAW_DOC: &str = r#"#[cfg(test)] mod schema;"#;\n',
+        )
+        self.write(
+            "src/storage/schema.rs",
+            "pub const UNUSED_SCHEMA_LIMIT: usize = 4;\n"
+            'const SQL: &str = "CREATE TABLE production_table '
+            '(UNIQUE(work_item_id, content_hash))";\n',
+        )
+        self.write("docs/review/anti-patterns.md", "must-not-constraint\n")
+
+        discovered = {
+            path.relative_to(self.root).as_posix()
+            for path in checker._rust_files(self.root)
+        }
+        self.assertIn("src/storage/schema.rs", discovered)
+
+        findings = checker.scan(self.root)
+        dead_constants = [
+            finding for finding in findings
+            if finding.id == "AP-UNREACHABLE/dead-const"
+        ]
+        contract_drift = [
+            finding for finding in findings
+            if finding.id == "AP-CONTRACT-DRIFT/must-not-constraint"
+        ]
+
+        self.assertTrue(any(
+            finding.file == "src/storage/schema.rs"
+            and "UNUSED_SCHEMA_LIMIT" in finding.message
+            for finding in dead_constants
+        ))
+        self.assertTrue(any(
+            finding.file == "src/storage/schema.rs"
+            for finding in contract_drift
+        ))
+
+    def test_external_test_modules_support_reversed_and_intervening_attributes(self):
+        self.write(
+            "src/lib.rs",
+            '#[path = "custom/verification.rs"] #[cfg(test)] mod custom;\n'
+            "#[cfg(test)] #[allow(dead_code)] mod helper;\n",
+        )
+        self.write(
+            "src/production.rs",
+            "pub const UNUSED_PRODUCTION_LIMIT: usize = 4;\n",
+        )
+        self.write(
+            "src/custom/verification.rs",
+            "fn test() { let _ = UNUSED_PRODUCTION_LIMIT; }\n"
+            "const CUSTOM_TEST_UNUSED: usize = 1;\n",
+        )
+        self.write(
+            "src/helper.rs",
+            "fn test() { let _ = UNUSED_PRODUCTION_LIMIT; }\n"
+            "const HELPER_TEST_UNUSED: usize = 1;\n",
+        )
+
+        discovered = {
+            path.relative_to(self.root).as_posix()
+            for path in checker._rust_files(self.root)
+        }
+        self.assertNotIn("src/custom/verification.rs", discovered)
+        self.assertNotIn("src/helper.rs", discovered)
+
+        findings = [
+            finding for finding in checker.scan(self.root)
+            if finding.id == "AP-UNREACHABLE/dead-const"
+        ]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].file, "src/production.rs")
+        self.assertIn("UNUSED_PRODUCTION_LIMIT", findings[0].message)
+
+    def test_non_root_external_test_module_uses_its_module_directory(self):
+        self.write(
+            "src/foo.rs",
+            "#[cfg(test)] mod helper;\n",
+        )
+        self.write(
+            "src/foo/helper.rs",
+            "const FOO_TEST_UNUSED: usize = 1;\n",
+        )
+        self.write(
+            "src/helper.rs",
+            "pub const SIBLING_PRODUCTION_LIMIT: usize = 4;\n",
+        )
+
+        external_tests = checker._external_test_files(self.root / "src")
+        nested_test = (self.root / "src/foo/helper.rs").resolve()
+        sibling_production = (self.root / "src/helper.rs").resolve()
+
+        self.assertIn(nested_test, external_tests)
+        self.assertNotIn(sibling_production, external_tests)
+
+        discovered = {
+            path.resolve()
+            for path in checker._rust_files(self.root)
+        }
+        self.assertNotIn(nested_test, discovered)
+        self.assertIn(sibling_production, discovered)
+
+        findings = [
+            finding for finding in checker.scan(self.root)
+            if finding.id == "AP-UNREACHABLE/dead-const"
+        ]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(
+            findings[0].file,
+            "src/helper.rs",
+        )
+        self.assertIn("SIBLING_PRODUCTION_LIMIT", findings[0].message)
+
 if __name__ == "__main__":
     unittest.main()
