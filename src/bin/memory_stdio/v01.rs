@@ -1,0 +1,404 @@
+use super::*;
+
+pub(super) async fn store(
+    payload: &Map<String, Value>,
+    request_id: &str,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+) -> Result<Value, Failure> {
+    let work_item_id = work_item_scope(payload)?;
+    let session_id = required_str(payload, "session_id")?;
+    let content = match payload.get("content") {
+        Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
+        Some(Value::String(_)) => {
+            return Err(Failure::new("INVALID_CONTENT", "content must not be empty"))
+        }
+        None => return Err(Failure::new("INVALID_CONTENT", "content is required")),
+        Some(_) => return Err(Failure::new("INVALID_CONTENT", "content must be a string")),
+    };
+    let provenance = provenance(payload)?;
+
+    let mut metadata = match payload.get("metadata") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return Err(Failure::new(
+                "INVALID_REQUEST",
+                "metadata must be a JSON object",
+            ))
+        }
+    };
+    if metadata.contains_key(PROVENANCE_KEY) {
+        return Err(Failure::new(
+            "INVALID_PROVENANCE",
+            format!("metadata key {PROVENANCE_KEY} is reserved by the contract"),
+        ));
+    }
+    metadata.insert(
+        PROVENANCE_KEY.to_owned(),
+        json!({ "provenance": provenance }),
+    );
+
+    let now = Utc::now();
+    let entry = MemoryEntry {
+        id: Uuid::new_v4(),
+        session_id,
+        work_item_id: Some(work_item_id),
+        content,
+        embedding: None,
+        metadata: Value::Object(metadata),
+        created_at: now,
+        access_count: 0,
+        last_accessed: now,
+    };
+
+    let storage = open_storage(db_path, slot).await?;
+    let digest_bytes = serde_json::to_vec(&(
+        entry.work_item_id.as_deref().unwrap_or_default(),
+        &entry.session_id,
+        &entry.content,
+        &entry.metadata,
+    ))
+    .map_err(|error| Failure::new("INTERNAL_ERROR", error.to_string()))?;
+    let digest = hex::encode(Sha256::digest(digest_bytes));
+    let memory_id = storage
+        .store_idempotent(entry, request_id, &digest)
+        .await
+        .map_err(|error| {
+            if matches!(&error, AdapterError::Validation(message)
+                if message == "IDEMPOTENCY_CONFLICT")
+            {
+                Failure::new("IDEMPOTENCY_CONFLICT", error.to_string())
+            } else {
+                storage_failure(error)
+            }
+        })?;
+
+    Ok(json!({ "memory_id": memory_id.to_string() }))
+}
+
+pub(super) async fn retrieve(
+    payload: &Map<String, Value>,
+    db_path: &str,
+    slot: &mut Option<SqliteStorage>,
+    capability: Option<&VerifiedCapability>,
+    require_capability_for_cross_session: bool,
+) -> Result<Value, Failure> {
+    let work_item_id = work_item_scope(payload)?;
+    let text = match payload.get("query") {
+        Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
+        Some(Value::String(_)) => {
+            return Err(Failure::new("INVALID_REQUEST", "query must not be empty"))
+        }
+        None => return Err(Failure::new("INVALID_REQUEST", "query is required")),
+        Some(_) => return Err(Failure::new("INVALID_REQUEST", "query must be a string")),
+    };
+    let cross_session = match payload.get("cross_session") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(Failure::new(
+                "INVALID_REQUEST",
+                "cross_session must be a boolean",
+            ))
+        }
+    };
+
+    let session_id = match payload.get("session_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
+        Some(_) => {
+            return Err(Failure::new(
+                "INVALID_REQUEST",
+                "session_id must be a non-empty string when provided",
+            ))
+        }
+    };
+
+    if cross_session {
+        if let Some(capability) = capability {
+            if !capability
+                .permits_operation(ai_memory_adapter::capability::OP_MEMORY_RETRIEVE_CROSS_SESSION)
+            {
+                return Err(Failure::new(
+                    "CAPABILITY_OPERATION_DENIED",
+                    "capability does not grant cross-session retrieval",
+                ));
+            }
+        } else if require_capability_for_cross_session {
+            return Err(Failure::new(
+                "CAPABILITY_MISSING",
+                "cross-session private retrieval requires a verified capability",
+            ));
+        }
+    }
+    let limit = match payload.get("limit") {
+        None | Some(Value::Null) => DEFAULT_LIMIT,
+        Some(value) => match value
+            .as_u64()
+            .and_then(|limit| usize::try_from(limit).ok())
+            .filter(|limit| *limit > 0)
+        {
+            Some(limit) => limit,
+            None => {
+                return Err(Failure::new(
+                    "INVALID_REQUEST",
+                    "limit must be a positive integer",
+                ))
+            }
+        },
+    };
+    let threshold = match payload.get("threshold") {
+        None | Some(Value::Null) => DEFAULT_THRESHOLD,
+        Some(value) => match value.as_f64() {
+            Some(threshold) if threshold.is_finite() && (0.0..=1.0).contains(&threshold) => {
+                threshold as f32
+            }
+            _ => {
+                return Err(Failure::new(
+                    "INVALID_REQUEST",
+                    "threshold must be a finite number between 0 and 1",
+                ))
+            }
+        },
+    };
+
+    let max_chars = match payload.get("max_chars") {
+        None | Some(Value::Null) => usize::MAX,
+        Some(value) => match value
+            .as_u64()
+            .and_then(|max| usize::try_from(max).ok())
+            .filter(|max| *max > 0)
+        {
+            Some(max) => max,
+            None => {
+                return Err(Failure::new(
+                    "INVALID_REQUEST",
+                    "max_chars must be a positive integer",
+                ))
+            }
+        },
+    };
+    let mut budget = CharBudget::new(max_chars);
+
+    let query = Query {
+        text: text.clone(),
+        session_id: if cross_session { None } else { session_id },
+        work_item_id: Some(work_item_id.clone()),
+        limit,
+        threshold,
+    };
+
+    let storage = open_storage(db_path, slot).await?;
+
+    let entries = match capability {
+        Some(capability) => storage
+            .query_flat_authorized(&query, capability, cross_session)
+            .await
+            .map_err(storage_failure)?,
+        None => {
+            // Compatibility path: unauthenticated flat retrieval remains
+            // restricted to explicitly public legacy metadata.
+            storage.query(&query).await.map_err(storage_failure)?
+        }
+    };
+
+    let query_tokens = tokenize(&text);
+    let mut rendered = Vec::with_capacity(entries.len());
+    let mut entries_omitted = 0;
+    for entry in entries {
+        if entry.work_item_id.as_deref() != Some(work_item_id.as_str()) {
+            return Err(Failure::new(
+                "SCOPE_VIOLATION",
+                format!(
+                    "entry {} is outside work_item_id {}",
+                    entry.id, work_item_id
+                ),
+            ));
+        }
+        let score = lexical_score(&query_tokens, &entry.content);
+        let MemoryEntry {
+            id,
+            session_id,
+            content,
+            metadata,
+            created_at,
+            ..
+        } = entry;
+        if !budget.admit(content.chars().count()) {
+            entries_omitted += 1;
+            continue;
+        }
+        rendered.push(json!({
+            "memory_id": id.to_string(),
+            "work_item_id": work_item_id,
+            "session_id": session_id,
+            "content": content,
+            "provenance": metadata
+                .pointer("/_so_contract/provenance")
+                .filter(|value| value.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+            "created_at": created_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+            "score": score,
+        }));
+    }
+
+    let entries_included = rendered.len();
+    Ok(json!({
+        "entries": rendered,
+        "entries_included": entries_included,
+        "entries_omitted": entries_omitted,
+    }))
+}
+
+pub(super) fn work_item_scope(payload: &Map<String, Value>) -> Result<String, Failure> {
+    match payload.get("work_item_id") {
+        None | Some(Value::Null) => Err(Failure::new("INVALID_SCOPE", "work_item_id is required")),
+        Some(Value::String(id)) if id.trim().is_empty() => Err(Failure::new(
+            "INVALID_SCOPE",
+            "work_item_id must not be empty",
+        )),
+        Some(Value::String(id)) if is_work_item_id(id) => Ok(id.clone()),
+        Some(Value::String(id)) => Err(Failure::new(
+            "INVALID_ID",
+            format!("work_item_id must match wi_<uuidv4>: {id}"),
+        )),
+        Some(_) => Err(Failure::new("INVALID_ID", "work_item_id must be a string")),
+    }
+}
+
+pub(super) fn is_work_item_id(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("wi_") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '-' || c.is_ascii_lowercase())
+        && Uuid::parse_str(rest).is_ok_and(|id| id.get_version_num() == 4)
+}
+
+pub(super) fn required_str(payload: &Map<String, Value>, field: &str) -> Result<String, Failure> {
+    match payload.get(field).and_then(Value::as_str) {
+        Some(value) if !value.trim().is_empty() => Ok(value.to_owned()),
+        _ => Err(Failure::new(
+            "INVALID_REQUEST",
+            format!("{field} is required and must be a non-empty string"),
+        )),
+    }
+}
+
+pub(super) fn is_utc_rfc3339_timestamp(value: &str) -> bool {
+    let body = value
+        .strip_suffix('Z')
+        .or_else(|| value.strip_suffix("+00:00"));
+    let Some(body) = body else {
+        return false;
+    };
+    let bytes = body.as_bytes();
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return false;
+    }
+    for (start, end) in [(0, 4), (5, 7), (8, 10), (11, 13), (14, 16), (17, 19)] {
+        if !bytes[start..end].iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+    }
+    if &bytes[0..4] == b"0000" || bytes[17] > b'5' {
+        return false;
+    }
+    if bytes.len() == 19 {
+        return true;
+    }
+    if bytes[19] != b'.' {
+        return false;
+    }
+    let fractional_digits = &bytes[20..];
+    (1..=9).contains(&fractional_digits.len()) && fractional_digits.iter().all(u8::is_ascii_digit)
+}
+
+pub(super) fn provenance(payload: &Map<String, Value>) -> Result<Value, Failure> {
+    let Some(Value::Object(provenance)) = payload.get("provenance") else {
+        return Err(Failure::new(
+            "INVALID_PROVENANCE",
+            "provenance is required and must be a JSON object",
+        ));
+    };
+
+    let source_type = match provenance.get("source_type").and_then(Value::as_str) {
+        Some(value) if SOURCE_TYPES.contains(&value) => value,
+        Some(value) => {
+            return Err(Failure::new(
+                "INVALID_PROVENANCE",
+                format!("unsupported source_type: {value}"),
+            ))
+        }
+        None => {
+            return Err(Failure::new(
+                "INVALID_PROVENANCE",
+                "provenance.source_type is required",
+            ))
+        }
+    };
+    let source_id = match provenance.get("source_id").and_then(Value::as_str) {
+        Some(value) if !value.trim().is_empty() => value,
+        _ => {
+            return Err(Failure::new(
+                "INVALID_PROVENANCE",
+                "provenance.source_id is required",
+            ))
+        }
+    };
+    let captured_at = match provenance.get("captured_at").and_then(Value::as_str) {
+        Some(value)
+            if is_utc_rfc3339_timestamp(value)
+                && !value.ends_with("-00:00")
+                && chrono::DateTime::parse_from_rfc3339(value)
+                    .is_ok_and(|timestamp| timestamp.offset().local_minus_utc() == 0) =>
+        {
+            value
+        }
+        _ => {
+            return Err(Failure::new(
+                "INVALID_PROVENANCE",
+                "provenance.captured_at must be a UTC RFC3339 timestamp",
+            ))
+        }
+    };
+
+    Ok(json!({
+        "source_type": source_type,
+        "source_id": source_id,
+        "captured_at": captured_at,
+    }))
+}
+
+pub(super) async fn open_storage<'a>(
+    db_path: &str,
+    slot: &'a mut Option<SqliteStorage>,
+) -> Result<&'a SqliteStorage, Failure> {
+    if slot.is_none() {
+        let opened = SqliteStorage::open(db_path)
+            .await
+            .map_err(storage_failure)?;
+        *slot = Some(opened);
+    }
+    slot.as_ref()
+        .ok_or_else(|| Failure::new("INTERNAL_ERROR", "storage handle unavailable"))
+}
+
+pub(super) fn storage_failure(error: AdapterError) -> Failure {
+    Failure::new("STORAGE_ERROR", error.to_string())
+}
