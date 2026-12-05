@@ -260,6 +260,11 @@ fn attach_capability(mut request: Value, capability: Value) -> Value {
 fn key_file(label: &str) -> (PathBuf, Removal) {
     let path = std::env::temp_dir().join(format!("ma-v02-key-{label}-{}", Uuid::new_v4()));
     std::fs::write(&path, KEY).expect("capability key must be written");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let cleanup = Removal(path.clone());
     (path, cleanup)
 }

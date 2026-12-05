@@ -60,6 +60,11 @@ impl Fixture {
         let key_path = files.create("key");
 
         std::fs::write(&key_path, KEY).expect("test key file must be writable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
 
         Self {
             _files: files,

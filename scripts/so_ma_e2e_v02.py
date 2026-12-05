@@ -108,6 +108,8 @@ def run(binary, db, so_repo):
     capability_key_file = db + ".capability-key"
     with open(capability_key_file, "wb") as key_file:
         key_file.write(CAPABILITY_KEY)
+    if os.name == "posix":
+        os.chmod(capability_key_file, 0o600)
     vectors = [
         ("wi-001", "session-ascii-001", "Deploy completed successfully.",
          {"source_type": "execution_result", "source_id": "run-001",

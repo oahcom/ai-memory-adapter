@@ -92,6 +92,11 @@ fn invoke(db: &Path, input: &str) -> Outcome {
             let path =
                 std::env::temp_dir().join(format!("ma-stdio-capability-{}.key", Uuid::new_v4()));
             std::fs::write(&path, TEST_CAPABILITY_KEY).expect("write test capability key");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
             key_path = Some(path);
         }
     }
@@ -2520,6 +2525,11 @@ fn invoke_signed(db: &Path, request: &Value, key: &[u8]) -> Outcome {
     let _key_cleanup = KeyRemoval(key_path.clone());
 
     std::fs::write(&key_path, key).expect("write capability key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let mut command = Command::new(binary());
     command
