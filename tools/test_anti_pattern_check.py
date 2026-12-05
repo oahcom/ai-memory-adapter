@@ -464,6 +464,148 @@ for index, left in enumerate(active_writers):
             f.id.endswith("single-iteration-loop") for f in checker.scan(self.root)
         ))
 
+    def test_external_test_files_do_not_mask_dead_constants(self):
+        self.write(
+            "src/production.rs",
+            "pub const UNUSED_PRODUCTION_LIMIT: usize = 4;\n",
+        )
+        test_files = (
+            "src/storage/tests.rs",
+            "src/storage/tests_a.rs",
+            "src/storage/test_support.rs",
+            "src/storage/test_support_api.rs",
+        )
+        for index, relative in enumerate(test_files):
+            self.write(
+                relative,
+                "fn test() { let _ = UNUSED_PRODUCTION_LIMIT; }\n"
+                f"const TEST_ONLY_UNUSED_{index}: usize = {index};\n",
+            )
+
+        self.write(
+            "src/storage/structured.rs",
+            "#[cfg(test)] mod custom_suite;\n",
+        )
+        self.write(
+            "src/storage/structured/custom_suite.rs",
+            "fn test() { let _ = UNUSED_PRODUCTION_LIMIT; }\n"
+            "const CUSTOM_SUITE_UNUSED: usize = 1;\n",
+        )
+
+        findings = [
+            finding for finding in checker.scan(self.root)
+            if finding.id == "AP-UNREACHABLE/dead-const"
+        ]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].file, "src/production.rs")
+        self.assertIn("UNUSED_PRODUCTION_LIMIT", findings[0].message)
+
+    def test_external_path_cfg_test_module_is_excluded(self):
+        self.write(
+            "src/lib.rs",
+            '#[cfg(test)] #[path = "custom/verification.rs"] '
+            "mod custom_suite;\n",
+        )
+        self.write(
+            "src/production.rs",
+            "pub const UNUSED_PRODUCTION_LIMIT: usize = 4;\n",
+        )
+        self.write(
+            "src/custom/verification.rs",
+            "fn test() { let _ = UNUSED_PRODUCTION_LIMIT; }\n"
+            "const CUSTOM_TEST_UNUSED: usize = 1;\n",
+        )
+
+        findings = [
+            finding for finding in checker.scan(self.root)
+            if finding.id == "AP-UNREACHABLE/dead-const"
+        ]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].file, "src/production.rs")
+
+    def test_external_test_files_are_excluded_from_rust_file_discovery(self):
+        paths = (
+            "src/storage/structured/tests_a.rs",
+            "src/storage/tests.rs",
+            "src/storage/test_support.rs",
+            "src/storage/test_support_api.rs",
+        )
+        for relative in paths:
+            self.write(relative, "const TEST_ONLY_UNUSED: usize = 1;\n")
+
+        discovered = {
+            path.relative_to(self.root).as_posix()
+            for path in checker._rust_files(self.root)
+        }
+        for relative in paths:
+            self.assertNotIn(relative, discovered)
+
+    def test_contract_ignores_external_test_and_support_ddl(self):
+        self.write("docs/review/anti-patterns.md", "must-not-constraint\n")
+        external_paths = (
+            "src/storage/structured/tests_a.rs",
+            "src/storage/tests.rs",
+            "src/storage/test_support.rs",
+        )
+        for relative in external_paths:
+            self.write(
+                relative,
+                'const SQL: &str = "CREATE TABLE t '
+                '(UNIQUE(work_item_id, content_hash))";\n',
+            )
+
+        self.write(
+            "src/storage/structured/schema.rs",
+            'const SQL: &str = "CREATE TABLE production_table '
+            '(UNIQUE(work_item_id, content_hash))";\n',
+        )
+
+        findings = [
+            finding for finding in checker.scan(self.root)
+            if finding.id == "AP-CONTRACT-DRIFT/must-not-constraint"
+        ]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(
+            findings[0].file,
+            "src/storage/structured/schema.rs",
+        )
+
+    def test_contract_ignores_inline_cfg_test_module_ddl(self):
+        self.write("docs/review/anti-patterns.md", "must-not-constraint\n")
+        self.write(
+            "src/storage/sqlite.rs",
+            'const PRODUCTION_SQL: &str = "CREATE TABLE production_table '
+            '(id INTEGER PRIMARY KEY)";\n'
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            '    const TEST_SQL: &str = "CREATE TABLE test_table '
+            '(UNIQUE(work_item_id, content_hash))";\n'
+            "}\n",
+        )
+        findings = [
+            finding for finding in checker.scan(self.root)
+            if finding.id == "AP-CONTRACT-DRIFT/must-not-constraint"
+        ]
+        self.assertEqual(findings, [])
+
+    def test_contract_still_scans_production_ddl_with_inline_test_module(self):
+        self.write("docs/review/anti-patterns.md", "must-not-constraint\n")
+        self.write(
+            "src/storage/sqlite.rs",
+            'const PRODUCTION_SQL: &str = "CREATE TABLE production_table '
+            '(UNIQUE(work_item_id, content_hash))";\n'
+            "#[cfg(test)] mod tests {\n"
+            '    const TEST_SQL: &str = "CREATE TABLE test_table '
+            '(UNIQUE(work_item_id, content_hash))";\n'
+            "}\n",
+        )
+        findings = [
+            finding for finding in checker.scan(self.root)
+            if finding.id == "AP-CONTRACT-DRIFT/must-not-constraint"
+        ]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].file, "src/storage/sqlite.rs")
+
 
 if __name__ == "__main__":
     unittest.main()
