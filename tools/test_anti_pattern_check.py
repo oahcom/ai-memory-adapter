@@ -848,5 +848,66 @@ for index, left in enumerate(active_writers):
         self.assertIn("&'a str", fully_masked)
         self.assertIn("&'static str", fully_masked)
 
+    def test_rust_comment_masker_preserves_all_string_and_lifetime_forms(self):
+        source = (
+            '// line comment /* nested-looking */\n'
+            '/* outer /* nested */ still outer */\n'
+            'let cooked = "escaped \\" // /* text */";\n'
+            'let raw1 = r#"// /* raw string */"#;\n'
+            'let raw2 = r###"// /* multi-hash */"###;\n'
+            "let escaped_quote = '\\'';\n"
+            "let slash = '/';\n"
+            "let lifetime_a = &'a str;\n"
+            "let lifetime_underscore = &'_ str;\n"
+            "let lifetime_static = &'static str;\n"
+        )
+
+        masked = checker._mask_rust_comments_keep_strings(source)
+
+        self.assertEqual(len(masked), len(source))
+        self.assertEqual(
+            [i for i, char in enumerate(source) if char == "\n"],
+            [i for i, char in enumerate(masked) if char == "\n"],
+        )
+
+        for start, end in (
+            (source.index('"escaped'), source.index('";') + 1),
+            (source.index('r#"'), source.index('"#;') + 1),
+            (source.index('r###"'), source.index('"###;') + 1),
+            (source.index("'\\''"), source.index("'\\''") + 4),
+            (source.index("'/';"), source.index("'/';") + 3),
+        ):
+            self.assertEqual(source[start:end], masked[start:end])
+
+        for lifetime in ("'a", "'_", "'static"):
+            self.assertIn(lifetime, masked)
+
+        for comment in ("// line comment", "/* outer", "nested-looking"):
+            start = source.index(comment)
+            end = start + len(comment)
+            self.assertEqual(" " * len(comment), masked[start:end])
+
+    def test_rust_comment_masker_handles_unclosed_comments_and_raw_strings(self):
+        cases = (
+            (
+                "code /* unclosed /* nested */",
+                "code " + " " * len("/* unclosed /* nested */"),
+            ),
+            (
+                'code r###"unclosed // /* raw',
+                'code r###"unclosed // /* raw',
+            ),
+            (
+                "code // unclosed comment",
+                "code" + " " * len(" // unclosed comment"),
+            ),
+        )
+
+        for source, expected in cases:
+            with self.subTest(source=source):
+                masked = checker._mask_rust_comments_keep_strings(source)
+                self.assertEqual(expected, masked)
+                self.assertEqual(len(source), len(masked))
+
 if __name__ == "__main__":
     unittest.main()
