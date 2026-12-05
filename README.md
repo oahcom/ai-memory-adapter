@@ -60,29 +60,28 @@ line to stdout; diagnostics are written to stderr only.
 
 ## Protocol compatibility
 
-`memory-stdio` supports the legacy `0.1` request envelope and the proposed
-`0.2` request envelope. Both versions use the same `store` and `retrieve`
-operation names; v0.2 does not introduce `store_typed`, `retrieve_typed`, or
-other additional protocol operations.
+See [`docs/integration/EXTERNAL-INTERFACE-CATALOG.md`](docs/integration/EXTERNAL-INTERFACE-CATALOG.md)
+for the authoritative index of all passive external interfaces, deployment
+statuses, error-code boundaries, and soft-frozen non-external components.
 
-The v0.1 request and response behavior remains unchanged. A v0.2 request
-places operation-specific fields inside the required top-level `payload`
-object. For typed Store requests, `payload.scope` and `payload.memory` are
-both nested inside that object.
+`memory-stdio` supports both the `0.1` request envelope (`store`, `retrieve`,
+with durable idempotency in `memory_idempotency` when `request_id` is reused)
+and the `0.2` request envelope (`store` [flat/typed], `retrieve` [flat/typed],
+`compile_context`, and `get_store_status`).
 
-The current v0.2 implementation validates the common typed-memory envelope
-and returns `V2_STORAGE_NOT_READY` for a valid typed Store request. It does
-not persist the record and does not route typed records through the v0.1
-ordinary-text storage path. Type-specific validation, canonical content-hash
-verification, durable receipts, and transactional typed persistence remain
-subsequent implementation work.
+In `0.2`:
+- **Flat v0.2** (`store`, `retrieve`, `get_store_status`) writes to `memories`
+  and optional `flat_store_idempotency` (`Dark-Launched (Opt-in)` in SO client;
+  current `vm-43-ubuntu` production defaults to `0.1` without capability).
+- **Typed v0.2** (`store`, `retrieve`) validates typed-memory envelopes and
+  persists records with transactional receipts in `typed_memories`,
+  `store_receipts`, and `typed_provenance_nodes` (`Passive-Ready (Unwired)` in SO).
 
-When capability enforcement is enabled with `--require-capability` or
-`MA_REQUIRE_CAPABILITY=1`, every request must carry a valid SO-issued
-capability. Capability-bearing requests are verified even when enforcement
-is not globally required. A v0.2 request is checked against the WorkItem scope
-and creator session in its nested typed-memory envelope; role labels supplied
-as ordinary request data are not authorization credentials.
+Capability-bearing requests are always verified fail-closed (no downgrade) even
+when `--require-capability` / `MA_REQUIRE_CAPABILITY=1` is not set. Typed v0.2
+`store`/`retrieve`, `compile_context`, `get_store_status`, and flat v0.2
+`retrieve(cross_session=true)` always require a verified SO-issued capability;
+role labels supplied as ordinary request data are not authorization credentials.
 
 ## Read-only integrity audit
 

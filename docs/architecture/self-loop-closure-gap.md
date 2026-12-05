@@ -1,3 +1,5 @@
+> **Historical / Partially Superseded (2026-12-05):** Portions of this audit (such as `V2_STORAGE_NOT_READY` or legacy `content_hash` dedup findings) reflect an earlier baseline and have since been superseded on `main`. See [`docs/integration/EXTERNAL-INTERFACE-CATALOG.md`](../integration/EXTERNAL-INTERFACE-CATALOG.md) for the verified current interface state.
+
 # 自循环闭环缺口审计
 
 审计基线：origin/main @ 26acf48
