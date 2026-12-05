@@ -590,6 +590,10 @@ def _contract_prohibits_hash_unique(root: Path) -> bool:
     )
 
 
+_RUST_RAW_STRING_START = re.compile(r'r(#{0,})"')
+_RUST_CHAR_LITERAL = re.compile(r"'(?:\\.|[^'\\\n])'")
+
+
 def _mask_rust_comments_keep_strings(source: str) -> str:
     """Remove Rust comments while retaining strings and source line offsets."""
     result = list(source)
@@ -626,11 +630,11 @@ def _mask_rust_comments_keep_strings(source: str) -> str:
             blank(start, index)
             continue
 
-        raw_match = re.match(r'r(#{0,})"', source[index:])
+        raw_match = _RUST_RAW_STRING_START.match(source, index)
         if raw_match:
             hashes = raw_match.group(1)
             terminator = '"' + hashes
-            end = source.find(terminator, index + len(raw_match.group(0)))
+            end = source.find(terminator, raw_match.end())
             index = length if end < 0 else end + len(terminator)
             continue
 
@@ -647,9 +651,9 @@ def _mask_rust_comments_keep_strings(source: str) -> str:
             continue
 
         if source[index] == "'":
-            char_match = re.match(r"'(?:\\.|[^'\\\n])'", source[index:])
+            char_match = _RUST_CHAR_LITERAL.match(source, index)
             if char_match:
-                index += len(char_match.group(0))
+                index = char_match.end()
                 continue
 
         index += 1
