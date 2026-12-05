@@ -164,22 +164,28 @@ def _python_files(root: Path) -> list[Path]:
 
 
 def _mask_rust(source: str) -> str:
-    """Mask comments and literals, preserving source offsets and newlines.
+    """Mask Rust comments and literals, preserving offsets and newlines.
 
-    Rust lifetimes such as 'a, '_ and 'static are not character literals.
-    Character literals are restricted to one character or one escape.
+    Nested block comments are handled by
+    _mask_rust_comments_keep_strings(). Raw strings require matching
+    opening and closing hash counts. Rust lifetimes such as 'a, '_ and
+    'static are not character literals.
     """
-    pattern = re.compile(
-        r'//[^\n]*|/\*[\s\S]*?\*/|r#*"[\s\S]*?"#*|'
-        r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\\n])\'',
+    comments_masked = _mask_rust_comments_keep_strings(source)
+    literal_pattern = re.compile(
+        r'r(#*)"(?:[\s\S]*?)"\1|'
+        r'"(?:\\.|[^"\\])*"|'
+        r"'(?:\\.|[^'\\\n])'",
         re.MULTILINE,
     )
 
     def replace(match: re.Match[str]) -> str:
-        return "".join("\n" if char == "\n" else " " for char in match.group(0))
+        return "".join(
+            "\n" if char == "\n" else " "
+            for char in match.group(0)
+        )
 
-    return pattern.sub(replace, source)
-
+    return literal_pattern.sub(replace, comments_masked)
 
 def _remove_cfg_test_modules(source: str) -> str:
     """Remove #[cfg(test)] module bodies from production-code counting."""
