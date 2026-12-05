@@ -1154,3 +1154,440 @@ fn get_store_status_enforces_signed_capability_work_item_and_session_scope() {
         "get_store_status requires a verified capability"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Flat v0.2 capability-authorized retrieval regressions.
+// ---------------------------------------------------------------------------
+
+fn flat_store_request(
+    contract_version: &str,
+    item: &str,
+    session: &str,
+    content: &str,
+    confidentiality: &str,
+) -> Value {
+    json!({
+        "contract_version": contract_version,
+        "request_id": Uuid::new_v4().to_string(),
+        "operation": "store",
+        "payload": {
+            "work_item_id": item,
+            "session_id": session,
+            "content": content,
+            "provenance": {
+                "source_type": "execution_result",
+                "source_id": format!("flat-test-{}", Uuid::new_v4()),
+                "captured_at": "2026-11-30T12:00:00Z"
+            },
+            "metadata": {
+                "confidentiality_level": confidentiality
+            }
+        }
+    })
+}
+
+fn flat_retrieve_request(
+    item: &str,
+    caller_session: &str,
+    query: &str,
+    cross_session: bool,
+) -> Value {
+    json!({
+        "contract_version": "0.2",
+        "request_id": Uuid::new_v4().to_string(),
+        "operation": "retrieve",
+        "payload": {
+            "work_item_id": item,
+            "session_id": caller_session,
+            "query": query,
+            "limit": 50,
+            "threshold": 0.0,
+            "cross_session": cross_session
+        }
+    })
+}
+
+fn store_flat_entry(
+    db: &Path,
+    item: &str,
+    session: &str,
+    content: &str,
+    confidentiality: &str,
+    contract_version: &str,
+) {
+    let request = flat_store_request(contract_version, item, session, content, confidentiality);
+
+    let outcome = invoke_configured(db, &request, None, false);
+    let result = response(&outcome);
+
+    assert_eq!(
+        result["ok"],
+        Value::Bool(true),
+        "flat store failed: {result}; stderr: {}",
+        outcome.stderr
+    );
+
+    assert!(
+        result["result"]["memory_id"].as_str().is_some(),
+        "flat store must return memory_id: {result}"
+    );
+}
+
+fn assert_flat_entry(response: &Value, expected_content: &str, expected_session: &str) {
+    assert_eq!(response["ok"], Value::Bool(true), "{response}");
+
+    let entries = response["result"]["entries"]
+        .as_array()
+        .expect("flat retrieve entries must be an array");
+
+    let entry = entries
+        .iter()
+        .find(|entry| entry["content"] == expected_content)
+        .unwrap_or_else(|| {
+            panic!("expected content {expected_content:?} not found in entries: {entries:?}")
+        });
+
+    assert_eq!(entry["session_id"], expected_session);
+}
+
+fn assert_flat_entry_absent(response: &Value, forbidden_content: &str) {
+    assert_eq!(response["ok"], Value::Bool(true), "{response}");
+
+    let entries = response["result"]["entries"]
+        .as_array()
+        .expect("flat retrieve entries must be an array");
+
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["content"] != forbidden_content),
+        "forbidden entry {forbidden_content:?} leaked: {entries:?}"
+    );
+}
+
+#[test]
+fn flat_v02_same_session_private_entry_is_readable_with_retrieve_capability() {
+    let db = database_path("flat-same-session-private");
+    let _cleanup = Removal(db.clone());
+    let (key_path, _key_cleanup) = key_file("flat-same-session-private");
+
+    let item = work_item();
+    let session = format!("session-{}", Uuid::new_v4());
+    let content = format!("same-session-private-marker-{}", Uuid::new_v4());
+
+    store_flat_entry(&db, &item, &session, &content, "private", "0.2");
+
+    let request = attach_capability(
+        flat_retrieve_request(&item, &session, &content, false),
+        signed_capability("Worker", &item, &[&session], &["memory.retrieve"]),
+    );
+
+    let result = response(&invoke_configured(&db, &request, Some(&key_path), true));
+
+    assert_flat_entry(&result, &content, &session);
+}
+
+#[test]
+fn flat_v02_same_session_private_retrieval_without_retrieve_operation_is_denied() {
+    let db = database_path("flat-same-session-no-retrieve");
+    let _cleanup = Removal(db.clone());
+    let (key_path, _key_cleanup) = key_file("flat-same-session-no-retrieve");
+
+    let item = work_item();
+    let session = format!("session-{}", Uuid::new_v4());
+
+    let request = attach_capability(
+        flat_retrieve_request(&item, &session, "same-session-no-retrieve-marker", false),
+        signed_capability("Worker", &item, &[&session], &["memory.store"]),
+    );
+
+    let result = response(&invoke_configured(&db, &request, Some(&key_path), true));
+
+    assert_eq!(error_code(&result), "CAPABILITY_OPERATION_DENIED");
+}
+
+#[test]
+fn flat_v02_cross_session_private_entry_is_readable_with_cross_session_capability() {
+    let db = database_path("flat-cross-session-private");
+    let _cleanup = Removal(db.clone());
+    let (key_path, _key_cleanup) = key_file("flat-cross-session-private");
+
+    let item = work_item();
+    let caller_session = format!("caller-{}", Uuid::new_v4());
+    let writer_session = format!("writer-{}", Uuid::new_v4());
+    let content = format!("cross-session-private-marker-{}", Uuid::new_v4());
+
+    assert_ne!(caller_session, writer_session);
+
+    store_flat_entry(&db, &item, &writer_session, &content, "private", "0.2");
+
+    // Deliberately authorize only the caller's session. Cross-session access
+    // is granted by the explicit operation, not by listing the writer session.
+    let request = attach_capability(
+        flat_retrieve_request(&item, &caller_session, &content, true),
+        signed_capability(
+            "Worker",
+            &item,
+            &[&caller_session],
+            &["memory.retrieve", "memory.retrieve_cross_session"],
+        ),
+    );
+
+    let result = response(&invoke_configured(&db, &request, Some(&key_path), true));
+
+    assert_flat_entry(&result, &content, &writer_session);
+}
+
+#[test]
+fn flat_v02_cross_session_private_retrieval_without_cross_session_operation_is_denied() {
+    let db = database_path("flat-cross-session-no-operation");
+    let _cleanup = Removal(db.clone());
+    let (key_path, _key_cleanup) = key_file("flat-cross-session-no-operation");
+
+    let item = work_item();
+    let caller_session = format!("caller-{}", Uuid::new_v4());
+    let writer_session = format!("writer-{}", Uuid::new_v4());
+    let content = format!("cross-session-denied-marker-{}", Uuid::new_v4());
+
+    store_flat_entry(&db, &item, &writer_session, &content, "private", "0.2");
+
+    let request = attach_capability(
+        flat_retrieve_request(&item, &caller_session, &content, true),
+        signed_capability("Worker", &item, &[&caller_session], &["memory.retrieve"]),
+    );
+
+    let result = response(&invoke_configured(&db, &request, Some(&key_path), true));
+
+    assert_eq!(error_code(&result), "CAPABILITY_OPERATION_DENIED");
+}
+
+#[test]
+fn flat_v02_cross_session_request_outside_capability_work_item_is_denied() {
+    let db = database_path("flat-cross-session-wrong-work-item");
+    let _cleanup = Removal(db.clone());
+    let (key_path, _key_cleanup) = key_file("flat-cross-session-wrong-work-item");
+
+    let authorized_item = work_item();
+    let requested_item = work_item();
+    let caller_session = format!("caller-{}", Uuid::new_v4());
+
+    let request = attach_capability(
+        flat_retrieve_request(
+            &requested_item,
+            &caller_session,
+            "wrong-work-item-marker",
+            true,
+        ),
+        signed_capability(
+            "Worker",
+            &authorized_item,
+            &[&caller_session],
+            &["memory.retrieve", "memory.retrieve_cross_session"],
+        ),
+    );
+
+    let result = response(&invoke_configured(&db, &request, Some(&key_path), true));
+
+    assert_eq!(error_code(&result), "CAPABILITY_SCOPE_DENIED");
+}
+
+#[test]
+fn flat_v02_cross_session_private_entry_from_another_work_item_is_not_exposed() {
+    let db = database_path("flat-cross-session-no-cross-item-leak");
+    let _cleanup = Removal(db.clone());
+    let (key_path, _key_cleanup) = key_file("flat-cross-session-no-cross-item-leak");
+
+    let authorized_item = work_item();
+    let other_item = work_item();
+    let caller_session = format!("caller-{}", Uuid::new_v4());
+    let writer_session = format!("writer-{}", Uuid::new_v4());
+
+    let authorized_content = format!("authorized-work-item-marker-{}", Uuid::new_v4());
+    let forbidden_content = format!("other-work-item-private-marker-{}", Uuid::new_v4());
+
+    store_flat_entry(
+        &db,
+        &authorized_item,
+        &writer_session,
+        &authorized_content,
+        "private",
+        "0.2",
+    );
+
+    store_flat_entry(
+        &db,
+        &other_item,
+        &writer_session,
+        &forbidden_content,
+        "private",
+        "0.2",
+    );
+
+    let request = attach_capability(
+        flat_retrieve_request(&authorized_item, &caller_session, &authorized_content, true),
+        signed_capability(
+            "Worker",
+            &authorized_item,
+            &[&caller_session],
+            &["memory.retrieve", "memory.retrieve_cross_session"],
+        ),
+    );
+
+    let result = response(&invoke_configured(&db, &request, Some(&key_path), true));
+
+    assert_flat_entry(&result, &authorized_content, &writer_session);
+    assert_flat_entry_absent(&result, &forbidden_content);
+}
+
+#[test]
+fn flat_v02_retrieval_without_capability_exposes_public_but_not_private_entries() {
+    let db = database_path("flat-legacy-public-only");
+    let _cleanup = Removal(db.clone());
+
+    let item = work_item();
+    let session = format!("session-{}", Uuid::new_v4());
+
+    let public_content = format!("legacy-public-marker-{}", Uuid::new_v4());
+    let private_content = format!("legacy-private-marker-{}", Uuid::new_v4());
+
+    store_flat_entry(&db, &item, &session, &public_content, "public", "0.2");
+
+    store_flat_entry(&db, &item, &session, &private_content, "private", "0.2");
+
+    let request = flat_retrieve_request(
+        &item,
+        &session,
+        &format!("{public_content} {private_content}"),
+        false,
+    );
+
+    let result = response(&invoke_configured(&db, &request, None, false));
+
+    assert_flat_entry(&result, &public_content, &session);
+    assert_flat_entry_absent(&result, &private_content);
+}
+
+#[test]
+fn flat_v01_retrieval_remains_public_only() {
+    let db = database_path("flat-v01-public-only");
+    let _cleanup = Removal(db.clone());
+
+    let item = work_item();
+    let session = format!("session-{}", Uuid::new_v4());
+
+    let public_content = format!("v01-public-marker-{}", Uuid::new_v4());
+    let private_content = format!("v01-private-marker-{}", Uuid::new_v4());
+
+    store_flat_entry(&db, &item, &session, &public_content, "public", "0.1");
+
+    store_flat_entry(&db, &item, &session, &private_content, "private", "0.1");
+
+    let request = json!({
+        "contract_version": "0.1",
+        "request_id": Uuid::new_v4().to_string(),
+        "operation": "retrieve",
+        "payload": {
+            "work_item_id": item,
+            "session_id": session,
+            "query": format!("{public_content} {private_content}"),
+            "limit": 50,
+            "threshold": 0.0
+        }
+    });
+
+    let result = response(&invoke_configured(&db, &request, None, false));
+
+    assert_flat_entry(&result, &public_content, &session);
+    assert_flat_entry_absent(&result, &private_content);
+}
+
+#[test]
+fn flat_v02_cross_session_retrieval_returns_only_entries_from_requested_work_item() {
+    let db = database_path("flat-cross-session-work-item-filter");
+    let _cleanup = Removal(db.clone());
+    let (key_path, _key_cleanup) = key_file("flat-cross-session-work-item-filter");
+
+    let item = work_item();
+    let other_item = work_item();
+    let caller_session = format!("caller-{}", Uuid::new_v4());
+    let writer_session_a = format!("writer-a-{}", Uuid::new_v4());
+    let writer_session_b = format!("writer-b-{}", Uuid::new_v4());
+
+    let item_content_a = format!("work-item-a-marker-{}", Uuid::new_v4());
+    let item_content_b = format!("work-item-b-marker-{}", Uuid::new_v4());
+    let other_item_content = format!("other-work-item-marker-{}", Uuid::new_v4());
+
+    store_flat_entry(
+        &db,
+        &item,
+        &writer_session_a,
+        &item_content_a,
+        "private",
+        "0.2",
+    );
+
+    store_flat_entry(
+        &db,
+        &item,
+        &writer_session_b,
+        &item_content_b,
+        "private",
+        "0.2",
+    );
+
+    store_flat_entry(
+        &db,
+        &other_item,
+        &writer_session_a,
+        &other_item_content,
+        "private",
+        "0.2",
+    );
+
+    let query = format!("{item_content_a} {item_content_b} {other_item_content}");
+
+    let request = attach_capability(
+        flat_retrieve_request(&item, &caller_session, &query, true),
+        signed_capability(
+            "Worker",
+            &item,
+            &[&caller_session],
+            &["memory.retrieve", "memory.retrieve_cross_session"],
+        ),
+    );
+
+    let result = response(&invoke_configured(&db, &request, Some(&key_path), true));
+
+    assert_flat_entry(&result, &item_content_a, &writer_session_a);
+    assert_flat_entry(&result, &item_content_b, &writer_session_b);
+    assert_flat_entry_absent(&result, &other_item_content);
+
+    let entries = result["result"]["entries"]
+        .as_array()
+        .expect("entries must be an array");
+
+    assert!(
+        entries.iter().all(|entry| entry["work_item_id"] == item),
+        "cross-session retrieval returned an entry outside the requested WorkItem: {entries:?}"
+    );
+}
+
+#[test]
+fn flat_v02_cross_session_without_capability_is_rejected_even_when_capability_is_optional() {
+    let db = database_path("flat-cross-session-missing-capability");
+    let _cleanup = Removal(db.clone());
+
+    let item = work_item();
+    let caller_session = format!("caller-{}", Uuid::new_v4());
+
+    let request = flat_retrieve_request(
+        &item,
+        &caller_session,
+        "cross-session-without-capability-marker",
+        true,
+    );
+
+    let result = response(&invoke_configured(&db, &request, None, false));
+
+    assert_eq!(error_code(&result), "CAPABILITY_MISSING");
+}

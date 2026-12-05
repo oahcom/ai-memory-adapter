@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use super::sqlite_permissions::{prepare_database_path, secure_database_artifacts};
 use crate::adapter::{AdapterError, AdapterResult, MemoryAdapter, MemoryEntry, Query};
+use crate::capability::VerifiedCapability;
 use crate::context::{exposure::legacy_context_metadata_is_safe, injector::escape_context_content};
 use crate::storage::structured::StructuredPrincipal;
 
@@ -1961,133 +1962,7 @@ impl MemoryAdapter for SqliteStorage {
     }
 
     async fn query(&self, query: &Query) -> AdapterResult<Vec<MemoryEntry>> {
-        query.validate()?;
-
-        // P0-1: Bound the candidate set at the SQL level.
-        // candidate_limit = clamp(result_limit * 10, 100, MAX_QUERY_CANDIDATES).
-        let candidate_limit = query
-            .limit
-            .saturating_mul(10)
-            .clamp(100, MAX_QUERY_CANDIDATES);
-
-        // Allocate 20% to older candidates; integer remainder goes to recent.
-        let older_slots = ((candidate_limit * 20) / 100).max(1);
-        let recent_slots = candidate_limit - older_slots;
-
-        let mut tx = self.pool.begin().await.map_err(storage_error)?;
-
-        // Candidate selection keeps the 80/20 recent/older split and applies the
-        // same work-item/session scope predicate to both layers.
-        let filter_clause = match (&query.work_item_id, &query.session_id) {
-            (Some(_), Some(_)) => " WHERE work_item_id = ? AND session_id = ?",
-            (Some(_), None) => " WHERE work_item_id = ?",
-            (None, Some(_)) => " WHERE session_id = ?",
-            (None, None) => "",
-        };
-
-        let bounded_filter_clause = if filter_clause.is_empty() {
-            " WHERE length(CAST(content AS BLOB)) <= 8192 AND length(CAST(metadata_json AS BLOB)) <= 65536 AND (embedding_json IS NULL OR length(CAST(embedding_json AS BLOB)) <= 65536)".to_owned()
-        } else {
-            format!("{filter_clause} AND length(CAST(content AS BLOB)) <= 8192 AND length(CAST(metadata_json AS BLOB)) <= 65536 AND (embedding_json IS NULL OR length(CAST(embedding_json AS BLOB)) <= 65536)")
-        };
-        let recent_sql = format!(
-            "SELECT id, session_id, work_item_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed FROM memories{} ORDER BY last_accessed DESC, id DESC LIMIT ?",
-            bounded_filter_clause
-        );
-        let older_sql = format!(
-            "SELECT id, session_id, work_item_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed FROM memories{} ORDER BY last_accessed ASC, id ASC LIMIT ?",
-            bounded_filter_clause
-        );
-
-        let mut recent_query = sqlx::query(&recent_sql);
-        if let Some(work_item_id) = &query.work_item_id {
-            recent_query = recent_query.bind(work_item_id);
-        }
-        if let Some(session_id) = &query.session_id {
-            recent_query = recent_query.bind(session_id);
-        }
-        let recent_rows = recent_query
-            .bind(recent_slots as i64)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(storage_error)?;
-
-        let mut older_query = sqlx::query(&older_sql);
-        if let Some(work_item_id) = &query.work_item_id {
-            older_query = older_query.bind(work_item_id);
-        }
-        if let Some(session_id) = &query.session_id {
-            older_query = older_query.bind(session_id);
-        }
-        let older_rows = older_query
-            .bind(older_slots as i64)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(storage_error)?;
-
-        // Deduplicate by TEXT id. Recent-layer rows take priority.
-        let mut seen_ids = std::collections::HashSet::<String>::new();
-        let mut rows = Vec::with_capacity(candidate_limit);
-
-        for row in recent_rows.into_iter().chain(older_rows) {
-            let id: String = row.try_get("id").map_err(storage_error)?;
-
-            if seen_ids.insert(id) {
-                rows.push(row);
-            }
-        }
-
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            let ids: Vec<Uuid> = rows
-                .iter()
-                .filter_map(|row| row.try_get::<String, _>("id").ok())
-                .filter_map(|text| Uuid::parse_str(&text).ok())
-                .collect();
-            self.record_query_candidates(rows.len(), ids);
-        }
-
-        let query_tokens = tokenize(&query.text);
-        let mut matches: Vec<(f32, MemoryEntry)> = Vec::new();
-
-        for row in rows {
-            let entry = decode_entry(&row)?;
-            if !legacy_context_metadata_is_safe(&entry.metadata) {
-                continue;
-            }
-            let score = lexical_score(&query_tokens, &entry.content);
-            if score >= query.threshold {
-                matches.push((score, entry));
-            }
-        }
-
-        matches.sort_by(|(sa, ea), (sb, eb)| {
-            sb.total_cmp(sa)
-                .then_with(|| eb.created_at.cmp(&ea.created_at))
-        });
-        matches.truncate(query.limit);
-
-        let now = Utc::now();
-        let mut results = Vec::with_capacity(matches.len());
-
-        for (_, mut entry) in matches {
-            record_access(&mut entry, now)?;
-            sqlx::query("UPDATE memories SET access_count = ?, last_accessed = ? WHERE id = ?")
-                .bind(entry.access_count)
-                .bind(
-                    entry
-                        .last_accessed
-                        .to_rfc3339_opts(SecondsFormat::Nanos, true),
-                )
-                .bind(entry.id.to_string())
-                .execute(&mut *tx)
-                .await
-                .map_err(storage_error)?;
-            results.push(entry);
-        }
-
-        tx.commit().await.map_err(storage_error)?;
-        Ok(results)
+        self.query_flat_impl(query, None, false).await
     }
 
     async fn query_authorized(
@@ -2434,6 +2309,209 @@ pub fn lexical_score(query_tokens: &HashSet<String>, content: &str) -> f32 {
 fn is_sqlite_busy_code(code: Option<&str>) -> bool {
     code.and_then(|code| code.parse::<i32>().ok())
         .is_some_and(|code| code >= 0 && code & 0xff == 5)
+}
+
+impl SqliteStorage {
+    /// Flat v0.2 retrieval authorized by a verified capability.
+    pub async fn query_flat_authorized(
+        &self,
+        query: &Query,
+        capability: &VerifiedCapability,
+        cross_session: bool,
+    ) -> AdapterResult<Vec<MemoryEntry>> {
+        let work_item_id = query
+            .work_item_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| AdapterError::Storage("CAPABILITY_SCOPE_DENIED".to_owned()))?;
+
+        if !capability.permits_work_item(work_item_id) {
+            return Err(AdapterError::Storage("CAPABILITY_SCOPE_DENIED".to_owned()));
+        }
+
+        if !capability.permits_operation(crate::capability::OP_MEMORY_RETRIEVE) {
+            return Err(AdapterError::Storage(
+                "CAPABILITY_OPERATION_DENIED".to_owned(),
+            ));
+        }
+
+        if cross_session
+            && !capability.permits_operation(crate::capability::OP_MEMORY_RETRIEVE_CROSS_SESSION)
+        {
+            return Err(AdapterError::Storage(
+                "CAPABILITY_OPERATION_DENIED".to_owned(),
+            ));
+        }
+
+        if !cross_session {
+            let session_id = query
+                .session_id
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| AdapterError::Storage("CAPABILITY_SESSION_DENIED".to_owned()))?;
+
+            if !capability.permits_session(session_id) {
+                return Err(AdapterError::Storage(
+                    "CAPABILITY_SESSION_DENIED".to_owned(),
+                ));
+            }
+        } else if query.session_id.is_some() {
+            return Err(AdapterError::Storage(
+                "INVALID_CROSS_SESSION_QUERY".to_owned(),
+            ));
+        }
+
+        self.query_flat_impl(query, Some(capability), cross_session)
+            .await
+    }
+
+    async fn query_flat_impl(
+        &self,
+        query: &Query,
+        capability: Option<&VerifiedCapability>,
+        cross_session: bool,
+    ) -> AdapterResult<Vec<MemoryEntry>> {
+        query.validate()?;
+
+        // P0-1: Bound the candidate set at the SQL level.
+        // candidate_limit = clamp(result_limit * 10, 100, MAX_QUERY_CANDIDATES).
+        let candidate_limit = query
+            .limit
+            .saturating_mul(10)
+            .clamp(100, MAX_QUERY_CANDIDATES);
+
+        // Allocate 20% to older candidates; integer remainder goes to recent.
+        let older_slots = ((candidate_limit * 20) / 100).max(1);
+        let recent_slots = candidate_limit - older_slots;
+
+        let mut tx = self.pool.begin().await.map_err(storage_error)?;
+
+        // Candidate selection keeps the 80/20 recent/older split and applies the
+        // same work-item/session scope predicate to both layers.
+        let filter_clause = match (&query.work_item_id, &query.session_id) {
+            (Some(_), Some(_)) => " WHERE work_item_id = ? AND session_id = ?",
+            (Some(_), None) => " WHERE work_item_id = ?",
+            (None, Some(_)) => " WHERE session_id = ?",
+            (None, None) => "",
+        };
+
+        let bounded_filter_clause = if filter_clause.is_empty() {
+            " WHERE length(CAST(content AS BLOB)) <= 8192 AND length(CAST(metadata_json AS BLOB)) <= 65536 AND (embedding_json IS NULL OR length(CAST(embedding_json AS BLOB)) <= 65536)".to_owned()
+        } else {
+            format!("{filter_clause} AND length(CAST(content AS BLOB)) <= 8192 AND length(CAST(metadata_json AS BLOB)) <= 65536 AND (embedding_json IS NULL OR length(CAST(embedding_json AS BLOB)) <= 65536)")
+        };
+        let recent_sql = format!(
+            "SELECT id, session_id, work_item_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed FROM memories{} ORDER BY last_accessed DESC, id DESC LIMIT ?",
+            bounded_filter_clause
+        );
+        let older_sql = format!(
+            "SELECT id, session_id, work_item_id, content, embedding_json, metadata_json, created_at, access_count, last_accessed FROM memories{} ORDER BY last_accessed ASC, id ASC LIMIT ?",
+            bounded_filter_clause
+        );
+
+        let mut recent_query = sqlx::query(&recent_sql);
+        if let Some(work_item_id) = &query.work_item_id {
+            recent_query = recent_query.bind(work_item_id);
+        }
+        if let Some(session_id) = &query.session_id {
+            recent_query = recent_query.bind(session_id);
+        }
+        let recent_rows = recent_query
+            .bind(recent_slots as i64)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+
+        let mut older_query = sqlx::query(&older_sql);
+        if let Some(work_item_id) = &query.work_item_id {
+            older_query = older_query.bind(work_item_id);
+        }
+        if let Some(session_id) = &query.session_id {
+            older_query = older_query.bind(session_id);
+        }
+        let older_rows = older_query
+            .bind(older_slots as i64)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+
+        // Deduplicate by TEXT id. Recent-layer rows take priority.
+        let mut seen_ids = std::collections::HashSet::<String>::new();
+        let mut rows = Vec::with_capacity(candidate_limit);
+
+        for row in recent_rows.into_iter().chain(older_rows) {
+            let id: String = row.try_get("id").map_err(storage_error)?;
+
+            if seen_ids.insert(id) {
+                rows.push(row);
+            }
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let ids: Vec<Uuid> = rows
+                .iter()
+                .filter_map(|row| row.try_get::<String, _>("id").ok())
+                .filter_map(|text| Uuid::parse_str(&text).ok())
+                .collect();
+            self.record_query_candidates(rows.len(), ids);
+        }
+
+        let query_tokens = tokenize(&query.text);
+        let mut matches: Vec<(f32, MemoryEntry)> = Vec::new();
+
+        for row in rows {
+            let entry = decode_entry(&row)?;
+            let is_public = legacy_context_metadata_is_safe(&entry.metadata);
+
+            let is_private_authorized = capability.is_some_and(|verified| {
+                verified.permits_work_item(entry.work_item_id.as_deref().unwrap_or_default())
+                    && verified.permits_operation(crate::capability::OP_MEMORY_RETRIEVE)
+                    && if cross_session {
+                        verified
+                            .permits_operation(crate::capability::OP_MEMORY_RETRIEVE_CROSS_SESSION)
+                    } else {
+                        verified.permits_session(&entry.session_id)
+                    }
+            });
+
+            if !is_public && !is_private_authorized {
+                continue;
+            }
+            let score = lexical_score(&query_tokens, &entry.content);
+            if score >= query.threshold {
+                matches.push((score, entry));
+            }
+        }
+
+        matches.sort_by(|(sa, ea), (sb, eb)| {
+            sb.total_cmp(sa)
+                .then_with(|| eb.created_at.cmp(&ea.created_at))
+        });
+        matches.truncate(query.limit);
+
+        let now = Utc::now();
+        let mut results = Vec::with_capacity(matches.len());
+
+        for (_, mut entry) in matches {
+            record_access(&mut entry, now)?;
+            sqlx::query("UPDATE memories SET access_count = ?, last_accessed = ? WHERE id = ?")
+                .bind(entry.access_count)
+                .bind(
+                    entry
+                        .last_accessed
+                        .to_rfc3339_opts(SecondsFormat::Nanos, true),
+                )
+                .bind(entry.id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(storage_error)?;
+            results.push(entry);
+        }
+
+        tx.commit().await.map_err(storage_error)?;
+        Ok(results)
+    }
 }
 
 #[cfg(test)]

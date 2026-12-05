@@ -538,6 +538,18 @@ async fn handle(
                     );
                 }
             };
+        } else if version == CONTRACT_VERSION_V2 {
+            verified_capability =
+                match ai_memory_adapter::capability::verify_and_authenticate(&request, &key) {
+                    Ok(capability) => Some(capability),
+                    Err(failure) => {
+                        return error_response_with_envelope(
+                            version,
+                            request_id_value,
+                            &Failure::new(failure.code, failure.message),
+                        );
+                    }
+                };
         } else if let Err(failure) =
             ai_memory_adapter::capability::authorize_request(&request, &key)
         {
@@ -737,7 +749,14 @@ async fn handle(
             if operation == "store" {
                 store_v02_flat(payload, db_path, storage).await
             } else {
-                retrieve(payload, db_path, storage).await
+                retrieve(
+                    payload,
+                    db_path,
+                    storage,
+                    verified_capability.as_ref(),
+                    true,
+                )
+                .await
             }
         };
 
@@ -807,7 +826,7 @@ async fn handle(
     let result = if operation == "store" {
         store(payload, request_id, db_path, storage).await
     } else {
-        retrieve(payload, db_path, storage).await
+        retrieve(payload, db_path, storage, None, false).await
     };
 
     match result {
@@ -1491,6 +1510,8 @@ async fn retrieve(
     payload: &Map<String, Value>,
     db_path: &str,
     slot: &mut Option<SqliteStorage>,
+    capability: Option<&VerifiedCapability>,
+    require_capability_for_cross_session: bool,
 ) -> Result<Value, Failure> {
     let work_item_id = work_item_scope(payload)?;
     let text = match payload.get("query") {
@@ -1522,6 +1543,24 @@ async fn retrieve(
             ))
         }
     };
+
+    if cross_session {
+        if let Some(capability) = capability {
+            if !capability
+                .permits_operation(ai_memory_adapter::capability::OP_MEMORY_RETRIEVE_CROSS_SESSION)
+            {
+                return Err(Failure::new(
+                    "CAPABILITY_OPERATION_DENIED",
+                    "capability does not grant cross-session retrieval",
+                ));
+            }
+        } else if require_capability_for_cross_session {
+            return Err(Failure::new(
+                "CAPABILITY_MISSING",
+                "cross-session private retrieval requires a verified capability",
+            ));
+        }
+    }
     let limit = match payload.get("limit") {
         None | Some(Value::Null) => DEFAULT_LIMIT,
         Some(value) => match value
@@ -1580,7 +1619,18 @@ async fn retrieve(
     };
 
     let storage = open_storage(db_path, slot).await?;
-    let entries = storage.query(&query).await.map_err(storage_failure)?;
+
+    let entries = match capability {
+        Some(capability) => storage
+            .query_flat_authorized(&query, capability, cross_session)
+            .await
+            .map_err(storage_failure)?,
+        None => {
+            // Compatibility path: unauthenticated flat retrieval remains
+            // restricted to explicitly public legacy metadata.
+            storage.query(&query).await.map_err(storage_failure)?
+        }
+    };
 
     let query_tokens = tokenize(&text);
     let mut rendered = Vec::with_capacity(entries.len());
