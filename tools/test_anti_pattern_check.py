@@ -722,5 +722,131 @@ for index, left in enumerate(active_writers):
         )
         self.assertIn("SIBLING_PRODUCTION_LIMIT", findings[0].message)
 
+    def test_nested_block_comment_does_not_exclude_production_schema(self):
+        self.write(
+            "src/storage/mod.rs",
+            "/* outer /* inner */ #[cfg(test)] mod schema; */\n",
+        )
+        self.write(
+            "src/storage/schema.rs",
+            "pub const UNUSED_SCHEMA_LIMIT: usize = 4;\n"
+            'const SQL: &str = "CREATE TABLE production_table '
+            '(UNIQUE(work_item_id, content_hash))";\n',
+        )
+        self.write("docs/review/anti-patterns.md", "must-not-constraint\n")
+
+        discovered = {
+            path.relative_to(self.root).as_posix()
+            for path in checker._rust_files(self.root)
+        }
+        self.assertIn("src/storage/schema.rs", discovered)
+
+        findings = checker.scan(self.root)
+        dead_constants = [
+            finding for finding in findings
+            if finding.id == "AP-UNREACHABLE/dead-const"
+        ]
+        contract_drift = [
+            finding for finding in findings
+            if finding.id == "AP-CONTRACT-DRIFT/must-not-constraint"
+        ]
+
+        self.assertTrue(any(
+            finding.file == "src/storage/schema.rs"
+            and "UNUSED_SCHEMA_LIMIT" in finding.message
+            for finding in dead_constants
+        ))
+        self.assertTrue(any(
+            finding.file == "src/storage/schema.rs"
+            for finding in contract_drift
+        ))
+
+    def test_multi_hash_raw_string_does_not_exclude_production_schema(self):
+        self.write(
+            "src/storage/mod.rs",
+            'const DOC: &str = r##" "# #[cfg(test)] mod schema; "##;\n',
+        )
+        self.write(
+            "src/storage/schema.rs",
+            "pub const UNUSED_SCHEMA_LIMIT: usize = 4;\n"
+            'const SQL: &str = "CREATE TABLE production_table '
+            '(UNIQUE(work_item_id, content_hash))";\n',
+        )
+        self.write("docs/review/anti-patterns.md", "must-not-constraint\n")
+
+        discovered = {
+            path.relative_to(self.root).as_posix()
+            for path in checker._rust_files(self.root)
+        }
+        self.assertIn("src/storage/schema.rs", discovered)
+
+        findings = checker.scan(self.root)
+        dead_constants = [
+            finding for finding in findings
+            if finding.id == "AP-UNREACHABLE/dead-const"
+        ]
+        contract_drift = [
+            finding for finding in findings
+            if finding.id == "AP-CONTRACT-DRIFT/must-not-constraint"
+        ]
+
+        self.assertTrue(any(
+            finding.file == "src/storage/schema.rs"
+            and "UNUSED_SCHEMA_LIMIT" in finding.message
+            for finding in dead_constants
+        ))
+        self.assertTrue(any(
+            finding.file == "src/storage/schema.rs"
+            for finding in contract_drift
+        ))
+
+    def test_rust_maskers_preserve_exact_offsets_and_newlines(self):
+        source = (
+            "/* outer\n"
+            "   /* inner */ #[cfg(test)] mod schema;\n"
+            "*/\n"
+            'const DOC: &str = r##" "# #[cfg(test)] mod schema;\n'
+            '"##;\n'
+            "fn borrow<'a>(value: &'a str) -> &'static str {\n"
+            "    value\n"
+            "}\n"
+        )
+
+        comments_masked = checker._mask_rust_comments_keep_strings(source)
+        fully_masked = checker._mask_rust(source)
+
+        expected_newlines = [
+            index for index, char in enumerate(source) if char == "\n"
+        ]
+        for masked in (comments_masked, fully_masked):
+            self.assertEqual(len(masked), len(source))
+            self.assertEqual(
+                [index for index, char in enumerate(masked) if char == "\n"],
+                expected_newlines,
+            )
+
+        # The comment masker removes the nested comment but retains literals.
+        self.assertEqual(
+            comments_masked[source.index("r##"):source.index("r##") + 2],
+            "r#",
+        )
+        self.assertIn(
+            'r##" "# #[cfg(test)] mod schema;\n"##',
+            comments_masked,
+        )
+
+        # The full masker removes the entire multi-hash raw string.
+        raw_start = source.index('r##"')
+        raw_end = source.index('"##', raw_start) + 3
+        self.assertTrue(all(
+            char == " " for char in fully_masked[raw_start:raw_end]
+            if char != "\n"
+        ))
+
+        # Lifetimes and Rust code remain visible.
+        self.assertIn("fn borrow<'a>", fully_masked)
+        self.assertIn("&'a str", fully_masked)
+        self.assertIn("&'static str", fully_masked)
+
 if __name__ == "__main__":
     unittest.main()
