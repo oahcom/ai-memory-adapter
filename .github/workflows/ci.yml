@@ -25,6 +25,44 @@ jobs:
       uses: actions/setup-python@v5
       with:
         python-version: '3.12'
+    - name: Enforce production source file line limit
+      shell: bash
+      run: |
+        set -euo pipefail
+        violations=0
+        scanned=0
+
+        while IFS= read -r -d '' file; do
+          case "$file" in
+            */tests/*|tests/*|*/fixtures/*|fixtures/*|*/benches/*|benches/*)
+              continue
+              ;;
+          esac
+
+          name="${file##*/}"
+          case "$name" in
+            test_*.py|tests*.rs|test_support*.rs)
+              continue
+              ;;
+          esac
+
+          scanned=$((scanned + 1))
+          lines="$(awk 'END { print NR }' "$file")"
+          if (( lines >= 1000 )); then
+            printf 'SOURCE_LINE_LIMIT: FAIL %s has %s lines (limit: < 1000)\n' \
+              "$file" "$lines" >&2
+            violations=$((violations + 1))
+          fi
+        done < <(git ls-files -z -- '*.rs' '*.py' '*.sh')
+
+        if (( violations > 0 )); then
+          printf 'SOURCE_LINE_LIMIT: FAIL scanned=%s violations=%s\n' \
+            "$scanned" "$violations" >&2
+          exit 1
+        fi
+
+        printf 'SOURCE_LINE_LIMIT: PASS scanned=%s violations=0 (all production .rs/.py/.sh files are < 1000 lines)\n' \
+          "$scanned"
     - name: Test branch protection guard
       run: python tools/protection_guard.py --self-test
     - name: Test WorkItem scheduler
