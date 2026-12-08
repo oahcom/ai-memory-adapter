@@ -35,6 +35,7 @@ AI Memory Brain 的 Rust 记忆适配层：`memory-stdio`、SQLite 持久化、�
 
 ## 3. 审查与验收红线
 
+- **设计意图与边界先行**：修改/审查前须先理解原代码设计意图、v0.1/v0.2 协议边界与 Fail-Closed 守卫及不变量，禁表象补丁。
 - Rust：`cargo build --release --bin memory-stdio`、`cargo test`；测试目录须 `0700` 私有，避免 `/tmp` 共享目录触发 Fail-Closed。
 - 权限：SQLite 父目录归服务用户且 `<= 0700`；数据库及 `-wal`/`-shm`/`-journal` 为 `0600`。拒绝符号链接/非普通文件。启用 `--require-capability` 或 `MA_REQUIRE_CAPABILITY=1` 必须校验 SO 签发 capability；请求角色标签不是授权凭据。
 - `memory-stdio audit --db <path>` 严格只读（不迁移/回填/写入）；返回码 `0`=干净、`1`=完整性异常、`2`=执行失败。

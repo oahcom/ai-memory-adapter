@@ -32,3 +32,4 @@ Describe whether this PR changes an existing contract, workflow, or Required Che
 - [ ] Existing Required Checks retain their existing semantics.
 - [ ] This PR does not grant additional workflow write permissions.
 - [ ] Registry and workflow changes have the required trusted maintainer review.
+- [ ] Original design intent & boundary contracts verified (explain if intentionally altered): <!-- N/A or explanation -->
