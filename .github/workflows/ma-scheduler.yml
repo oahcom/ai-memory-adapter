@@ -1,9 +1,6 @@
 name: MA Scheduler
 
 on:
-  schedule:
-    - cron: "*/15 * * * *"
-
   workflow_run:
     workflows: ["CI"]
     types: [completed]
