@@ -135,6 +135,8 @@ A finding's severity does not determine whether a checklist item can be skipped.
 
 **Human-only portion and why:** Reviewers must interpret natural-language `MUST`, `MUST NOT`, and equivalent normative language; determine whether an implementation is behaviorally equivalent to a prohibited operation; and trace effects across code, database migrations, runtime configuration, and external interfaces. A string or syntax match alone cannot establish the complete semantic effect of an implementation.
 
+This class also covers the **表象补丁 / 破坏原设计意图（Symptom-Patch / Design-Intent Erosion）** anti-pattern: patching surface symptoms or adding defensive bloat/workarounds without first reading and understanding the existing code's original design intent, boundary contracts, and architectural invariants (e.g., relaxing Fail-Closed guards, silently degrading v0.2 envelopes into v0.1 tables, or bypassing caller/callee invariants). Reviewers must verify that any behavioral or boundary change is backed by explicit contract justification rather than an ad-hoc workaround.
+
 **Real counterexample at `f16a8f3`:**
 
 - `src/storage/sqlite.rs:320` and `src/storage/sqlite.rs:363`: prohibited content-hash-based write uniqueness constraints are present in the SQLite schema.

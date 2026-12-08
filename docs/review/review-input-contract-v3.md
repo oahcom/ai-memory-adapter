@@ -54,6 +54,7 @@ Frozen Specification contains the complete binding requirements for the work ite
 - Required tests.
 - Explicit non-goals.
 - Relevant contract references.
+- Original design intent, affected boundary contracts, and preserved invariants (with explicit justification if intentionally altered).
 
 It must not contain an implementation's self-reported success as evidence.
 
@@ -301,6 +302,7 @@ It consists of:
 - Valid reviewer attestation.
 - Required AP checklist answers.
 - Reviewer findings and evidence references.
+- Original design intent and affected boundary contracts/invariants summary (with explicit justification if intentionally altered).
 
 Pre-merge review must not require:
 
