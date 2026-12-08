@@ -1,9 +1,8 @@
 name: MA Scheduler
 
 on:
-  schedule:
-    - cron: "*/15 * * * *"
-
+  # Periodic cron removed: this read-only diagnostic has 0 production consumers
+  # and scheduler/state.json is immutable here; use workflow_dispatch when needed.
   workflow_run:
     workflows: ["CI"]
     types: [completed]
