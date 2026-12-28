@@ -4,7 +4,8 @@
   "chief_owner": "A",
   "owners": {
     "A": {
-      "title": "Chief Integration, Architecture & Governance Owner",
+      "role": "Chief Integration, Architecture & Governance Owner",
+      "is_chief_owner": true,
       "cross_cutting": false,
       "path_prefixes": [
         ".ai/",
@@ -28,7 +29,8 @@
       ]
     },
     "B": {
-      "title": "Core Storage, Adapter & Runtime Owner",
+      "role": "Core Storage, Adapter & Runtime Owner",
+      "is_chief_owner": false,
       "cross_cutting": false,
       "path_prefixes": [
         "src/adapter/",
@@ -57,7 +59,8 @@
       "root_files": []
     },
     "I": {
-      "title": "Security, Authority, Capability & Provenance Owner",
+      "role": "Security, Authority, Capability & Provenance Owner",
+      "is_chief_owner": false,
       "cross_cutting": false,
       "path_prefixes": [
         "src/authority/",
@@ -80,7 +83,8 @@
       ]
     },
     "J": {
-      "title": "Scheduler, Scripts, Tools, Tests & CI Owner",
+      "role": "Scheduler, Scripts, Tools, Tests & CI Owner",
+      "is_chief_owner": false,
       "cross_cutting": false,
       "path_prefixes": [
         ".github/",
@@ -92,7 +96,8 @@
       "root_files": []
     },
     "K": {
-      "title": "Anti-Over-Engineering & Simplicity Owner",
+      "role": "Anti-Over-Engineering & Simplicity Owner",
+      "is_chief_owner": false,
       "cross_cutting": true,
       "blocks_on_style_nits": false,
       "path_prefixes": [],
