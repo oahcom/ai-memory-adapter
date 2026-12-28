@@ -26,7 +26,8 @@
         "Cargo.lock",
         "README.md",
         ".gitignore"
-      ]
+      ],
+      "prompt_path": ".ai/owners/a.md"
     },
     "B": {
       "role": "Core Storage, Adapter & Runtime Owner",
@@ -56,7 +57,8 @@
         "src/test_support.rs",
         "src/test_support_api.rs"
       ],
-      "root_files": []
+      "root_files": [],
+      "prompt_path": ".ai/owners/b.md"
     },
     "I": {
       "role": "Security, Authority, Capability & Provenance Owner",
@@ -80,7 +82,8 @@
         "security",
         "broker",
         "sandbox"
-      ]
+      ],
+      "prompt_path": ".ai/owners/i.md"
     },
     "J": {
       "role": "Scheduler, Scripts, Tools, Tests & CI Owner",
@@ -93,7 +96,8 @@
         "tools/",
         "tests/"
       ],
-      "root_files": []
+      "root_files": [],
+      "prompt_path": ".ai/owners/j.md"
     },
     "K": {
       "role": "Anti-Over-Engineering & Simplicity Owner",
@@ -110,7 +114,8 @@
         ".yaml",
         ".toml",
         ".json"
-      ]
+      ],
+      "prompt_path": ".ai/owners/k.md"
     }
   }
 }
