@@ -1,0 +1,111 @@
+{
+  "schema_version": 3,
+  "repo": "oahcom/ai-memory-adapter",
+  "chief_owner": "A",
+  "owners": {
+    "A": {
+      "title": "Chief Integration, Architecture & Governance Owner",
+      "cross_cutting": false,
+      "path_prefixes": [
+        ".ai/",
+        "docs/architecture/",
+        "docs/convergence/",
+        "docs/engineering/",
+        "docs/governance/",
+        "docs/integration/",
+        "docs/prompts/",
+        "docs/review/",
+        "docs/work-items/",
+        "examples/",
+        "src/bin/",
+        "src/lib.rs"
+      ],
+      "root_files": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "README.md",
+        ".gitignore"
+      ]
+    },
+    "B": {
+      "title": "Core Storage, Adapter & Runtime Owner",
+      "cross_cutting": false,
+      "path_prefixes": [
+        "src/adapter/",
+        "src/context/",
+        "src/storage/",
+        "src/rotate/",
+        "src/broker_store.rs",
+        "src/convergence.rs",
+        "src/convergence_intake.rs",
+        "src/convergence_intake/",
+        "src/loop_closure.rs",
+        "src/loop_closure/",
+        "src/loop_dispatch.rs",
+        "src/loop_driver.rs",
+        "src/loop_driver/",
+        "src/publish_executor.rs",
+        "src/review_context.rs",
+        "src/review_context/",
+        "src/review_verdict.rs",
+        "src/sandbox_broker.rs",
+        "src/so_mcp_authority.rs",
+        "src/so_mcp_authority/",
+        "src/test_support.rs",
+        "src/test_support_api.rs"
+      ],
+      "root_files": []
+    },
+    "I": {
+      "title": "Security, Authority, Capability & Provenance Owner",
+      "cross_cutting": false,
+      "path_prefixes": [
+        "src/authority/",
+        "src/capability.rs",
+        "src/provenance.rs",
+        "src/sandbox_broker.rs",
+        "src/broker_store.rs",
+        "src/so_mcp_authority.rs",
+        "src/so_mcp_authority/",
+        "docs/security/"
+      ],
+      "root_files": [],
+      "bilateral_path_keywords": [
+        "capability",
+        "authority",
+        "provenance",
+        "security",
+        "broker",
+        "sandbox"
+      ]
+    },
+    "J": {
+      "title": "Scheduler, Scripts, Tools, Tests & CI Owner",
+      "cross_cutting": false,
+      "path_prefixes": [
+        ".github/",
+        "scheduler/",
+        "scripts/",
+        "tools/",
+        "tests/"
+      ],
+      "root_files": []
+    },
+    "K": {
+      "title": "Anti-Over-Engineering & Simplicity Owner",
+      "cross_cutting": true,
+      "blocks_on_style_nits": false,
+      "path_prefixes": [],
+      "root_files": [],
+      "trigger_extensions": [
+        ".rs",
+        ".py",
+        ".sh",
+        ".yml",
+        ".yaml",
+        ".toml",
+        ".json"
+      ]
+    }
+  }
+}
