@@ -1,0 +1,19 @@
+name: Owner Gate OIDC Trigger
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  owner-gate-oidc-trigger:
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    uses: oahcom/aimba-release-train/.github/workflows/reusable-owner-gate-oidc.yml@a40a4ed02f797a5d413effbae9cfca4c21cbfc2d
+    with:
+      release_mode: single_pr_squash
+    secrets:
+      signing_pubkey: ${{ secrets.SIGNING_PUBKEY }}
