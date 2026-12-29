@@ -1,0 +1,7 @@
+{
+  "architecture_red_lines": [
+    "All required CI checks (carrier-registry, so-ma-e2e, test) must pass with zero weakened assertions or skipped tests.",
+    "Governance and build paths (.github/workflows/**, .ai/owners/**, .ai/BASELINE_PROMPT.md, docs/governance/**, scripts/**, Cargo.toml, Cargo.lock) require explicit human admin merge.",
+    "Preserve stdio/MCP memory protocol compatibility and zero credential leakage across all adapter boundaries."
+  ]
+}

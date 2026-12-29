@@ -1,0 +1,7 @@
+{
+  "required_contexts": [
+    "carrier-registry",
+    "so-ma-e2e",
+    "test"
+  ]
+}
