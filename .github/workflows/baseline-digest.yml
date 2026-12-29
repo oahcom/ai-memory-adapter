@@ -1,0 +1,20 @@
+name: Baseline Digest
+
+on:
+  push:
+    branches:
+      - main
+
+permissions: {}
+
+jobs:
+  baseline-digest:
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: oahcom/aimba-release-train/.github/workflows/reusable-baseline-digest.yml@354450e30475fbe0019b3a964102e4ec606de8e2
+    with:
+      release_mode: single_pr_squash
+      required_contexts_file: .ai/required-contexts.json
+      red_lines_file: .ai/red-lines.json
