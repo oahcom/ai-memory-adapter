@@ -1,0 +1,121 @@
+{
+  "schema_version": 3,
+  "repo": "oahcom/ai-memory-adapter",
+  "chief_owner": "A",
+  "owners": {
+    "A": {
+      "role": "Chief Integration, Architecture & Governance Owner",
+      "is_chief_owner": true,
+      "cross_cutting": false,
+      "path_prefixes": [
+        ".ai/",
+        "docs/architecture/",
+        "docs/convergence/",
+        "docs/engineering/",
+        "docs/governance/",
+        "docs/integration/",
+        "docs/prompts/",
+        "docs/review/",
+        "docs/work-items/",
+        "examples/",
+        "src/bin/",
+        "src/lib.rs"
+      ],
+      "root_files": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "README.md",
+        ".gitignore"
+      ],
+      "prompt_path": ".ai/owners/a.md"
+    },
+    "B": {
+      "role": "Core Storage, Adapter & Runtime Owner",
+      "is_chief_owner": false,
+      "cross_cutting": false,
+      "path_prefixes": [
+        "src/adapter/",
+        "src/context/",
+        "src/storage/",
+        "src/rotate/",
+        "src/broker_store.rs",
+        "src/convergence.rs",
+        "src/convergence_intake.rs",
+        "src/convergence_intake/",
+        "src/loop_closure.rs",
+        "src/loop_closure/",
+        "src/loop_dispatch.rs",
+        "src/loop_driver.rs",
+        "src/loop_driver/",
+        "src/publish_executor.rs",
+        "src/review_context.rs",
+        "src/review_context/",
+        "src/review_verdict.rs",
+        "src/sandbox_broker.rs",
+        "src/so_mcp_authority.rs",
+        "src/so_mcp_authority/",
+        "src/test_support.rs",
+        "src/test_support_api.rs"
+      ],
+      "root_files": [],
+      "prompt_path": ".ai/owners/b.md"
+    },
+    "I": {
+      "role": "Security, Authority, Capability & Provenance Owner",
+      "is_chief_owner": false,
+      "cross_cutting": false,
+      "path_prefixes": [
+        "src/authority/",
+        "src/capability.rs",
+        "src/provenance.rs",
+        "src/sandbox_broker.rs",
+        "src/broker_store.rs",
+        "src/so_mcp_authority.rs",
+        "src/so_mcp_authority/",
+        "docs/security/"
+      ],
+      "root_files": [],
+      "bilateral_path_keywords": [
+        "capability",
+        "authority",
+        "provenance",
+        "security",
+        "broker",
+        "sandbox"
+      ],
+      "prompt_path": ".ai/owners/i.md"
+    },
+    "J": {
+      "role": "Scheduler, Scripts, Tools, Tests & CI Owner",
+      "is_chief_owner": false,
+      "cross_cutting": false,
+      "path_prefixes": [
+        ".github/",
+        "scheduler/",
+        "scripts/",
+        "tools/",
+        "tests/"
+      ],
+      "root_files": [],
+      "prompt_path": ".ai/owners/j.md"
+    },
+    "K": {
+      "role": "Anti-Over-Engineering & Simplicity Owner",
+      "is_chief_owner": false,
+      "cross_cutting": true,
+      "blocks_on_style_nits": false,
+      "path_prefixes": [],
+      "root_files": [],
+      "trigger_extensions": [
+        ".rs",
+        ".py",
+        ".sh",
+        ".yml",
+        ".yaml",
+        ".toml",
+        ".json"
+      ],
+      "prompt_path": ".ai/owners/k.md"
+    }
+  }
+}
